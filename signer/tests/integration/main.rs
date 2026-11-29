@@ -8,6 +8,7 @@ mod bitcoin_poller;
 mod bitcoin_rpc;
 mod bitcoin_validation;
 mod block_observer;
+mod canonical_queries;
 mod communication;
 mod complete_deposit;
 mod containers;
