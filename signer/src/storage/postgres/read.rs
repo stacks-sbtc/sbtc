@@ -614,40 +614,49 @@ impl PgRead {
         // the best blockchain. But if we go back at least
         // `MAX_REORG_BLOCK_COUNT` bitcoin blocks then that UTXO is assumed
         // to still be confirmed.
+        //
+        // UNION drops the duplicate rows of a transaction spending two
+        // outputs of the same parent.
         let prev_confirmed_height_candidate = sqlx::query_scalar::<_, BitcoinBlockHeight>(
             r#"
-            WITH RECURSIVE signer_inputs AS (
+            WITH RECURSIVE tx_chain AS (
                 SELECT
                     bti.txid
                   , bti.prevout_txid
-                  , MIN(bb.block_height) AS block_height
-                FROM sbtc_signer.bitcoin_tx_inputs AS bti
-                JOIN sbtc_signer.bitcoin_transactions USING (txid)
-                JOIN sbtc_signer.bitcoin_blocks AS bb USING (block_hash)
-                WHERE bti.prevout_type = 'signers_input'
-                  AND bb.block_height <= $1
-                GROUP BY bti.txid, bti.prevout_txid
-            ),
-            tx_chain AS (
-                SELECT
-                    si.txid
-                  , si.prevout_txid
-                  , si.block_height
+                  , confirmed.block_height
                   , 1 AS tx_count
-                FROM signer_inputs AS si
-                WHERE si.txid = $3
+                FROM sbtc_signer.bitcoin_tx_inputs AS bti
+                CROSS JOIN LATERAL (
+                    SELECT MIN(bb.block_height) AS block_height
+                    FROM sbtc_signer.bitcoin_transactions AS bt
+                    JOIN sbtc_signer.bitcoin_blocks AS bb USING (block_hash)
+                    WHERE bt.txid = bti.txid
+                      AND bb.block_height <= $1
+                ) AS confirmed
+                WHERE bti.txid = $3
+                  AND bti.prevout_type = 'signers_input'
+                  AND confirmed.block_height IS NOT NULL
 
-                UNION ALL
+                UNION
 
                 SELECT
-                    si.txid
-                  , si.prevout_txid
-                  , si.block_height
+                    bti.txid
+                  , bti.prevout_txid
+                  , confirmed.block_height
                   , tc.tx_count + 1
-                FROM signer_inputs AS si
-                JOIN tx_chain AS tc
-                  ON tc.prevout_txid = si.txid
+                FROM tx_chain AS tc
+                JOIN sbtc_signer.bitcoin_tx_inputs AS bti
+                  ON bti.txid = tc.prevout_txid
+                 AND bti.prevout_type = 'signers_input'
+                CROSS JOIN LATERAL (
+                    SELECT MIN(bb.block_height) AS block_height
+                    FROM sbtc_signer.bitcoin_transactions AS bt
+                    JOIN sbtc_signer.bitcoin_blocks AS bb USING (block_hash)
+                    WHERE bt.txid = bti.txid
+                      AND bb.block_height <= $1
+                ) AS confirmed
                 WHERE tc.tx_count < $2
+                  AND confirmed.block_height IS NOT NULL
             )
             SELECT block_height
             FROM tx_chain
@@ -1031,60 +1040,50 @@ impl PgRead {
         let minimum_acceptable_unlock_height =
             *chain_tip.block_height as i32 + DEPOSIT_LOCKTIME_BLOCK_BUFFER as i32 + 1;
 
+        // ANY(ARRAY(...)) makes the planner probe the block_hash index rather
+        // than hash every bitcoin transaction.
         sqlx::query_as::<_, model::DepositRequest>(
             r#"
-            WITH transactions_in_window AS (
-                SELECT
-                    transactions.txid
-                  , blocks_in_window.block_height
-                FROM bitcoin_blockchain_of($1, $2) AS blocks_in_window
-                JOIN sbtc_signer.bitcoin_transactions transactions ON
-                    transactions.block_hash = blocks_in_window.block_hash
-            ),
-            -- First we get all the deposits that are accepted by enough signers
-            accepted_deposits AS (
-                SELECT
-                    deposit_requests.txid
-                  , deposit_requests.output_index
-                  , deposit_requests.spend_script
-                  , deposit_requests.reclaim_script_hash
-                  , deposit_requests.recipient
-                  , deposit_requests.amount
-                  , deposit_requests.max_fee
-                  , deposit_requests.lock_time
-                  , deposit_requests.key_set_id
-                  , deposit_requests.sender_script_pub_keys
-                FROM transactions_in_window transactions
-                JOIN sbtc_signer.deposit_requests deposit_requests USING(txid)
-                JOIN sbtc_signer.deposit_signers signers USING(txid, output_index)
-                WHERE
-                    signers.can_accept
-                    AND signers.can_sign
-                    AND (transactions.block_height + deposit_requests.lock_time) >= $4
-                GROUP BY deposit_requests.txid, deposit_requests.output_index
-                HAVING COUNT(signers.txid) >= $3
+            WITH bitcoin_window AS MATERIALIZED (
+                SELECT block_hash, block_height
+                FROM bitcoin_blockchain_of($1, $2)
             )
-            -- Then we only consider the ones not swept yet (in the canonical chain)
-            SELECT accepted_deposits.*
-            FROM accepted_deposits
-            LEFT JOIN sbtc_signer.bitcoin_tx_inputs AS bti
-              ON bti.prevout_txid = accepted_deposits.txid
-             AND bti.prevout_output_index = accepted_deposits.output_index
-            LEFT JOIN transactions_in_window
-              ON bti.txid = transactions_in_window.txid
-            GROUP BY
-                accepted_deposits.txid
-              , accepted_deposits.output_index
-              , accepted_deposits.spend_script
-              , accepted_deposits.reclaim_script_hash
-              , accepted_deposits.recipient
-              , accepted_deposits.amount
-              , accepted_deposits.max_fee
-              , accepted_deposits.lock_time
-              , accepted_deposits.key_set_id
-              , accepted_deposits.sender_script_pub_keys
-            HAVING
-                COUNT(transactions_in_window.txid) = 0
+            SELECT
+                dr.txid
+              , dr.output_index
+              , dr.spend_script
+              , dr.reclaim_script_hash
+              , dr.recipient
+              , dr.amount
+              , dr.max_fee
+              , dr.lock_time
+              , dr.key_set_id
+              , dr.sender_script_pub_keys
+            FROM bitcoin_window AS bw
+            JOIN sbtc_signer.bitcoin_transactions AS bt
+              ON bt.block_hash = bw.block_hash
+            JOIN sbtc_signer.deposit_requests AS dr
+              ON dr.txid = bt.txid
+            WHERE bt.block_hash = ANY(ARRAY(SELECT block_hash FROM bitcoin_window))
+              AND bw.block_height + dr.lock_time >= $4
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM sbtc_signer.bitcoin_tx_inputs AS bti
+                  JOIN sbtc_signer.bitcoin_transactions AS sweep
+                    ON sweep.txid = bti.txid
+                  WHERE bti.prevout_txid = dr.txid
+                    AND bti.prevout_output_index = dr.output_index
+                    AND sweep.block_hash = ANY(ARRAY(SELECT block_hash FROM bitcoin_window))
+              )
+              -- At least one vote, even with a zero threshold.
+              AND (
+                  SELECT COUNT(*)
+                  FROM sbtc_signer.deposit_signers AS ds
+                  WHERE ds.txid = dr.txid
+                    AND ds.output_index = dr.output_index
+                    AND ds.can_accept
+                    AND ds.can_sign
+              ) >= GREATEST($3, 1)
             "#,
         )
         .bind(chain_tip.block_hash)
@@ -1765,15 +1764,19 @@ impl PgRead {
     where
         &'e mut E: sqlx::PgExecutor<'e>,
     {
+        // ANY(ARRAY(...)) makes the planner probe the block_hash index rather
+        // than hash every bitcoin transaction.
         let total_amount = sqlx::query_scalar::<_, Option<i64>>(
             r#"
             SELECT SUM(bto.amount)::BIGINT
             FROM sbtc_signer.bitcoin_tx_outputs AS bto
             JOIN sbtc_signer.bitcoin_transactions AS bt
               ON bt.txid = bto.txid
-            JOIN bitcoin_blockchain_of($1, $2) AS bbo
-              ON bbo.block_hash = bt.block_hash
-            WHERE bto.output_type = 'withdrawal'
+            WHERE bt.block_hash = ANY(ARRAY(
+                SELECT block_hash
+                FROM bitcoin_blockchain_of($1, $2)
+              ))
+              AND bto.output_type = 'withdrawal'
             "#,
         )
         .bind(bitcoin_chain_tip)
@@ -2166,41 +2169,24 @@ impl PgRead {
         let height_diff: u64 = *chain_tip
             .block_height
             .saturating_sub(block_ref.block_height);
+        let height_diff = i64::try_from(height_diff).map_err(Error::ConversionDatabaseInt)?;
+        // The walk covers height_diff + 2 blocks. Clamping is safe because a
+        // deeper walk returns the same rows.
+        let max_depth = i32::try_from(height_diff.saturating_add(2)).unwrap_or(i32::MAX);
 
         sqlx::query_scalar::<_, bool>(
             r#"
-            WITH RECURSIVE tx_block_chain AS (
-                SELECT
-                    block_hash
-                  , block_height
-                  , parent_hash
-                  , 0 AS counter
-                FROM sbtc_signer.bitcoin_blocks
-                WHERE block_hash = $1
-
-                UNION ALL
-
-                SELECT
-                    child.block_hash
-                  , child.block_height
-                  , child.parent_hash
-                  , parent.counter + 1
-                FROM sbtc_signer.bitcoin_blocks AS child
-                JOIN tx_block_chain AS parent
-                  ON child.block_hash = parent.parent_hash
-                WHERE parent.counter <= $3
-            )
             SELECT EXISTS (
                 SELECT TRUE
-                FROM tx_block_chain AS tbc
-                WHERE tbc.block_hash = $2
-                  AND tbc.block_height = $4
+                FROM sbtc_signer.bitcoin_blockchain_of($1, $3) AS chain
+                WHERE chain.block_hash = $2
+                  AND chain.block_height = $4
             );
         "#,
         )
         .bind(chain_tip.block_hash)
         .bind(block_ref.block_hash)
-        .bind(i64::try_from(height_diff).map_err(Error::ConversionDatabaseInt)?)
+        .bind(max_depth)
         .bind(i64::try_from(block_ref.block_height).map_err(Error::ConversionDatabaseInt)?)
         .fetch_one(executor)
         .await
@@ -2630,12 +2616,16 @@ impl PgRead {
     {
         sqlx::query_as::<_, model::WithdrawalSigner>(
             r#"
+            -- Look up by hash: a join with the window scans all of bitcoin_blocks.
             WITH target_block AS (
                 SELECT blocks.block_hash, blocks.created_at
-                FROM sbtc_signer.bitcoin_blockchain_of($1, $2) chain
-                JOIN sbtc_signer.bitcoin_blocks blocks USING (block_hash)
-                ORDER BY chain.block_height ASC
-                LIMIT 1
+                FROM sbtc_signer.bitcoin_blocks blocks
+                WHERE blocks.block_hash = (
+                    SELECT chain.block_hash
+                    FROM sbtc_signer.bitcoin_blockchain_of($1, $2) chain
+                    ORDER BY chain.block_height ASC
+                    LIMIT 1
+                )
             )
             SELECT
                 ws.request_id
@@ -2668,12 +2658,16 @@ impl PgRead {
     {
         sqlx::query_as::<_, model::DepositSigner>(
             r#"
+            -- Look up by hash: a join with the window scans all of bitcoin_blocks.
             WITH target_block AS (
                 SELECT blocks.block_hash, blocks.created_at
-                FROM sbtc_signer.bitcoin_blockchain_of($1, $2) chain
-                JOIN sbtc_signer.bitcoin_blocks blocks USING (block_hash)
-                ORDER BY chain.block_height ASC
-                LIMIT 1
+                FROM sbtc_signer.bitcoin_blocks blocks
+                WHERE blocks.block_hash = (
+                    SELECT chain.block_hash
+                    FROM sbtc_signer.bitcoin_blockchain_of($1, $2) chain
+                    ORDER BY chain.block_height ASC
+                    LIMIT 1
+                )
             )
             SELECT
                 ds.txid
