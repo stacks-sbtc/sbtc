@@ -164,12 +164,11 @@ pub fn read_segment_into(
 /// ## Errors
 /// * `SegmentError` - If any validation error occurs while inserting values
 ///   into the segment
+/// * `ArithmeticOverflow` - If a set bit decodes to a value above `u64::MAX`
 ///
 /// ## Implementation Notes
 /// This function doesn't perform additional allocation beyond what's already
-/// allocated in the segment. All integer calculations are performed using plain
-/// addition which won't overflow given the constraints on offset and bitmap
-/// size enforced by earlier validation.
+/// allocated in the segment.
 fn decode_bitmap(offset: u64, bitmap: &[u8], segment: &mut Segment) -> Result<(), DecodeError> {
     // Process each bit in the bitmap to reconstruct original values.
     // 1. Iterate over each byte in the bitmap
@@ -185,7 +184,10 @@ fn decode_bitmap(offset: u64, bitmap: &[u8], segment: &mut Segment) -> Result<()
                 // Convert bitmap position to value:
                 // - Add offset (base of the segment)
                 // - Add position + 1 (converting 0-based bit to 1-based value)
-                let value = offset + (position as u64) + 1;
+                let value = offset
+                    .checked_add(position as u64)
+                    .and_then(|value| value.checked_add(1))
+                    .ok_or(DecodeError::ArithmeticOverflow)?;
                 segment.try_insert(value)?;
             }
         }
@@ -348,5 +350,15 @@ mod tests {
             Err(DecodeError::ArithmeticOverflow),
             "expected arithmetic overflow when offset calculation exceeds u64::MAX"
         );
+    }
+
+    /// A bitmap bit that decodes past u64::MAX is an error, not a panic.
+    #[test_case(u64::MAX - 1, 0b01 => matches Ok(_); "bit lands on u64::MAX")]
+    #[test_case(u64::MAX - 1, 0b10 => matches Err(DecodeError::ArithmeticOverflow); "bit lands past u64::MAX")]
+    fn test_bitmap_value_overflow(offset: u64, bitmap: u8) -> Result<Segments, DecodeError> {
+        let mut bytes = Vec::new();
+        crate::leb128::Leb128::encode_into(offset, &mut bytes);
+        bytes.extend_from_slice(&[1, bitmap]);
+        Segments::decode(&bytes)
     }
 }
