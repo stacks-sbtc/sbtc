@@ -2053,6 +2053,28 @@ impl PgRead {
         .map_err(Error::SqlxQuery)
     }
 
+    async fn key_rotation_address_exists<'e, E>(
+        executor: &'e mut E,
+        address: &model::StacksPrincipal,
+    ) -> Result<bool, Error>
+    where
+        &'e mut E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT EXISTS (
+                SELECT TRUE
+                FROM sbtc_signer.rotate_keys_transactions
+                WHERE address = $1
+            )
+            "#,
+        )
+        .bind(address)
+        .fetch_one(executor)
+        .await
+        .map_err(Error::SqlxQuery)
+    }
+
     async fn key_rotation_exists<'e, E>(
         executor: &'e mut E,
         stacks_chain_tip: &model::StacksBlockHash,
@@ -3046,6 +3068,13 @@ impl DbRead for PgStore {
         PgRead::get_key_rotation_events(self.get_connection().await?.as_mut()).await
     }
 
+    async fn key_rotation_address_exists(
+        &self,
+        address: &model::StacksPrincipal,
+    ) -> Result<bool, Error> {
+        PgRead::key_rotation_address_exists(self.get_connection().await?.as_mut(), address).await
+    }
+
     async fn key_rotation_exists(
         &self,
         stacks_chain_tip: &StacksBlockHash,
@@ -3512,6 +3541,14 @@ impl DbRead for PgTransaction<'_> {
     async fn get_key_rotation_events(&self) -> Result<Vec<model::KeyRotationEvent>, Error> {
         let mut tx = self.tx.lock().await;
         PgRead::get_key_rotation_events(tx.as_mut()).await
+    }
+
+    async fn key_rotation_address_exists(
+        &self,
+        address: &model::StacksPrincipal,
+    ) -> Result<bool, Error> {
+        let mut tx = self.tx.lock().await;
+        PgRead::key_rotation_address_exists(tx.as_mut(), address).await
     }
 
     async fn key_rotation_exists(

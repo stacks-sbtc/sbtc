@@ -1065,6 +1065,37 @@ async fn get_key_rotation_events_returns_all_rotations() {
     signer::testing::storage::drop_db(pg_store).await;
 }
 
+/// Check that a rotation is found by its address only.
+#[tokio::test]
+async fn key_rotation_address_exists_matches_address() {
+    let pg_store = testing::storage::new_test_database().await;
+    let in_memory_store = storage::memory::Store::new_shared();
+    let mut rng = get_rng();
+
+    let event: KeyRotationEvent = Faker.fake_with_rng(&mut rng);
+    let other: model::StacksPrincipal = Faker.fake_with_rng(&mut rng);
+    pg_store
+        .write_rotate_keys_transaction(&event)
+        .await
+        .unwrap();
+    in_memory_store
+        .write_rotate_keys_transaction(&event)
+        .await
+        .unwrap();
+
+    for (address, expected) in [(&event.address, true), (&other, false)] {
+        let pg = pg_store.key_rotation_address_exists(address).await.unwrap();
+        let mem = in_memory_store
+            .key_rotation_address_exists(address)
+            .await
+            .unwrap();
+        assert_eq!(pg, expected);
+        assert_eq!(mem, expected);
+    }
+
+    signer::testing::storage::drop_db(pg_store).await;
+}
+
 /// Here we test that we can store deposit request model objects. We also
 /// test that if we attempt to write another deposit request then we do not
 /// write it and that we do not error.

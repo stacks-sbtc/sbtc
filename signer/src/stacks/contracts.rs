@@ -288,13 +288,12 @@ impl StxTransferV1 {
             account.signatures_required == self.origin_signatures_required
                 && account.public_keys == self.origin_signer_set
         });
+        // The origin address already commits to the signer set and threshold.
         let is_known_signer_set = in_config || {
-            let rotations = ctx.get_storage().get_key_rotation_events().await?;
-            rotations.iter().any(|rotation| {
-                rotation.signatures_required == self.origin_signatures_required
-                    && rotation.signer_set.iter().copied().collect::<BTreeSet<_>>()
-                        == self.origin_signer_set
-            })
+            let origin = PrincipalData::from(self.origin.clone()).into();
+            ctx.get_storage()
+                .key_rotation_address_exists(&origin)
+                .await?
         };
         if !is_known_signer_set {
             return Err(error(StxTransferErrorMsg::UnknownOriginSignerSet));
@@ -2146,7 +2145,9 @@ mod tests {
         let recipient = SignerWallet::load(&ctx).await.unwrap().address().clone();
 
         if !origin_in_config {
+            let address = SignerWallet::new(&origin_signer_set, 2, network, 0).unwrap();
             let rotation = crate::storage::model::KeyRotationEvent {
+                address: PrincipalData::from(address.address().clone()).into(),
                 signer_set: origin_signer_set.iter().copied().collect(),
                 signatures_required: 2,
                 ..fake::Faker.fake_with_rng(&mut rng)
