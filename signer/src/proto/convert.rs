@@ -507,12 +507,6 @@ impl From<StxTransferV1> for proto::StxTransfer {
     fn from(value: StxTransferV1) -> Self {
         proto::StxTransfer {
             origin: Some(value.origin.into()),
-            origin_signer_set: value
-                .origin_signer_set
-                .into_iter()
-                .map(|v| v.into())
-                .collect(),
-            origin_signatures_required: value.origin_signatures_required.into(),
             recipient: Some(value.recipient.into()),
             amount: value.amount,
         }
@@ -524,15 +518,6 @@ impl TryFrom<proto::StxTransfer> for StxTransferV1 {
     fn try_from(value: proto::StxTransfer) -> Result<Self, Self::Error> {
         Ok(StxTransferV1 {
             origin: value.origin.required()?.try_into()?,
-            origin_signer_set: value
-                .origin_signer_set
-                .into_iter()
-                .map(|v| v.try_into())
-                .collect::<Result<BTreeSet<_>, Error>>()?,
-            origin_signatures_required: value
-                .origin_signatures_required
-                .try_into()
-                .map_err(|_| Error::TypeConversion)?,
             recipient: value.recipient.required()?.try_into()?,
             amount: value.amount,
         })

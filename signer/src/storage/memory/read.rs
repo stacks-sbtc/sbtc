@@ -481,16 +481,17 @@ impl DbRead for SharedStore {
         Ok(events)
     }
 
-    async fn key_rotation_address_exists(
+    async fn get_key_rotation_by_address(
         &self,
         address: &model::StacksPrincipal,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<model::KeyRotationEvent>, Error> {
         let store = self.lock().await;
         Ok(store
             .rotate_keys_transactions
             .values()
             .flatten()
-            .any(|event| &event.address == address))
+            .find(|event| &event.address == address)
+            .cloned())
     }
 
     async fn key_rotation_exists(
@@ -1157,11 +1158,11 @@ impl DbRead for InMemoryTransaction {
         self.store.get_key_rotation_events().await
     }
 
-    async fn key_rotation_address_exists(
+    async fn get_key_rotation_by_address(
         &self,
         address: &model::StacksPrincipal,
-    ) -> Result<bool, Error> {
-        self.store.key_rotation_address_exists(address).await
+    ) -> Result<Option<model::KeyRotationEvent>, Error> {
+        self.store.get_key_rotation_by_address(address).await
     }
 
     async fn key_rotation_exists(

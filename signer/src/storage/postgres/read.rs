@@ -2053,24 +2053,29 @@ impl PgRead {
         .map_err(Error::SqlxQuery)
     }
 
-    async fn key_rotation_address_exists<'e, E>(
+    async fn get_key_rotation_by_address<'e, E>(
         executor: &'e mut E,
         address: &model::StacksPrincipal,
-    ) -> Result<bool, Error>
+    ) -> Result<Option<model::KeyRotationEvent>, Error>
     where
         &'e mut E: sqlx::PgExecutor<'e>,
     {
-        sqlx::query_scalar::<_, bool>(
+        sqlx::query_as::<_, model::KeyRotationEvent>(
             r#"
-            SELECT EXISTS (
-                SELECT TRUE
-                FROM sbtc_signer.rotate_keys_transactions
-                WHERE address = $1
-            )
+            SELECT
+                txid
+              , block_hash
+              , address
+              , aggregate_key
+              , signer_set
+              , signatures_required
+            FROM sbtc_signer.rotate_keys_transactions
+            WHERE address = $1
+            LIMIT 1
             "#,
         )
         .bind(address)
-        .fetch_one(executor)
+        .fetch_optional(executor)
         .await
         .map_err(Error::SqlxQuery)
     }
@@ -3068,11 +3073,11 @@ impl DbRead for PgStore {
         PgRead::get_key_rotation_events(self.get_connection().await?.as_mut()).await
     }
 
-    async fn key_rotation_address_exists(
+    async fn get_key_rotation_by_address(
         &self,
         address: &model::StacksPrincipal,
-    ) -> Result<bool, Error> {
-        PgRead::key_rotation_address_exists(self.get_connection().await?.as_mut(), address).await
+    ) -> Result<Option<model::KeyRotationEvent>, Error> {
+        PgRead::get_key_rotation_by_address(self.get_connection().await?.as_mut(), address).await
     }
 
     async fn key_rotation_exists(
@@ -3543,12 +3548,12 @@ impl DbRead for PgTransaction<'_> {
         PgRead::get_key_rotation_events(tx.as_mut()).await
     }
 
-    async fn key_rotation_address_exists(
+    async fn get_key_rotation_by_address(
         &self,
         address: &model::StacksPrincipal,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<model::KeyRotationEvent>, Error> {
         let mut tx = self.tx.lock().await;
-        PgRead::key_rotation_address_exists(tx.as_mut(), address).await
+        PgRead::get_key_rotation_by_address(tx.as_mut(), address).await
     }
 
     async fn key_rotation_exists(

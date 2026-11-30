@@ -123,19 +123,11 @@ pub struct StxTransfer {
     /// The previous signer principal sending the STX.
     #[prost(message, optional, tag = "1")]
     pub origin: ::core::option::Option<super::super::StacksAddress>,
-    /// The public keys of the origin multi-sig wallet.
-    #[prost(message, repeated, tag = "2")]
-    pub origin_signer_set: ::prost::alloc::vec::Vec<
-        super::super::super::crypto::PublicKey,
-    >,
-    /// The signature threshold of the origin multi-sig wallet.
-    #[prost(uint32, tag = "3")]
-    pub origin_signatures_required: u32,
     /// The current signer principal receiving the STX.
-    #[prost(message, optional, tag = "4")]
+    #[prost(message, optional, tag = "2")]
     pub recipient: ::core::option::Option<super::super::StacksAddress>,
     /// The amount of microSTX to transfer.
-    #[prost(uint64, tag = "5")]
+    #[prost(uint64, tag = "3")]
     pub amount: u64,
 }
 /// For making a `complete-deposit` contract call in the sbtc-deposit

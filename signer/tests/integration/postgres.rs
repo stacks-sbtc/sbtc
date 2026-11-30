@@ -1067,7 +1067,7 @@ async fn get_key_rotation_events_returns_all_rotations() {
 
 /// Check that a rotation is found by its address only.
 #[tokio::test]
-async fn key_rotation_address_exists_matches_address() {
+async fn get_key_rotation_by_address_matches_address() {
     let pg_store = testing::storage::new_test_database().await;
     let in_memory_store = storage::memory::Store::new_shared();
     let mut rng = get_rng();
@@ -1083,14 +1083,14 @@ async fn key_rotation_address_exists_matches_address() {
         .await
         .unwrap();
 
-    for (address, expected) in [(&event.address, true), (&other, false)] {
-        let pg = pg_store.key_rotation_address_exists(address).await.unwrap();
+    for (address, expected) in [(&event.address, Some(&event)), (&other, None)] {
+        let pg = pg_store.get_key_rotation_by_address(address).await.unwrap();
         let mem = in_memory_store
-            .key_rotation_address_exists(address)
+            .get_key_rotation_by_address(address)
             .await
             .unwrap();
-        assert_eq!(pg, expected);
-        assert_eq!(mem, expected);
+        assert_eq!(pg.as_ref(), expected);
+        assert_eq!(mem.as_ref(), expected);
     }
 
     signer::testing::storage::drop_db(pg_store).await;

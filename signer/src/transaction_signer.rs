@@ -213,7 +213,7 @@ where
     C: Context,
 {
     match tx {
-        StacksTx::StxTransfer(transfer) => transfer.origin_wallet(context.config().signer.network),
+        StacksTx::StxTransfer(transfer) => transfer.load_origin_wallet(context).await,
         _ => SignerWallet::load(context).await,
     }
 }
@@ -2798,10 +2798,18 @@ mod tests {
 
         let origin_signer_set = random_keys(3);
         let origin = SignerWallet::new(&origin_signer_set, 2, network, 0).unwrap();
+        let rotation = model::KeyRotationEvent {
+            address: clarity::vm::types::PrincipalData::from(origin.address().clone()).into(),
+            signer_set: origin_signer_set.into_iter().collect(),
+            signatures_required: 2,
+            ..Faker.fake_with_rng(&mut get_rng())
+        };
+        ctx.get_storage_mut()
+            .write_rotate_keys_transaction(&rotation)
+            .await
+            .unwrap();
         let transfer = crate::stacks::contracts::StxTransferV1 {
             origin: origin.address().clone(),
-            origin_signer_set,
-            origin_signatures_required: 2,
             recipient: current.address().clone(),
             amount: 1_000,
         };

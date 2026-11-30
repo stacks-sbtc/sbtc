@@ -1317,35 +1317,40 @@ where
             |key| state.current_signer_set().is_signer(key),
         );
 
-        for transfer in candidates {
-            let origin = transfer.origin.clone();
-            if let Err(error) = self.recover_stx(chain_tip, transfer).await {
+        for origin_wallet in candidates {
+            let origin = origin_wallet.address().clone();
+            let recover_fut = self.recover_stx(chain_tip, &origin_wallet, wallet.address());
+            if let Err(error) = recover_fut.await {
                 tracing::warn!(%error, %origin, "failed to recover STX from an old signer principal");
             }
         }
         Ok(())
     }
 
-    /// Transfer the recoverable STX in the transfer's origin, if any.
+    /// Transfer the recoverable STX in the origin wallet, if any.
     async fn recover_stx(
         &mut self,
         chain_tip: &model::BitcoinBlockRef,
-        mut transfer: StxTransferV1,
+        origin_wallet: &SignerWallet,
+        recipient: &StacksAddress,
     ) -> Result<(), Error> {
         let stacks = self.context.get_stacks_client();
-        let account = stacks.get_account(&transfer.origin).await?;
+        let account = stacks.get_account(origin_wallet.address()).await?;
         let Some(amount) = stx_recovery_amount(&account) else {
             return Ok(());
         };
-        transfer.amount = amount;
+        let transfer = StxTransferV1 {
+            origin: origin_wallet.address().clone(),
+            recipient: recipient.clone(),
+            amount,
+        };
 
-        let origin_wallet = transfer.origin_wallet(self.context.config().signer.network)?;
         origin_wallet.set_nonce(account.nonce);
         let tx_fee = self
-            .estimate_stacks_tx_fee(&origin_wallet, &transfer, FeePriority::Low)
+            .estimate_stacks_tx_fee(origin_wallet, &transfer, FeePriority::Low)
             .await?;
 
-        let multi_tx = MultisigTx::new_tx(&transfer, &origin_wallet, tx_fee);
+        let multi_tx = MultisigTx::new_tx(&transfer, origin_wallet, tx_fee);
         let tx = multi_tx.tx();
         let sign_request = StacksTransactionSignRequest {
             contract_tx: transfer.into(),
@@ -1354,12 +1359,8 @@ where
             txid: tx.txid().into(),
         };
 
-        let process_request_fut = self.process_sign_request(
-            sign_request,
-            &chain_tip.block_hash,
-            multi_tx,
-            &origin_wallet,
-        );
+        let process_request_fut =
+            self.process_sign_request(sign_request, &chain_tip.block_hash, multi_tx, origin_wallet);
         let txid = process_request_fut.await?;
         tracing::info!(%txid, "submitted an STX transfer from an old signer principal");
         Ok(())
@@ -2793,36 +2794,24 @@ fn stx_recovery_amount(account: &AccountInfo) -> Option<u64> {
     u64::try_from(spendable - STX_RECOVERY_RESERVE_USTX).ok()
 }
 
-/// One zero-amount transfer per old signer principal whose threshold of
-/// keys is reachable.
+/// The wallet of each old signer principal whose threshold of keys is
+/// reachable.
 fn stx_recovery_candidates(
     signer_sets: impl IntoIterator<Item = (BTreeSet<PublicKey>, u16)>,
     recipient: &StacksAddress,
     network: NetworkKind,
     is_reachable: impl Fn(&PublicKey) -> bool,
-) -> Vec<StxTransferV1> {
+) -> Vec<SignerWallet> {
     let mut seen = HashSet::new();
     signer_sets
         .into_iter()
         .filter_map(|(signer_set, signatures_required)| {
-            let mut transfer = StxTransferV1 {
-                origin: recipient.clone(),
-                origin_signer_set: signer_set,
-                origin_signatures_required: signatures_required,
-                recipient: recipient.clone(),
-                amount: 0,
-            };
-            transfer.origin = transfer.origin_wallet(network).ok()?.address().clone();
-
-            let reachable = transfer
-                .origin_signer_set
-                .iter()
-                .filter(|key| is_reachable(key))
-                .count();
-            let is_candidate = &transfer.origin != recipient
-                && reachable >= usize::from(transfer.origin_signatures_required)
-                && seen.insert(transfer.origin.clone());
-            is_candidate.then_some(transfer)
+            let wallet = SignerWallet::new(&signer_set, signatures_required, network, 0).ok()?;
+            let reachable = signer_set.iter().filter(|key| is_reachable(key)).count();
+            let is_candidate = wallet.address() != recipient
+                && reachable >= usize::from(signatures_required)
+                && seen.insert(wallet.address().clone());
+            is_candidate.then_some(wallet)
         })
         .collect()
 }
@@ -3683,13 +3672,7 @@ mod tests {
             });
 
         let origin = SignerWallet::new(&reachable_old, 2, network, 0).unwrap();
-        let expected = StxTransferV1 {
-            origin: origin.address().clone(),
-            origin_signer_set: reachable_old.into_iter().collect(),
-            origin_signatures_required: 2,
-            recipient: recipient.address().clone(),
-            amount: 0,
-        };
-        assert_eq!(candidates, vec![expected]);
+        let addresses: Vec<_> = candidates.iter().map(|w| w.address()).collect();
+        assert_eq!(addresses, vec![origin.address()]);
     }
 }

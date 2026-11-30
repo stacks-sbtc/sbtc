@@ -364,12 +364,12 @@ pub trait DbRead {
         &self,
     ) -> impl Future<Output = Result<Vec<model::KeyRotationEvent>, Error>> + Send;
 
-    /// Checks if any rotate-keys transaction, canonical or not, set this
+    /// Return a rotate-keys transaction, canonical or not, that set this
     /// signer principal.
-    fn key_rotation_address_exists(
+    fn get_key_rotation_by_address(
         &self,
         address: &model::StacksPrincipal,
-    ) -> impl Future<Output = Result<bool, Error>> + Send;
+    ) -> impl Future<Output = Result<Option<model::KeyRotationEvent>, Error>> + Send;
 
     /// Checks if a key rotation exists on the canonical chain
     fn key_rotation_exists(

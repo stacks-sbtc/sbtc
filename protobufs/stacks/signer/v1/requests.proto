@@ -37,14 +37,10 @@ message StacksTransactionSignRequest {
 message StxTransfer {
   // The previous signer principal sending the STX.
   stacks.StacksAddress origin = 1;
-  // The public keys of the origin multi-sig wallet.
-  repeated crypto.PublicKey origin_signer_set = 2;
-  // The signature threshold of the origin multi-sig wallet.
-  uint32 origin_signatures_required = 3;
   // The current signer principal receiving the STX.
-  stacks.StacksAddress recipient = 4;
+  stacks.StacksAddress recipient = 2;
   // The amount of microSTX to transfer.
-  uint64 amount = 5;
+  uint64 amount = 3;
 }
 
 enum SmartContract {

@@ -776,8 +776,6 @@ impl fake::Dummy<fake::Faker> for StxTransferV1 {
 
         StxTransferV1 {
             origin,
-            origin_signer_set: config.fake_with_rng(rng),
-            origin_signatures_required: config.fake_with_rng(rng),
             recipient,
             amount: config.fake_with_rng(rng),
         }
