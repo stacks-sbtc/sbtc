@@ -235,6 +235,12 @@ impl From<StxTransferV1> for StacksTx {
     }
 }
 
+/// STX left in an old signer principal after a recovery transfer.
+pub const STX_RECOVERY_RESERVE_USTX: u64 = 1_000_000;
+/// The fee for an STX recovery transfer. It pays over 10 microSTX per byte
+/// for the largest signer set, 128-of-128 at 8,568 bytes.
+pub const STX_RECOVERY_TX_FEE_USTX: u64 = 100_000;
+
 /// An STX transfer from a previous signer principal to the current one.
 #[derive(Clone, Debug, Hash, PartialEq)]
 pub struct StxTransferV1 {
@@ -247,6 +253,13 @@ pub struct StxTransferV1 {
 }
 
 impl StxTransferV1 {
+    /// The most microSTX an origin with this spendable balance may send.
+    pub fn max_amount(spendable: u128) -> u128 {
+        spendable.saturating_sub(u128::from(
+            STX_RECOVERY_RESERVE_USTX + STX_RECOVERY_TX_FEE_USTX,
+        ))
+    }
+
     /// Load the origin's multi-sig wallet from the config or a stored key
     /// rotation.
     pub async fn load_origin_wallet<C>(&self, ctx: &C) -> Result<SignerWallet, Error>
@@ -310,9 +323,12 @@ impl StxTransferV1 {
             return Err(error(StxTransferErrorMsg::ThresholdNotReachable));
         }
 
+        if tx_fee != STX_RECOVERY_TX_FEE_USTX {
+            return Err(error(StxTransferErrorMsg::FeeMismatch));
+        }
         let account = ctx.get_stacks_client().get_account(&self.origin).await?;
         let spendable = account.balance.saturating_sub(account.locked);
-        if u128::from(self.amount) + u128::from(tx_fee) > spendable {
+        if u128::from(self.amount) > Self::max_amount(spendable) {
             return Err(error(StxTransferErrorMsg::InsufficientBalance));
         }
 
@@ -341,8 +357,11 @@ pub enum StxTransferErrorMsg {
     /// Too few origin signers are in the current signer set to sign.
     #[error("too few origin signers are in the current signer set")]
     ThresholdNotReachable,
-    /// The origin cannot cover the amount plus the fee.
-    #[error("the amount plus fee exceeds the origin's spendable balance")]
+    /// The fee is not the fixed STX recovery fee.
+    #[error("the fee is not the fixed STX recovery fee")]
+    FeeMismatch,
+    /// The amount plus the fee and reserve exceeds the spendable balance.
+    #[error("the amount plus the fee and reserve exceeds the origin's spendable balance")]
     InsufficientBalance,
 }
 
@@ -2207,20 +2226,20 @@ mod tests {
         (ctx, transfer)
     }
 
-    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 1_100, 0, None; "valid")]
-    #[test_case::test_case(|t| t.recipient = StacksAddress::burn_address(false), OriginKeys::WithSigner, 1_100, 0,
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 1_101_000, 0, None; "valid")]
+    #[test_case::test_case(|t| t.recipient = StacksAddress::burn_address(false), OriginKeys::WithSigner, 1_101_000, 0,
         Some(StxTransferErrorMsg::RecipientMismatch); "recipient-not-current-principal")]
-    #[test_case::test_case(|t| t.origin = t.recipient.clone(), OriginKeys::WithSigner, 1_100, 0,
+    #[test_case::test_case(|t| t.origin = t.recipient.clone(), OriginKeys::WithSigner, 1_101_000, 0,
         Some(StxTransferErrorMsg::OriginIsRecipient); "origin-is-recipient")]
-    #[test_case::test_case(|t| t.origin = StacksAddress::burn_address(false), OriginKeys::WithSigner, 1_100, 0,
+    #[test_case::test_case(|t| t.origin = StacksAddress::burn_address(false), OriginKeys::WithSigner, 1_101_000, 0,
         Some(StxTransferErrorMsg::UnknownOrigin); "unknown-origin")]
-    #[test_case::test_case(|_| {}, OriginKeys::Mismatched, 1_100, 0,
+    #[test_case::test_case(|_| {}, OriginKeys::Mismatched, 1_101_000, 0,
         Some(StxTransferErrorMsg::OriginAddressMismatch); "origin-address-mismatch")]
-    #[test_case::test_case(|_| {}, OriginKeys::WithoutSigner, 1_100, 0,
+    #[test_case::test_case(|_| {}, OriginKeys::WithoutSigner, 1_101_000, 0,
         Some(StxTransferErrorMsg::NotInOriginSignerSet); "signer-not-in-origin-set")]
-    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 1_099, 0,
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 1_100_999, 0,
         Some(StxTransferErrorMsg::InsufficientBalance); "balance-one-short")]
-    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 2_100, 1_001,
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 2_101_000, 1_000_001,
         Some(StxTransferErrorMsg::InsufficientBalance); "locked-stx-not-spendable")]
     #[tokio::test]
     async fn stx_transfer_validation(
@@ -2233,7 +2252,7 @@ mod tests {
         let (ctx, mut transfer) = stx_transfer_setup(balance, locked, keys, false).await;
         mutate(&mut transfer);
 
-        let result = transfer.validate(&ctx, 100).await;
+        let result = transfer.validate(&ctx, STX_RECOVERY_TX_FEE_USTX).await;
         match expected {
             None => result.unwrap(),
             Some(expected) => match result.unwrap_err() {
@@ -2245,11 +2264,15 @@ mod tests {
 
     #[tokio::test]
     async fn stx_transfer_validation_needs_a_reachable_threshold() {
-        let (ctx, transfer) = stx_transfer_setup(1_100, 0, OriginKeys::WithSigner, false).await;
+        let (ctx, transfer) = stx_transfer_setup(1_101_000, 0, OriginKeys::WithSigner, false).await;
         let signer_set = ctx.state().current_signer_set();
         signer_set.replace_signers([ctx.config().signer.public_key()].into());
 
-        match transfer.validate(&ctx, 100).await.unwrap_err() {
+        match transfer
+            .validate(&ctx, STX_RECOVERY_TX_FEE_USTX)
+            .await
+            .unwrap_err()
+        {
             Error::StxTransferValidation(error, _) => {
                 assert_eq!(error, StxTransferErrorMsg::ThresholdNotReachable)
             }
@@ -2258,8 +2281,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stx_transfer_validation_needs_the_fixed_fee() {
+        let (ctx, transfer) = stx_transfer_setup(1_101_000, 0, OriginKeys::WithSigner, false).await;
+        let fee = STX_RECOVERY_TX_FEE_USTX - 1;
+
+        match transfer.validate(&ctx, fee).await.unwrap_err() {
+            Error::StxTransferValidation(error, _) => {
+                assert_eq!(error, StxTransferErrorMsg::FeeMismatch)
+            }
+            error => panic!("unexpected error: {error}"),
+        }
+    }
+
+    #[tokio::test]
     async fn stx_transfer_validation_accepts_a_configured_origin() {
-        let (ctx, transfer) = stx_transfer_setup(1_100, 0, OriginKeys::WithSigner, true).await;
-        transfer.validate(&ctx, 100).await.unwrap();
+        let (ctx, transfer) = stx_transfer_setup(1_101_000, 0, OriginKeys::WithSigner, true).await;
+        transfer
+            .validate(&ctx, STX_RECOVERY_TX_FEE_USTX)
+            .await
+            .unwrap();
     }
 }

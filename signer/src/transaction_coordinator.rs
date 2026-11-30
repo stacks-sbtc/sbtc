@@ -73,6 +73,7 @@ use crate::stacks::contracts::ContractCall;
 use crate::stacks::contracts::RejectWithdrawalV1;
 use crate::stacks::contracts::RotateKeysV1;
 use crate::stacks::contracts::SMART_CONTRACTS;
+use crate::stacks::contracts::STX_RECOVERY_TX_FEE_USTX;
 use crate::stacks::contracts::SmartContract;
 use crate::stacks::contracts::StxTransferV1;
 use crate::stacks::wallet::MultisigTx;
@@ -421,13 +422,13 @@ where
             tracing::error!(%error, "failed to construct and sign bitcoin transactions");
         }
 
-        self.construct_and_sign_stacks_response_transactions(&bitcoin_chain_tip, &wallet)
-            .await?;
-
         let recover_stx_fut = self.recover_stx_from_old_principals(&bitcoin_chain_tip, &wallet);
         if let Err(error) = recover_stx_fut.await {
             tracing::warn!(%error, "failed to recover STX from old signer principals");
         }
+
+        self.construct_and_sign_stacks_response_transactions(&bitcoin_chain_tip, &wallet)
+            .await?;
         tracing::debug!("coordinator tenure completed successfully");
 
         Ok(())
@@ -1282,7 +1283,8 @@ where
         chain_tip: &model::BitcoinBlockRef,
         wallet: &SignerWallet,
     ) -> Result<(), Error> {
-        // Don't fund a principal that a pending rotation will replace.
+        // Don't fund a principal that a pending rotation will replace. Only
+        // once DKG is disabled can the tenure reach here with one pending.
         if self
             .context
             .config()
@@ -1346,11 +1348,7 @@ where
         };
 
         origin_wallet.set_nonce(account.nonce);
-        let tx_fee = self
-            .estimate_stacks_tx_fee(origin_wallet, &transfer, FeePriority::Low)
-            .await?;
-
-        let multi_tx = MultisigTx::new_tx(&transfer, origin_wallet, tx_fee);
+        let multi_tx = MultisigTx::new_tx(&transfer, origin_wallet, STX_RECOVERY_TX_FEE_USTX);
         let tx = multi_tx.tx();
         let sign_request = StacksTransactionSignRequest {
             contract_tx: transfer.into(),
@@ -2780,8 +2778,6 @@ where
     Ok((needs_verification, needs_rotate_key))
 }
 
-/// STX left in an old signer principal to pay the transfer fee.
-const STX_RECOVERY_RESERVE_USTX: u128 = 5_000_000;
 /// Old signer principals with this much spendable STX or less are skipped.
 const STX_RECOVERY_MIN_BALANCE_USTX: u128 = 10_000_000;
 
@@ -2791,7 +2787,7 @@ fn stx_recovery_amount(account: &AccountInfo) -> Option<u64> {
     if spendable <= STX_RECOVERY_MIN_BALANCE_USTX {
         return None;
     }
-    u64::try_from(spendable - STX_RECOVERY_RESERVE_USTX).ok()
+    u64::try_from(StxTransferV1::max_amount(spendable)).ok()
 }
 
 /// The wallet of each old signer principal whose threshold of keys is
@@ -3617,9 +3613,9 @@ mod tests {
 
     #[test_case(0, 0, None; "empty")]
     #[test_case(10_000_000, 0, None; "at-minimum")]
-    #[test_case(10_000_001, 0, Some(5_000_001); "just-above-minimum")]
+    #[test_case(10_000_001, 0, Some(8_900_001); "just-above-minimum")]
     #[test_case(20_000_000, 10_000_000, None; "locked-stx-not-spendable")]
-    #[test_case(11_684_940_000, 0, Some(11_679_940_000); "mainnet-sized")]
+    #[test_case(11_684_940_000, 0, Some(11_683_840_000); "mainnet-sized")]
     fn stx_recovery_amount_keeps_a_reserve(balance: u128, locked: u128, expected: Option<u64>) {
         let account = AccountInfo {
             balance,
