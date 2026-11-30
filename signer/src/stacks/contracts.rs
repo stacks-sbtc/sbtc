@@ -300,6 +300,15 @@ impl StxTransferV1 {
         if !origin_wallet.public_keys().contains(&config.public_key()) {
             return Err(error(StxTransferErrorMsg::NotInOriginSignerSet));
         }
+        let current_signer_set = ctx.state().current_signer_set();
+        let reachable = origin_wallet
+            .public_keys()
+            .iter()
+            .filter(|key| current_signer_set.is_signer(key))
+            .count();
+        if reachable < usize::from(origin_wallet.signatures_required()) {
+            return Err(error(StxTransferErrorMsg::ThresholdNotReachable));
+        }
 
         let account = ctx.get_stacks_client().get_account(&self.origin).await?;
         let spendable = account.balance.saturating_sub(account.locked);
@@ -329,6 +338,9 @@ pub enum StxTransferErrorMsg {
     /// This signer's key is not in the origin signer set.
     #[error("this signer is not in the origin signer set")]
     NotInOriginSignerSet,
+    /// Too few origin signers are in the current signer set to sign.
+    #[error("too few origin signers are in the current signer set")]
+    ThresholdNotReachable,
     /// The origin cannot cover the amount plus the fee.
     #[error("the amount plus fee exceeds the origin's spendable balance")]
     InsufficientBalance,
@@ -2158,6 +2170,9 @@ mod tests {
             signatures_required: 2,
         });
         let recipient = SignerWallet::load(&ctx).await.unwrap().address().clone();
+        ctx.state()
+            .current_signer_set()
+            .replace_signers(origin_keys.clone());
 
         if !origin_in_config {
             let rotation = crate::storage::model::KeyRotationEvent {
@@ -2225,6 +2240,20 @@ mod tests {
                 Error::StxTransferValidation(error, _) => assert_eq!(error, expected),
                 error => panic!("unexpected error: {error}"),
             },
+        }
+    }
+
+    #[tokio::test]
+    async fn stx_transfer_validation_needs_a_reachable_threshold() {
+        let (ctx, transfer) = stx_transfer_setup(1_100, 0, OriginKeys::WithSigner, false).await;
+        let signer_set = ctx.state().current_signer_set();
+        signer_set.replace_signers([ctx.config().signer.public_key()].into());
+
+        match transfer.validate(&ctx, 100).await.unwrap_err() {
+            Error::StxTransferValidation(error, _) => {
+                assert_eq!(error, StxTransferErrorMsg::ThresholdNotReachable)
+            }
+            error => panic!("unexpected error: {error}"),
         }
     }
 
