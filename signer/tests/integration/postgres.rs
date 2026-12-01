@@ -6886,10 +6886,13 @@ async fn is_withdrawal_active_counts_from_the_conflicting_sweep(first_sweep_conf
     signer::testing::storage::drop_db(db).await;
 }
 
-/// Check that a reorged package ancestor does not start the confirmation
-/// clock. The clock starts at a later conflicting sweep.
+/// Check that a reorged ancestor of the withdrawal's sweep does not start
+/// the confirmation clock, whether or not this signer approved it. The
+/// clock starts at a later conflicting sweep.
+#[test_case(true; "signer approved the first sweep")]
+#[test_case(false; "signer declined the first sweep")]
 #[tokio::test]
-async fn is_withdrawal_active_skips_earlier_sweeps_moved_by_a_reorg() {
+async fn is_withdrawal_active_skips_earlier_sweeps_moved_by_a_reorg(first_sweep_approved: bool) {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
 
@@ -6909,16 +6912,20 @@ async fn is_withdrawal_active_skips_earlier_sweeps_moved_by_a_reorg() {
     let conflicting_sweep_txid: BitcoinTxId = Faker.fake_with_rng(&mut rng);
 
     // Normal: the signers approve a sweep that doesn't service the
-    // withdrawal request, and it confirms in the next block.
+    // withdrawal request, and it confirms in the next block. A signer
+    // that voted against one of its requests declines it, so it has no
+    // approval rows for it.
     let first_approval_tip = chain.chain_tip().block_hash;
-    store_approved_sweep(
-        &db,
-        &mut rng,
-        first_sweep_txid,
-        signers_utxo_txid,
-        first_approval_tip,
-    )
-    .await;
+    if first_sweep_approved {
+        store_approved_sweep(
+            &db,
+            &mut rng,
+            first_sweep_txid,
+            signers_utxo_txid,
+            first_approval_tip,
+        )
+        .await;
+    }
 
     let orphaned_block = chain.chain_tip().new_child();
     db.write_bitcoin_block(&orphaned_block).await.unwrap();
@@ -6978,6 +6985,60 @@ async fn is_withdrawal_active_skips_earlier_sweeps_moved_by_a_reorg() {
         &mut rng,
         conflicting_sweep_txid,
         first_sweep_txid,
+        block_hash,
+    )
+    .await;
+
+    assert_active_until_min_confirmations(&db, &mut chain, &id).await;
+
+    signer::testing::storage::drop_db(db).await;
+}
+
+/// Check that a conflicting sweep confirmed in the block right after the
+/// approval starts the confirmation clock, even though this signer never
+/// approved it.
+#[tokio::test]
+async fn is_withdrawal_active_counts_a_sweep_confirmed_right_after_approval() {
+    let db = testing::storage::new_test_database().await;
+    let mut rng = get_rng();
+
+    let mut chain = BitcoinChain::new_with_length(10);
+    for block in &chain {
+        db.write_bitcoin_block(block).await.unwrap();
+    }
+    // This is the chain tip when the signers approve the withdrawal's
+    // sweep.
+    let approval_tip = chain.chain_tip().block_hash;
+
+    let id: QualifiedRequestId = Faker.fake_with_rng(&mut rng);
+    // This transaction created the signers' UTXO at the approval tip. It
+    // doesn't need to be in the database for this test.
+    let signers_utxo_txid: BitcoinTxId = Faker.fake_with_rng(&mut rng);
+    let withdrawal_sweep_txid: BitcoinTxId = Faker.fake_with_rng(&mut rng);
+    let conflicting_sweep_txid: BitcoinTxId = Faker.fake_with_rng(&mut rng);
+
+    // Normal: the signers approve a sweep servicing the withdrawal
+    // request.
+    store_approved_sweep(
+        &db,
+        &mut rng,
+        withdrawal_sweep_txid,
+        signers_utxo_txid,
+        approval_tip,
+    )
+    .await;
+    store_withdrawal_output(&db, &id, withdrawal_sweep_txid, approval_tip).await;
+
+    // Different: a sweep that this signer declined spends the same UTXO
+    // and confirms in the next block, one above the approval height. Its
+    // own confirmation must not exclude it.
+    extend_bitcoin_chain(&db, &mut chain, 1).await;
+    let block_hash = chain.chain_tip().block_hash;
+    store_confirmed_sweep(
+        &db,
+        &mut rng,
+        conflicting_sweep_txid,
+        signers_utxo_txid,
         block_hash,
     )
     .await;

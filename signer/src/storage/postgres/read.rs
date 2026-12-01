@@ -127,9 +127,11 @@ pub struct PgRead;
 
 impl PgRead {
     /// Return the earliest confirmed sweep height at or above
-    /// `min_block_height`, excluding sweeps approved below that height.
-    /// This skips earlier package sweeps, but can delay rejection when an
-    /// older conflicting sweep confirms.
+    /// `min_block_height`, excluding sweeps this signer approved or saw
+    /// confirmed on any fork below that height. That excludes every
+    /// ancestor of a sweep approved below that height, and sometimes an
+    /// older conflicting sweep, which delays rejection until a later
+    /// sweep confirms.
     async fn get_least_txo_height<'e, E>(
         executor: &'e mut E,
         chain_tip: &model::BitcoinBlockHash,
@@ -150,6 +152,9 @@ impl PgRead {
               ON bb.block_hash = bt.block_hash
             WHERE bo.output_type = 'signers_output'
               AND bi.prevout_type = 'signers_input'
+              -- Skip sweeps this signer approved at or below the last
+              -- considered height. That includes earlier sweeps in
+              -- the withdrawal's package.
               AND NOT EXISTS (
                   SELECT 1
                   FROM sbtc_signer.bitcoin_tx_sighashes AS bts
@@ -158,6 +163,16 @@ impl PgRead {
                   WHERE bts.txid = bi.txid
                     AND bts.prevout_type = 'signers_input'
                     AND approval.block_height < $2
+              )
+              -- Check every fork, since a reorg can move an ancestor of
+              -- the withdrawal's sweep above the approval height.
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM sbtc_signer.bitcoin_transactions AS earlier
+                  JOIN sbtc_signer.bitcoin_blocks AS earlier_block
+                    ON earlier_block.block_hash = earlier.block_hash
+                  WHERE earlier.txid = bi.txid
+                    AND earlier_block.block_height < $2
               )
             ORDER BY bb.block_height ASC
             LIMIT 1;
@@ -2324,8 +2339,7 @@ impl PgRead {
         //    comment).
         // 2. Find the least height of any sweep transaction confirmed in a
         //    block with height greater than the height returned from (1).
-        //    Skip sweeps approved at or below that height, since earlier
-        //    sweeps in the package can confirm without the withdrawal.
+        //    Skip sweeps approved or confirmed at or below that height.
         let last_considered_height = sqlx::query_scalar::<_, Option<BitcoinBlockHeight>>(
             r#"
             SELECT MAX(bb.block_height)
