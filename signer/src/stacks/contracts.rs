@@ -50,6 +50,7 @@ use crate::bitcoin::validation::WithdrawalRequestStatus;
 use crate::context::Context;
 use crate::error::Error;
 use crate::keys::PublicKey;
+use crate::stacks::api::AccountInfo;
 use crate::stacks::api::SignerSetInfo;
 use crate::stacks::wallet::SignerWallet;
 use crate::storage::DbRead;
@@ -67,9 +68,11 @@ use sbtc::WITHDRAWAL_MIN_CONFIRMATIONS;
 use super::api::StacksInteract;
 
 /// STX left in an old signer principal after a recovery transfer.
-pub const STX_RECOVERY_RESERVE_USTX: u64 = 1_000_000;
+pub const STX_RECOVERY_RESERVE_USTX: u128 = 1_000_000;
 /// The fixed STX recovery fee, enough for the largest signer set.
 pub const STX_RECOVERY_TX_FEE_USTX: u64 = 100_000;
+/// Old signer principals with this much spendable STX or less are skipped.
+pub const STX_RECOVERY_MIN_BALANCE_USTX: u128 = 10_000_000;
 
 /// The collection sBTC smart contract objects.
 ///
@@ -252,11 +255,14 @@ pub struct StxTransferV1 {
 }
 
 impl StxTransferV1 {
-    /// The exact microSTX a recovery transfer sends.
-    pub fn max_amount(spendable: u128) -> u128 {
-        spendable.saturating_sub(u128::from(
-            STX_RECOVERY_RESERVE_USTX + STX_RECOVERY_TX_FEE_USTX,
-        ))
+    /// The exact microSTX a recovery transfer sends from the account, if any.
+    pub fn recovery_amount(account: &AccountInfo) -> Option<u64> {
+        let spendable = account.balance.saturating_sub(account.locked);
+        if spendable <= STX_RECOVERY_MIN_BALANCE_USTX {
+            return None;
+        }
+        let amount = spendable - STX_RECOVERY_RESERVE_USTX - u128::from(STX_RECOVERY_TX_FEE_USTX);
+        u64::try_from(amount).ok()
     }
 
     /// Load an allowlisted origin's wallet from its stored rotation.
@@ -319,8 +325,7 @@ impl StxTransferV1 {
             return Err(error(StxTransferErrorMsg::FeeMismatch));
         }
         let account = ctx.get_stacks_client().get_account(&self.origin).await?;
-        let spendable = account.balance.saturating_sub(account.locked);
-        if u128::from(self.amount) != Self::max_amount(spendable) {
+        if Some(self.amount) != Self::recovery_amount(&account) {
             return Err(error(StxTransferErrorMsg::AmountMismatch));
         }
 
@@ -1809,6 +1814,7 @@ mod tests {
     use crate::config::NetworkKind;
     use crate::stacks::wallet::MultisigTx;
     use crate::storage::DbWrite as _;
+    use crate::storage::model::KeyRotationEvent;
     use crate::storage::model::StacksBlockHash;
     use crate::storage::model::StacksTxId;
     use crate::testing::context::BuildContext as _;
@@ -2091,13 +2097,8 @@ mod tests {
 
     #[test]
     fn stx_transfer_is_sent_from_the_origin_wallet() {
-        let mut rng = get_rng();
-        let origin_signer_set: BTreeSet<PublicKey> =
-            std::iter::repeat_with(|| fake::Faker.fake_with_rng(&mut rng))
-                .take(3)
-                .collect();
         let network = NetworkKind::Testnet;
-        let origin_wallet = SignerWallet::new(&origin_signer_set, 2, network, 0).unwrap();
+        let origin_wallet = SignerWallet::new(&random_keys(3), 2, network, 0).unwrap();
         let transfer = StxTransferV1 {
             origin: origin_wallet.address().clone(),
             recipient: StacksAddress::burn_address(false),
@@ -2114,6 +2115,21 @@ mod tests {
         };
         assert_eq!(*recipient, PrincipalData::from(transfer.recipient.clone()));
         assert_eq!(*amount, transfer.amount);
+    }
+
+    #[test_case::test_case(0, 0, None; "empty")]
+    #[test_case::test_case(10_000_000, 0, None; "at-minimum")]
+    #[test_case::test_case(10_000_001, 0, Some(8_900_001); "just-above-minimum")]
+    #[test_case::test_case(20_000_000, 10_000_000, None; "locked-stx-not-spendable")]
+    #[test_case::test_case(11_684_940_000, 0, Some(11_683_840_000); "mainnet-sized")]
+    fn stx_recovery_amount_keeps_a_reserve(balance: u128, locked: u128, expected: Option<u64>) {
+        let account = AccountInfo {
+            balance,
+            locked,
+            unlock_height: 0u64.into(),
+            nonce: 0,
+        };
+        assert_eq!(StxTransferV1::recovery_amount(&account), expected);
     }
 
     fn random_keys(count: usize) -> BTreeSet<PublicKey> {
@@ -2134,7 +2150,7 @@ mod tests {
         Mismatched,
     }
 
-    /// A transfer of 1,000 microSTX and the context for it. The burn
+    /// A transfer of 10 STX and the context for it. The burn
     /// address is allowlisted but has no stored rotation.
     async fn stx_transfer_setup(
         balance: u128,
@@ -2180,7 +2196,7 @@ mod tests {
             .current_signer_set()
             .replace_signers(origin_keys.clone());
 
-        let rotation = crate::storage::model::KeyRotationEvent {
+        let rotation = KeyRotationEvent {
             address: PrincipalData::from(origin.clone()).into(),
             signer_set: stored_keys.into_iter().collect(),
             signatures_required: 2,
@@ -2193,7 +2209,7 @@ mod tests {
 
         ctx.with_stacks_client(|client| {
             client.expect_get_account().returning(move |_| {
-                Box::pin(std::future::ready(Ok(crate::stacks::api::AccountInfo {
+                Box::pin(std::future::ready(Ok(AccountInfo {
                     balance,
                     locked,
                     unlock_height: 0u64.into(),
@@ -2206,30 +2222,32 @@ mod tests {
         let transfer = StxTransferV1 {
             origin,
             recipient,
-            amount: 1_000,
+            amount: 10_000_000,
         };
         (ctx, transfer)
     }
 
-    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 1_101_000, 0, None; "valid")]
-    #[test_case::test_case(|t| t.recipient = StacksAddress::burn_address(false), OriginKeys::WithSigner, 1_101_000, 0,
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 11_100_000, 0, None; "valid")]
+    #[test_case::test_case(|t| t.recipient = StacksAddress::burn_address(false), OriginKeys::WithSigner, 11_100_000, 0,
         Some(StxTransferErrorMsg::RecipientMismatch); "recipient-not-current-principal")]
-    #[test_case::test_case(|t| t.origin = t.recipient.clone(), OriginKeys::WithSigner, 1_101_000, 0,
+    #[test_case::test_case(|t| t.origin = t.recipient.clone(), OriginKeys::WithSigner, 11_100_000, 0,
         Some(StxTransferErrorMsg::OriginIsRecipient); "origin-is-recipient")]
-    #[test_case::test_case(|t| t.origin = StacksAddress::burn_address(false), OriginKeys::WithSigner, 1_101_000, 0,
+    #[test_case::test_case(|t| t.origin = StacksAddress::burn_address(false), OriginKeys::WithSigner, 11_100_000, 0,
         Some(StxTransferErrorMsg::UnknownOrigin); "unknown-origin")]
-    #[test_case::test_case(|t| t.origin = StacksAddress::burn_address(true), OriginKeys::WithSigner, 1_101_000, 0,
+    #[test_case::test_case(|t| t.origin = StacksAddress::burn_address(true), OriginKeys::WithSigner, 11_100_000, 0,
         Some(StxTransferErrorMsg::OriginNotAllowed); "origin-not-allowlisted")]
-    #[test_case::test_case(|_| {}, OriginKeys::Mismatched, 1_101_000, 0,
+    #[test_case::test_case(|_| {}, OriginKeys::Mismatched, 11_100_000, 0,
         Some(StxTransferErrorMsg::OriginAddressMismatch); "origin-address-mismatch")]
-    #[test_case::test_case(|_| {}, OriginKeys::WithoutSigner, 1_101_000, 0,
+    #[test_case::test_case(|_| {}, OriginKeys::WithoutSigner, 11_100_000, 0,
         Some(StxTransferErrorMsg::NotInOriginSignerSet); "signer-not-in-origin-set")]
-    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 1_100_999, 0,
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 11_099_999, 0,
         Some(StxTransferErrorMsg::AmountMismatch); "balance-one-short")]
-    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 1_101_001, 0,
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 11_100_001, 0,
         Some(StxTransferErrorMsg::AmountMismatch); "balance-one-over")]
-    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 2_101_000, 1_000_001,
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 12_100_000, 1_000_001,
         Some(StxTransferErrorMsg::AmountMismatch); "locked-stx-not-spendable")]
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 10_000_000, 0,
+        Some(StxTransferErrorMsg::AmountMismatch); "balance-at-minimum")]
     #[tokio::test]
     async fn stx_transfer_validation(
         mutate: fn(&mut StxTransferV1),
@@ -2253,7 +2271,7 @@ mod tests {
 
     #[tokio::test]
     async fn stx_transfer_validation_needs_a_reachable_threshold() {
-        let (ctx, transfer) = stx_transfer_setup(1_101_000, 0, OriginKeys::WithSigner).await;
+        let (ctx, transfer) = stx_transfer_setup(11_100_000, 0, OriginKeys::WithSigner).await;
         let signer_set = ctx.state().current_signer_set();
         signer_set.replace_signers([ctx.config().signer.public_key()].into());
 
@@ -2271,7 +2289,7 @@ mod tests {
 
     #[tokio::test]
     async fn stx_transfer_validation_needs_the_fixed_fee() {
-        let (ctx, transfer) = stx_transfer_setup(1_101_000, 0, OriginKeys::WithSigner).await;
+        let (ctx, transfer) = stx_transfer_setup(11_100_000, 0, OriginKeys::WithSigner).await;
         let fee = STX_RECOVERY_TX_FEE_USTX - 1;
 
         match transfer.validate(&ctx, fee).await.unwrap_err() {

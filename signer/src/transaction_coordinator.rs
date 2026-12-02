@@ -61,7 +61,6 @@ use crate::metrics::Metrics;
 use crate::metrics::STACKS_BLOCKCHAIN;
 use crate::network;
 use crate::signature::TaprootSignature;
-use crate::stacks::api::AccountInfo;
 use crate::stacks::api::FeePriority;
 use crate::stacks::api::StacksEpochStatus;
 use crate::stacks::api::StacksInteract as _;
@@ -122,9 +121,6 @@ const FEE_RETRY_TARGET_BLOCKS: u16 = {
 
     taget_block
 };
-
-/// Old signer principals with this much spendable STX or less are skipped.
-const STX_RECOVERY_MIN_BALANCE_USTX: u128 = 10_000_000;
 
 /// # Transaction coordinator event loop
 ///
@@ -1342,7 +1338,7 @@ where
     ) -> Result<(), Error> {
         let stacks = self.context.get_stacks_client();
         let account = stacks.get_account(origin_wallet.address()).await?;
-        let Some(amount) = stx_recovery_amount(&account) else {
+        let Some(amount) = StxTransferV1::recovery_amount(&account) else {
             return Ok(());
         };
         let transfer = StxTransferV1 {
@@ -2782,15 +2778,6 @@ where
     Ok((needs_verification, needs_rotate_key))
 }
 
-/// The microSTX to move out of an old signer principal, if any.
-fn stx_recovery_amount(account: &AccountInfo) -> Option<u64> {
-    let spendable = account.balance.saturating_sub(account.locked);
-    if spendable <= STX_RECOVERY_MIN_BALANCE_USTX {
-        return None;
-    }
-    u64::try_from(StxTransferV1::max_amount(spendable)).ok()
-}
-
 /// Wallets of old signer principals whose threshold is reachable.
 fn stx_recovery_candidates(
     signer_sets: impl IntoIterator<Item = (BTreeSet<PublicKey>, u16)>,
@@ -3609,21 +3596,6 @@ mod tests {
                 panic!("expected success but got error: {e:?}")
             }
         }
-    }
-
-    #[test_case(0, 0, None; "empty")]
-    #[test_case(10_000_000, 0, None; "at-minimum")]
-    #[test_case(10_000_001, 0, Some(8_900_001); "just-above-minimum")]
-    #[test_case(20_000_000, 10_000_000, None; "locked-stx-not-spendable")]
-    #[test_case(11_684_940_000, 0, Some(11_683_840_000); "mainnet-sized")]
-    fn stx_recovery_amount_keeps_a_reserve(balance: u128, locked: u128, expected: Option<u64>) {
-        let account = AccountInfo {
-            balance,
-            locked,
-            unlock_height: 0u64.into(),
-            nonce: 0,
-        };
-        assert_eq!(stx_recovery_amount(&account), expected);
     }
 
     #[test]

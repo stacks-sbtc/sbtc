@@ -1914,6 +1914,7 @@ mod tests {
     use crate::bitcoin::utxo::SignerUtxoKeySet;
 
     use bitcoin::Txid;
+    use blockstack_lib::clarity::vm::types::PrincipalData;
     use fake::{Fake as _, Faker};
     use network::InMemoryNetwork;
     use secp256k1::Keypair;
@@ -1924,6 +1925,7 @@ mod tests {
     use crate::keys::{PublicKey, PublicKeyXOnly};
     use crate::stacks::api::MockStacksInteract;
     use crate::stacks::api::SignerSetInfo;
+    use crate::stacks::contracts::StxTransferV1;
     use crate::storage::memory::SharedStore;
     use crate::storage::model;
     use crate::testing::context::*;
@@ -2801,7 +2803,7 @@ mod tests {
         let allowlist = &mut ctx.config_mut().signer.stx_recovery_addresses;
         allowlist.push(origin.address().clone());
         let rotation = model::KeyRotationEvent {
-            address: clarity::vm::types::PrincipalData::from(origin.address().clone()).into(),
+            address: PrincipalData::from(origin.address().clone()).into(),
             signer_set: origin_signer_set.into_iter().collect(),
             signatures_required: 2,
             ..Faker.fake_with_rng(&mut get_rng())
@@ -2810,7 +2812,7 @@ mod tests {
             .write_rotate_keys_transaction(&rotation)
             .await
             .unwrap();
-        let transfer = crate::stacks::contracts::StxTransferV1 {
+        let transfer = StxTransferV1 {
             origin: origin.address().clone(),
             recipient: current.address().clone(),
             amount: 1_000,

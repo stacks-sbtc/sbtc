@@ -768,8 +768,7 @@ impl fake::Dummy<fake::Faker> for StxTransferV1 {
     fn dummy_with_rng<R: rand::RngCore + ?Sized>(config: &fake::Faker, rng: &mut R) -> Self {
         let mut address = || {
             let public_key: PublicKey = config.fake_with_rng(rng);
-            let pubkey = stacks_common::util::secp256k1::Secp256k1PublicKey::from(&public_key);
-            StacksAddress::p2pkh(false, &pubkey)
+            StacksAddress::p2pkh(false, &Secp256k1PublicKey::from(&public_key))
         };
         let origin = address();
         let recipient = address();
