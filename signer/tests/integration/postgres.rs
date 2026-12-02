@@ -6804,8 +6804,6 @@ async fn is_withdrawal_active_counts_from_the_conflicting_sweep(first_sweep_conf
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
 
-    let min_confirmations = usize::try_from(WITHDRAWAL_MIN_CONFIRMATIONS).unwrap();
-
     let mut chain = BitcoinChain::new_with_length(10);
     for block in &chain {
         db.write_bitcoin_block(block).await.unwrap();
@@ -6870,7 +6868,7 @@ async fn is_withdrawal_active_counts_from_the_conflicting_sweep(first_sweep_conf
         conflicting_approval_tip,
     )
     .await;
-    extend_bitcoin_chain(&db, &mut chain, min_confirmations + 1).await;
+    extend_bitcoin_chain(&db, &mut chain, WITHDRAWAL_MIN_CONFIRMATIONS as usize + 1).await;
     let block_hash = chain.chain_tip().block_hash;
     store_confirmed_sweep(
         &db,
@@ -6895,8 +6893,6 @@ async fn is_withdrawal_active_counts_from_the_conflicting_sweep(first_sweep_conf
 async fn is_withdrawal_active_skips_earlier_sweeps_moved_by_a_reorg(first_sweep_approved: bool) {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
-
-    let min_confirmations = usize::try_from(WITHDRAWAL_MIN_CONFIRMATIONS).unwrap();
 
     let mut chain = BitcoinChain::new_with_length(10);
     for block in &chain {
@@ -6978,7 +6974,7 @@ async fn is_withdrawal_active_skips_earlier_sweeps_moved_by_a_reorg(first_sweep_
         conflicting_approval_tip,
     )
     .await;
-    extend_bitcoin_chain(&db, &mut chain, min_confirmations + 1).await;
+    extend_bitcoin_chain(&db, &mut chain, WITHDRAWAL_MIN_CONFIRMATIONS as usize + 1).await;
     let block_hash = chain.chain_tip().block_hash;
     store_confirmed_sweep(
         &db,
@@ -7038,6 +7034,163 @@ async fn is_withdrawal_active_counts_a_sweep_confirmed_right_after_approval() {
         &db,
         &mut rng,
         conflicting_sweep_txid,
+        signers_utxo_txid,
+        block_hash,
+    )
+    .await;
+
+    assert_active_until_min_confirmations(&db, &mut chain, &id).await;
+
+    signer::testing::storage::drop_db(db).await;
+}
+
+/// Check that when the signers approve sweeps for the withdrawal request
+/// under two chain tips, the confirmation clock starts at a sweep
+/// confirmed after the later one.
+#[tokio::test]
+async fn is_withdrawal_active_counts_from_the_last_approval() {
+    let db = testing::storage::new_test_database().await;
+    let mut rng = get_rng();
+
+    let mut chain = BitcoinChain::new_with_length(10);
+    for block in &chain {
+        db.write_bitcoin_block(block).await.unwrap();
+    }
+
+    let id: QualifiedRequestId = Faker.fake_with_rng(&mut rng);
+    // This transaction created the signers' UTXO at the start of the
+    // test. It doesn't need to be in the database for this test.
+    let signers_utxo_txid: BitcoinTxId = Faker.fake_with_rng(&mut rng);
+    let first_withdrawal_sweep_txid: BitcoinTxId = Faker.fake_with_rng(&mut rng);
+    let other_sweep_txid: BitcoinTxId = Faker.fake_with_rng(&mut rng);
+    let second_withdrawal_sweep_txid: BitcoinTxId = Faker.fake_with_rng(&mut rng);
+    let conflicting_sweep_txid: BitcoinTxId = Faker.fake_with_rng(&mut rng);
+
+    // Normal: the signers approve a sweep servicing the withdrawal
+    // request.
+    let first_approval_tip = chain.chain_tip().block_hash;
+    store_approved_sweep(
+        &db,
+        &mut rng,
+        first_withdrawal_sweep_txid,
+        signers_utxo_txid,
+        first_approval_tip,
+    )
+    .await;
+    store_withdrawal_output(&db, &id, first_withdrawal_sweep_txid, first_approval_tip).await;
+
+    // Normal: another sweep, which this signer didn't approve and which
+    // doesn't service the withdrawal request, spends the same UTXO and
+    // confirms in the next block.
+    extend_bitcoin_chain(&db, &mut chain, 1).await;
+    let block_hash = chain.chain_tip().block_hash;
+    store_confirmed_sweep(
+        &db,
+        &mut rng,
+        other_sweep_txid,
+        signers_utxo_txid,
+        block_hash,
+    )
+    .await;
+
+    // Normal: two blocks later, the signers approve a new sweep servicing
+    // the withdrawal request, which spends the new signers' UTXO.
+    extend_bitcoin_chain(&db, &mut chain, 2).await;
+    let second_approval_tip = chain.chain_tip().block_hash;
+    store_approved_sweep(
+        &db,
+        &mut rng,
+        second_withdrawal_sweep_txid,
+        other_sweep_txid,
+        second_approval_tip,
+    )
+    .await;
+    store_withdrawal_output(&db, &id, second_withdrawal_sweep_txid, second_approval_tip).await;
+
+    // A sweep that conflicts with the new one is approved in the next
+    // block. It confirms once the other sweep is already past the
+    // confirmation threshold, so counting from the first approval would
+    // report the request inactive too early.
+    extend_bitcoin_chain(&db, &mut chain, 1).await;
+    let conflicting_approval_tip = chain.chain_tip().block_hash;
+    store_approved_sweep(
+        &db,
+        &mut rng,
+        conflicting_sweep_txid,
+        other_sweep_txid,
+        conflicting_approval_tip,
+    )
+    .await;
+    extend_bitcoin_chain(&db, &mut chain, WITHDRAWAL_MIN_CONFIRMATIONS as usize).await;
+    let block_hash = chain.chain_tip().block_hash;
+    store_confirmed_sweep(
+        &db,
+        &mut rng,
+        conflicting_sweep_txid,
+        other_sweep_txid,
+        block_hash,
+    )
+    .await;
+
+    assert_active_until_min_confirmations(&db, &mut chain, &id).await;
+
+    signer::testing::storage::drop_db(db).await;
+}
+
+/// Check that a sweep that this signer approved before a replacement
+/// servicing the withdrawal request starts the confirmation clock when it
+/// confirms instead of the replacement.
+#[tokio::test]
+async fn is_withdrawal_active_counts_a_replaced_sweep_that_confirms() {
+    let db = testing::storage::new_test_database().await;
+    let mut rng = get_rng();
+
+    let mut chain = BitcoinChain::new_with_length(10);
+    for block in &chain {
+        db.write_bitcoin_block(block).await.unwrap();
+    }
+
+    let id: QualifiedRequestId = Faker.fake_with_rng(&mut rng);
+    // This transaction created the signers' UTXO at the start of the
+    // test. It doesn't need to be in the database for this test.
+    let signers_utxo_txid: BitcoinTxId = Faker.fake_with_rng(&mut rng);
+    let replaced_sweep_txid: BitcoinTxId = Faker.fake_with_rng(&mut rng);
+    let withdrawal_sweep_txid: BitcoinTxId = Faker.fake_with_rng(&mut rng);
+
+    // Normal: the signers approve a sweep that doesn't service the
+    // withdrawal request.
+    let first_approval_tip = chain.chain_tip().block_hash;
+    store_approved_sweep(
+        &db,
+        &mut rng,
+        replaced_sweep_txid,
+        signers_utxo_txid,
+        first_approval_tip,
+    )
+    .await;
+
+    // Normal: in the next block, the signers approve a replacement that
+    // spends the same UTXO and services the withdrawal request.
+    extend_bitcoin_chain(&db, &mut chain, 1).await;
+    let withdrawal_approval_tip = chain.chain_tip().block_hash;
+    store_approved_sweep(
+        &db,
+        &mut rng,
+        withdrawal_sweep_txid,
+        signers_utxo_txid,
+        withdrawal_approval_tip,
+    )
+    .await;
+    store_withdrawal_output(&db, &id, withdrawal_sweep_txid, withdrawal_approval_tip).await;
+
+    // Different: the replaced sweep confirms instead, so the withdrawal's
+    // sweep can't confirm unless a reorg removes it.
+    extend_bitcoin_chain(&db, &mut chain, 1).await;
+    let block_hash = chain.chain_tip().block_hash;
+    store_confirmed_sweep(
+        &db,
+        &mut rng,
+        replaced_sweep_txid,
         signers_utxo_txid,
         block_hash,
     )

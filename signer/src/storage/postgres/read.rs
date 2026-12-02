@@ -127,13 +127,14 @@ pub struct PgRead;
 
 impl PgRead {
     /// Return the earliest confirmed sweep height at or above
-    /// `min_block_height`, excluding sweeps this signer approved or saw
-    /// confirmed on any fork below that height. That excludes every
-    /// ancestor of a sweep approved below that height, and sometimes an
-    /// older conflicting sweep, which delays rejection until a later
-    /// sweep confirms.
+    /// `min_block_height`, excluding sweeps in the withdrawal's approved
+    /// packages and sweeps this signer saw confirmed on any fork below
+    /// that height. That excludes every ancestor of the withdrawal's
+    /// sweeps. It can also exclude an older conflicting sweep that a reorg
+    /// moved, which delays rejection until a later sweep confirms.
     async fn get_least_txo_height<'e, E>(
         executor: &'e mut E,
+        id: &model::QualifiedRequestId,
         chain_tip: &model::BitcoinBlockHash,
         min_block_height: BitcoinBlockHeight,
     ) -> Result<Option<BitcoinBlockHeight>, Error>
@@ -152,17 +153,18 @@ impl PgRead {
               ON bb.block_hash = bt.block_hash
             WHERE bo.output_type = 'signers_output'
               AND bi.prevout_type = 'signers_input'
-              -- Skip sweeps this signer approved at or below the last
-              -- considered height. That includes earlier sweeps in
-              -- the withdrawal's package.
+              -- Skip sweeps in the packages that this signer approved
+              -- for the withdrawal request. Each chain tip has one
+              -- package, so these are the rows under its chain tips.
               AND NOT EXISTS (
                   SELECT 1
                   FROM sbtc_signer.bitcoin_tx_sighashes AS bts
-                  JOIN sbtc_signer.bitcoin_blocks AS approval
-                    ON approval.block_hash = bts.chain_tip
+                  JOIN sbtc_signer.bitcoin_withdrawals_outputs AS bwo
+                    ON bwo.bitcoin_chain_tip = bts.chain_tip
                   WHERE bts.txid = bi.txid
                     AND bts.prevout_type = 'signers_input'
-                    AND approval.block_height < $2
+                    AND bwo.request_id = $3
+                    AND bwo.stacks_block_hash = $4
               )
               -- Check every fork, since a reorg can move an ancestor of
               -- the withdrawal's sweep above the approval height.
@@ -180,6 +182,8 @@ impl PgRead {
         )
         .bind(chain_tip)
         .bind(i64::try_from(min_block_height).map_err(Error::ConversionDatabaseInt)?)
+        .bind(i64::try_from(id.request_id).map_err(Error::ConversionDatabaseInt)?)
+        .bind(id.block_hash)
         .fetch_optional(executor)
         .await
         .map_err(Error::SqlxQuery)
@@ -2339,7 +2343,8 @@ impl PgRead {
         //    comment).
         // 2. Find the least height of any sweep transaction confirmed in a
         //    block with height greater than the height returned from (1).
-        //    Skip sweeps approved or confirmed at or below that height.
+        //    Skip sweeps in the withdrawal's approved packages and sweeps
+        //    confirmed at or below that height.
         let last_considered_height = sqlx::query_scalar::<_, Option<BitcoinBlockHeight>>(
             r#"
             SELECT MAX(bb.block_height)
@@ -2370,7 +2375,7 @@ impl PgRead {
         // above.
         let chain_tip_hash = &bitcoin_chain_tip.block_hash;
         let least_txo_height =
-            Self::get_least_txo_height(executor, chain_tip_hash, min_block_height).await?;
+            Self::get_least_txo_height(executor, id, chain_tip_hash, min_block_height).await?;
         // If this returns None, then the sweep itself could be in the
         // mempool. If that's the case then this is definitely active.
         let Some(least_txo_height) = least_txo_height else {
