@@ -143,7 +143,7 @@ start_height = $STACKS_34_HEIGHT
 
 # stacks-core 4.1 requires these epochs in the list. Their heights default
 # to values the devenv never reaches, so the chain stays in epoch 3.4.
-# Epoch 4.0 must start in a reward phase, not a prepare phase.
+# Epoch 4.0 must not start in a prepare phase.
 [[burnchain.epochs]]
 epoch_name = "4.0"
 start_height = $STACKS_40_HEIGHT
