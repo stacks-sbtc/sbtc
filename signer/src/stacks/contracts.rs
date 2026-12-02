@@ -259,7 +259,7 @@ impl StxTransferV1 {
         ))
     }
 
-    /// Load the origin's wallet from the config or a stored rotation.
+    /// Load an allowlisted origin's wallet from its stored rotation.
     pub async fn load_origin_wallet<C>(&self, ctx: &C) -> Result<SignerWallet, Error>
     where
         C: Context + Send + Sync,
@@ -267,25 +267,19 @@ impl StxTransferV1 {
         let error = |msg| Error::StxTransferValidation(msg, self.origin.clone());
         let config = &ctx.config().signer;
 
-        let account = config
-            .stx_recovery_accounts
-            .iter()
-            .find(|account| account.address == self.origin);
-        let (signer_set, signatures_required) = match account {
-            Some(account) => (account.public_keys.clone(), account.signatures_required),
-            None => {
-                let origin = PrincipalData::from(self.origin.clone()).into();
-                let rotation = ctx
-                    .get_storage()
-                    .get_key_rotation_by_address(&origin)
-                    .await?
-                    .ok_or_else(|| error(StxTransferErrorMsg::UnknownOrigin))?;
-                let signer_set = rotation.signer_set.into_iter().collect::<BTreeSet<_>>();
-                (signer_set, rotation.signatures_required)
-            }
-        };
+        if !config.stx_recovery_addresses.contains(&self.origin) {
+            return Err(error(StxTransferErrorMsg::OriginNotAllowed));
+        }
+        let origin = PrincipalData::from(self.origin.clone()).into();
+        let rotation = ctx
+            .get_storage()
+            .get_key_rotation_by_address(&origin)
+            .await?
+            .ok_or_else(|| error(StxTransferErrorMsg::UnknownOrigin))?;
+        let signer_set = rotation.signer_set.into_iter().collect::<BTreeSet<_>>();
 
-        let wallet = SignerWallet::new(&signer_set, signatures_required, config.network, 0)?;
+        let wallet =
+            SignerWallet::new(&signer_set, rotation.signatures_required, config.network, 0)?;
         if wallet.address() != &self.origin {
             return Err(error(StxTransferErrorMsg::OriginAddressMismatch));
         }
@@ -343,7 +337,10 @@ pub enum StxTransferErrorMsg {
     /// The origin is the recipient.
     #[error("the origin is the current signer principal")]
     OriginIsRecipient,
-    /// The origin is in neither the config nor a stored rotation.
+    /// The origin is not in this signer's STX recovery allowlist.
+    #[error("the origin is not in the STX recovery allowlist")]
+    OriginNotAllowed,
+    /// No stored rotation has the origin address.
     #[error("the origin is not a known signer principal")]
     UnknownOrigin,
     /// The origin address does not match its signer set and threshold.
@@ -2137,12 +2134,12 @@ mod tests {
         Mismatched,
     }
 
-    /// A transfer of 1,000 microSTX and the context for it.
+    /// A transfer of 1,000 microSTX and the context for it. The burn
+    /// address is allowlisted but has no stored rotation.
     async fn stx_transfer_setup(
         balance: u128,
         locked: u128,
         keys: OriginKeys,
-        origin_in_config: bool,
     ) -> (impl Context, StxTransferV1) {
         let mut rng = get_rng();
         let defaults = TestContext::builder()
@@ -2166,19 +2163,11 @@ mod tests {
             .address()
             .clone();
 
-        let account = crate::config::StxRecoveryAccount {
-            address: origin.clone(),
-            public_keys: stored_keys.clone(),
-            signatures_required: 2,
-        };
+        let allowlist = vec![origin.clone(), StacksAddress::burn_address(false)];
         let ctx = TestContext::builder()
             .with_in_memory_storage()
             .with_mocked_clients()
-            .modify_settings(|settings| {
-                if origin_in_config {
-                    settings.signer.stx_recovery_accounts.push(account);
-                }
-            })
+            .modify_settings(|settings| settings.signer.stx_recovery_addresses = allowlist)
             .build();
 
         ctx.state().update_registry_signer_set_info(SignerSetInfo {
@@ -2191,18 +2180,16 @@ mod tests {
             .current_signer_set()
             .replace_signers(origin_keys.clone());
 
-        if !origin_in_config {
-            let rotation = crate::storage::model::KeyRotationEvent {
-                address: PrincipalData::from(origin.clone()).into(),
-                signer_set: stored_keys.into_iter().collect(),
-                signatures_required: 2,
-                ..fake::Faker.fake_with_rng(&mut rng)
-            };
-            ctx.get_storage_mut()
-                .write_rotate_keys_transaction(&rotation)
-                .await
-                .unwrap();
-        }
+        let rotation = crate::storage::model::KeyRotationEvent {
+            address: PrincipalData::from(origin.clone()).into(),
+            signer_set: stored_keys.into_iter().collect(),
+            signatures_required: 2,
+            ..fake::Faker.fake_with_rng(&mut rng)
+        };
+        ctx.get_storage_mut()
+            .write_rotate_keys_transaction(&rotation)
+            .await
+            .unwrap();
 
         ctx.with_stacks_client(|client| {
             client.expect_get_account().returning(move |_| {
@@ -2231,6 +2218,8 @@ mod tests {
         Some(StxTransferErrorMsg::OriginIsRecipient); "origin-is-recipient")]
     #[test_case::test_case(|t| t.origin = StacksAddress::burn_address(false), OriginKeys::WithSigner, 1_101_000, 0,
         Some(StxTransferErrorMsg::UnknownOrigin); "unknown-origin")]
+    #[test_case::test_case(|t| t.origin = StacksAddress::burn_address(true), OriginKeys::WithSigner, 1_101_000, 0,
+        Some(StxTransferErrorMsg::OriginNotAllowed); "origin-not-allowlisted")]
     #[test_case::test_case(|_| {}, OriginKeys::Mismatched, 1_101_000, 0,
         Some(StxTransferErrorMsg::OriginAddressMismatch); "origin-address-mismatch")]
     #[test_case::test_case(|_| {}, OriginKeys::WithoutSigner, 1_101_000, 0,
@@ -2249,7 +2238,7 @@ mod tests {
         locked: u128,
         expected: Option<StxTransferErrorMsg>,
     ) {
-        let (ctx, mut transfer) = stx_transfer_setup(balance, locked, keys, false).await;
+        let (ctx, mut transfer) = stx_transfer_setup(balance, locked, keys).await;
         mutate(&mut transfer);
 
         let result = transfer.validate(&ctx, STX_RECOVERY_TX_FEE_USTX).await;
@@ -2264,7 +2253,7 @@ mod tests {
 
     #[tokio::test]
     async fn stx_transfer_validation_needs_a_reachable_threshold() {
-        let (ctx, transfer) = stx_transfer_setup(1_101_000, 0, OriginKeys::WithSigner, false).await;
+        let (ctx, transfer) = stx_transfer_setup(1_101_000, 0, OriginKeys::WithSigner).await;
         let signer_set = ctx.state().current_signer_set();
         signer_set.replace_signers([ctx.config().signer.public_key()].into());
 
@@ -2282,7 +2271,7 @@ mod tests {
 
     #[tokio::test]
     async fn stx_transfer_validation_needs_the_fixed_fee() {
-        let (ctx, transfer) = stx_transfer_setup(1_101_000, 0, OriginKeys::WithSigner, false).await;
+        let (ctx, transfer) = stx_transfer_setup(1_101_000, 0, OriginKeys::WithSigner).await;
         let fee = STX_RECOVERY_TX_FEE_USTX - 1;
 
         match transfer.validate(&ctx, fee).await.unwrap_err() {
@@ -2291,14 +2280,5 @@ mod tests {
             }
             error => panic!("unexpected error: {error}"),
         }
-    }
-
-    #[tokio::test]
-    async fn stx_transfer_validation_accepts_a_configured_origin() {
-        let (ctx, transfer) = stx_transfer_setup(1_101_000, 0, OriginKeys::WithSigner, true).await;
-        transfer
-            .validate(&ctx, STX_RECOVERY_TX_FEE_USTX)
-            .await
-            .unwrap();
     }
 }

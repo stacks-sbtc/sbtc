@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use blockstack_lib::chainstate::stacks::StacksTransaction;
+use blockstack_lib::clarity::vm::types::PrincipalData;
 use blockstack_lib::types::chainstate::StacksAddress;
 use futures::Stream;
 use futures::StreamExt as _;
@@ -1301,22 +1302,22 @@ where
             }
         }
 
-        let config = &self.context.config().signer;
-        let configured = config
-            .stx_recovery_accounts
-            .iter()
-            .map(|account| (account.public_keys.clone(), account.signatures_required));
-        let rotations = self.context.get_storage().get_key_rotation_events().await?;
-        let stored = rotations.into_iter().map(|rotation| {
-            (
-                rotation.signer_set.into_iter().collect(),
-                rotation.signatures_required,
-            )
-        });
+        let storage = self.context.get_storage();
+        let mut signer_sets = Vec::new();
+        for address in &self.context.config().signer.stx_recovery_addresses {
+            let principal = PrincipalData::from(address.clone()).into();
+            match storage.get_key_rotation_by_address(&principal).await? {
+                Some(rotation) => signer_sets.push((
+                    rotation.signer_set.into_iter().collect(),
+                    rotation.signatures_required,
+                )),
+                None => tracing::debug!(%address, "no stored rotation for STX recovery address"),
+            }
+        }
 
         let state = self.context.state();
         let candidates = stx_recovery_candidates(
-            configured.chain(stored),
+            signer_sets,
             wallet.address(),
             self.context.config().signer.network,
             |key| state.current_signer_set().is_signer(key),
@@ -3655,7 +3656,7 @@ mod tests {
         let signer_sets = vec![
             signer_set(current.clone(), 2),
             signer_set(reachable_old.clone(), 2),
-            // The same principal again, e.g. from config and a rotation.
+            // The same principal again, e.g. listed twice in the config.
             signer_set(reachable_old.clone(), 2),
             signer_set(unreachable_old.clone(), 2),
             // Not a valid multi-sig wallet.

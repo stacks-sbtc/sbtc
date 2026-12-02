@@ -2778,7 +2778,7 @@ mod tests {
     #[tokio::test]
     async fn stacks_signing_wallet_uses_the_origin_for_stx_transfers() {
         let mut rng = get_rng();
-        let ctx = TestContext::builder()
+        let mut ctx = TestContext::builder()
             .with_in_memory_storage()
             .with_mocked_clients()
             .build();
@@ -2798,6 +2798,8 @@ mod tests {
 
         let origin_signer_set = random_keys(3);
         let origin = SignerWallet::new(&origin_signer_set, 2, network, 0).unwrap();
+        let allowlist = &mut ctx.config_mut().signer.stx_recovery_addresses;
+        allowlist.push(origin.address().clone());
         let rotation = model::KeyRotationEvent {
             address: clarity::vm::types::PrincipalData::from(origin.address().clone()).into(),
             signer_set: origin_signer_set.into_iter().collect(),

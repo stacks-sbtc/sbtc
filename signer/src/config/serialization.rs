@@ -183,6 +183,21 @@ where
         .map_err(serde::de::Error::custom)
 }
 
+/// Parse a list of standard Stacks addresses.
+pub fn parse_stacks_addresses<'de, D>(des: D) -> Result<Vec<StacksAddress>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <Vec<String>>::deserialize(des)?
+        .iter()
+        .map(|literal| {
+            PrincipalData::parse_standard_principal(literal)
+                .map(StacksAddress::from)
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
