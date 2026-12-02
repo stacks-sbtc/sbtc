@@ -361,6 +361,29 @@ async fn should_return_the_same_pending_deposit_requests_as_in_memory_store() {
     test_data.write_to(&in_memory_store).await;
     test_data.write_to(&pg_store).await;
 
+    // Only deposits locked to a stored key set are pending, so store the
+    // key sets of every other deposit.
+    let key_set_ids: BTreeSet<_> = test_data
+        .deposit_requests
+        .iter()
+        .map(|req| req.key_set_id)
+        .collect();
+    let known: BTreeSet<_> = key_set_ids.into_iter().step_by(2).collect();
+    for key_set_id in &known {
+        let key_set = model::SignerKeySet {
+            key_set_id: *key_set_id,
+            version: model::KeySetVersion::V1,
+            script_pubkey: ScriptPubKey::from(bitcoin::ScriptBuf::new()),
+            public_keys: BTreeSet::new(),
+            signatures_required: 1,
+        };
+        in_memory_store
+            .write_signer_key_set(&key_set)
+            .await
+            .unwrap();
+        pg_store.write_signer_key_set(&key_set).await.unwrap();
+    }
+
     let chain_tip = in_memory_store
         .get_bitcoin_canonical_chain_tip()
         .await
@@ -377,22 +400,26 @@ async fn should_return_the_same_pending_deposit_requests_as_in_memory_store() {
     );
 
     for signer_public_key in signer_set.iter() {
-        let mut pending_deposit_requests = in_memory_store
-            .get_pending_deposit_requests(&chain_tip, context_window, signer_public_key)
+        let pending = in_memory_store
+            .get_pending_deposit_requests(&chain_tip, context_window, signer_public_key, u16::MAX)
+            .await
+            .expect("failed to get pending deposit requests");
+        let pg_pending = pg_store
+            .get_pending_deposit_requests(&chain_tip, context_window, signer_public_key, u16::MAX)
             .await
             .expect("failed to get pending deposit requests");
 
-        pending_deposit_requests.sort();
-        assert!(!pending_deposit_requests.is_empty());
+        // Both stores agree on the requests and their oldest-first order.
+        assert!(pending.len() > 3);
+        assert_eq!(pending, pg_pending);
+        assert!(pending.iter().all(|req| known.contains(&req.key_set_id)));
 
-        let mut pg_pending_deposit_requests = pg_store
-            .get_pending_deposit_requests(&chain_tip, context_window, signer_public_key)
+        // The limit keeps the oldest requests.
+        let pg_limited = pg_store
+            .get_pending_deposit_requests(&chain_tip, context_window, signer_public_key, 3)
             .await
             .expect("failed to get pending deposit requests");
-
-        pg_pending_deposit_requests.sort();
-
-        assert_eq!(pending_deposit_requests, pg_pending_deposit_requests);
+        assert_eq!(pg_limited, pending[..3]);
     }
 
     signer::testing::storage::drop_db(pg_store).await;
@@ -425,19 +452,29 @@ async fn get_pending_deposit_requests_only_pending() {
     // There aren't any deposit requests in the database.
     let signer_public_key = setup.signers.signer_keys()[0];
     let pending_requests = db
-        .get_pending_deposit_requests(&chain_tip, 1000, &signer_public_key)
+        .get_pending_deposit_requests(&chain_tip, 1000, &signer_public_key, u16::MAX)
         .await
         .unwrap();
 
     assert!(pending_requests.is_empty());
 
-    // Now let's store a deposit request with no votes.
-    // `get_pending_deposit_requests` should return it now.
+    // Now let's store a deposit request with no votes. Its key set is
+    // not stored yet, so it is not pending.
     setup.store_deposit_txs(&db).await;
     setup.store_deposit_request(&db).await;
 
     let pending_requests = db
-        .get_pending_deposit_requests(&chain_tip, 1000, &signer_public_key)
+        .get_pending_deposit_requests(&chain_tip, 1000, &signer_public_key, u16::MAX)
+        .await
+        .unwrap();
+
+    assert!(pending_requests.is_empty());
+
+    // Once its key set is stored, `get_pending_deposit_requests` returns it.
+    setup.store_dkg_shares(&db).await;
+
+    let pending_requests = db
+        .get_pending_deposit_requests(&chain_tip, 1000, &signer_public_key, u16::MAX)
         .await
         .unwrap();
 
@@ -448,7 +485,7 @@ async fn get_pending_deposit_requests_only_pending() {
     setup.store_deposit_decisions(&db).await;
 
     let pending_requests = db
-        .get_pending_deposit_requests(&chain_tip, 1000, &signer_public_key)
+        .get_pending_deposit_requests(&chain_tip, 1000, &signer_public_key, u16::MAX)
         .await
         .unwrap();
 
