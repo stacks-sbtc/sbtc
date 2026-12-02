@@ -1284,18 +1284,11 @@ where
         chain_tip: &model::BitcoinBlockRef,
         wallet: &SignerWallet,
     ) -> Result<(), Error> {
-        // Don't fund a principal that a pending config-driven rotation will replace.
-        if self
-            .context
-            .config()
-            .signer
-            .is_dkg_disabled(chain_tip.block_height)
-        {
-            let target = RotateKeysV1::load(&self.context, chain_tip).await?;
-            let registry = self.context.state().registry_signer_set_info();
-            if !target.matches_registry(registry.as_ref()) {
-                return Ok(());
-            }
+        // Don't fund a principal that a pending rotation will replace.
+        let target = RotateKeysV1::load(&self.context, chain_tip).await?;
+        let registry = self.context.state().registry_signer_set_info();
+        if !target.matches_registry(registry.as_ref()) {
+            return Ok(());
         }
 
         let storage = self.context.get_storage();
