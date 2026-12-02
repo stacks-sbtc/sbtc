@@ -1284,7 +1284,7 @@ where
         chain_tip: &model::BitcoinBlockRef,
         wallet: &SignerWallet,
     ) -> Result<(), Error> {
-        // Only after DKG can a rotation be pending here; don't fund its old principal.
+        // Don't fund a principal that a pending config-driven rotation will replace.
         if self
             .context
             .config()

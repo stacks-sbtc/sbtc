@@ -2818,8 +2818,16 @@ mod tests {
             amount: 1_000,
         };
 
-        let wallet = stacks_signing_wallet(&ctx, &transfer.into()).await.unwrap();
+        let request = StacksTx::from(transfer.clone());
+        let wallet = stacks_signing_wallet(&ctx, &request).await.unwrap();
         assert_eq!(wallet.address(), origin.address());
+
+        // The signer rebuilds the coordinator's transaction exactly.
+        origin.set_nonce(7);
+        wallet.set_nonce(7);
+        let coordinator_tx = MultisigTx::new_tx(&transfer, &origin, 100_000);
+        let signer_tx = MultisigTx::new_tx(&request, &wallet, 100_000);
+        assert_eq!(coordinator_tx.tx().txid(), signer_tx.tx().txid());
 
         let deploy = StacksTx::SmartContract(SmartContract::SbtcRegistry);
         let wallet = stacks_signing_wallet(&ctx, &deploy).await.unwrap();

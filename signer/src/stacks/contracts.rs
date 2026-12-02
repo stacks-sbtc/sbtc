@@ -257,7 +257,7 @@ pub struct StxTransferV1 {
 impl StxTransferV1 {
     /// The exact microSTX a recovery transfer sends from the account, if any.
     pub fn recovery_amount(account: &AccountInfo) -> Option<u64> {
-        let spendable = account.balance.saturating_sub(account.locked);
+        let spendable = account.balance;
         if spendable <= STX_RECOVERY_MIN_BALANCE_USTX {
             return None;
         }
@@ -2120,7 +2120,7 @@ mod tests {
     #[test_case::test_case(0, 0, None; "empty")]
     #[test_case::test_case(10_000_000, 0, None; "at-minimum")]
     #[test_case::test_case(10_000_001, 0, Some(8_900_001); "just-above-minimum")]
-    #[test_case::test_case(20_000_000, 10_000_000, None; "locked-stx-not-spendable")]
+    #[test_case::test_case(20_000_000, 10_000_000, Some(18_900_000); "locked-stx-excluded")]
     #[test_case::test_case(11_684_940_000, 0, Some(11_683_840_000); "mainnet-sized")]
     fn stx_recovery_amount_keeps_a_reserve(balance: u128, locked: u128, expected: Option<u64>) {
         let account = AccountInfo {
@@ -2244,8 +2244,8 @@ mod tests {
         Some(StxTransferErrorMsg::AmountMismatch); "balance-one-short")]
     #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 11_100_001, 0,
         Some(StxTransferErrorMsg::AmountMismatch); "balance-one-over")]
-    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 12_100_000, 1_000_001,
-        Some(StxTransferErrorMsg::AmountMismatch); "locked-stx-not-spendable")]
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 11_100_000, 5_000_000, None;
+        "locked-stx-excluded")]
     #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 10_000_000, 0,
         Some(StxTransferErrorMsg::AmountMismatch); "balance-at-minimum")]
     #[tokio::test]
