@@ -69,7 +69,8 @@ const DEFAULT_MAINNET_EVEN_FEES_BLOCK_HEIGHT: BitcoinBlockHeight =
     BitcoinBlockHeight::new(u64::MAX);
 
 /// The default testnet activation height for even fee assessment.
-const DEFAULT_TESTNET_EVEN_FEES_BLOCK_HEIGHT: BitcoinBlockHeight = BitcoinBlockHeight::new(255);
+const DEFAULT_TESTNET_EVEN_FEES_BLOCK_HEIGHT: BitcoinBlockHeight =
+    BitcoinBlockHeight::new(u64::MAX);
 
 /// Trait for validating configuration values.
 trait Validatable {
