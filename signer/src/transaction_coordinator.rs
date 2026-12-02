@@ -417,17 +417,18 @@ where
             return Ok(());
         }
 
+        // Submit early so the transfer can confirm before the response transactions.
+        let recover_stx_fut = self.recover_stx_from_old_principals(&bitcoin_chain_tip, &wallet);
+        if let Err(error) = recover_stx_fut.await {
+            tracing::warn!(%error, "failed to recover STX from old signer principals");
+        }
+
         let bitcoin_signer_set = BitcoinSignerSet::load(&self.context, &bitcoin_chain_tip).await?;
         let bitcoin_processing_fut = self
             .construct_and_sign_bitcoin_sbtc_transactions(&bitcoin_chain_tip, &bitcoin_signer_set);
 
         if let Err(error) = bitcoin_processing_fut.await {
             tracing::error!(%error, "failed to construct and sign bitcoin transactions");
-        }
-
-        let recover_stx_fut = self.recover_stx_from_old_principals(&bitcoin_chain_tip, &wallet);
-        if let Err(error) = recover_stx_fut.await {
-            tracing::warn!(%error, "failed to recover STX from old signer principals");
         }
 
         self.construct_and_sign_stacks_response_transactions(&bitcoin_chain_tip, &wallet)
