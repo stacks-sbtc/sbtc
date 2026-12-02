@@ -464,8 +464,7 @@ pub struct SignerConfig {
     /// The aggregate key constructed during the signers' first DKG. It was
     /// used to lock the first UTXO created by the signers.
     pub bootstrap_aggregate_key: Option<PublicKey>,
-    /// Old signer principals to recover STX from, in addition to those in
-    /// the stored key rotations.
+    /// Old signer principals to recover STX from, beyond stored rotations.
     #[serde(default)]
     pub stx_recovery_accounts: Vec<StxRecoveryAccount>,
 }

@@ -1286,8 +1286,7 @@ where
         chain_tip: &model::BitcoinBlockRef,
         wallet: &SignerWallet,
     ) -> Result<(), Error> {
-        // Don't fund a principal that a pending rotation will replace. Only
-        // once DKG is disabled can the tenure reach here with one pending.
+        // Only after DKG can a rotation be pending here; don't fund its old principal.
         if self
             .context
             .config()
@@ -2790,8 +2789,7 @@ fn stx_recovery_amount(account: &AccountInfo) -> Option<u64> {
     u64::try_from(StxTransferV1::max_amount(spendable)).ok()
 }
 
-/// The wallet of each old signer principal whose threshold of keys is
-/// reachable.
+/// Wallets of old signer principals whose threshold is reachable.
 fn stx_recovery_candidates(
     signer_sets: impl IntoIterator<Item = (BTreeSet<PublicKey>, u16)>,
     recipient: &StacksAddress,

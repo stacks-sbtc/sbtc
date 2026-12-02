@@ -22,8 +22,7 @@ pub enum SignerConfigError {
     #[error("The network set in the config must match the network kind of the deployer address")]
     NetworkDeployerMismatch,
 
-    /// An STX recovery account's address does not match its keys and
-    /// threshold.
+    /// An STX recovery account's address doesn't match its keys.
     #[error("STX recovery account {0} does not match its public keys and threshold")]
     StxRecoveryAddressMismatch(String),
 

@@ -68,8 +68,7 @@ use super::api::StacksInteract;
 
 /// STX left in an old signer principal after a recovery transfer.
 pub const STX_RECOVERY_RESERVE_USTX: u64 = 1_000_000;
-/// The fee for an STX recovery transfer. It pays over 10 microSTX per byte
-/// for the largest signer set, 128-of-128 at 8,568 bytes.
+/// The fixed STX recovery fee, enough for the largest signer set.
 pub const STX_RECOVERY_TX_FEE_USTX: u64 = 100_000;
 
 /// The collection sBTC smart contract objects.
@@ -253,15 +252,14 @@ pub struct StxTransferV1 {
 }
 
 impl StxTransferV1 {
-    /// The most microSTX an origin with this spendable balance may send.
+    /// The exact microSTX a recovery transfer sends.
     pub fn max_amount(spendable: u128) -> u128 {
         spendable.saturating_sub(u128::from(
             STX_RECOVERY_RESERVE_USTX + STX_RECOVERY_TX_FEE_USTX,
         ))
     }
 
-    /// Load the origin's multi-sig wallet from the config or a stored key
-    /// rotation.
+    /// Load the origin's wallet from the config or a stored rotation.
     pub async fn load_origin_wallet<C>(&self, ctx: &C) -> Result<SignerWallet, Error>
     where
         C: Context + Send + Sync,
@@ -328,8 +326,8 @@ impl StxTransferV1 {
         }
         let account = ctx.get_stacks_client().get_account(&self.origin).await?;
         let spendable = account.balance.saturating_sub(account.locked);
-        if u128::from(self.amount) > Self::max_amount(spendable) {
-            return Err(error(StxTransferErrorMsg::InsufficientBalance));
+        if u128::from(self.amount) != Self::max_amount(spendable) {
+            return Err(error(StxTransferErrorMsg::AmountMismatch));
         }
 
         Ok(())
@@ -345,7 +343,7 @@ pub enum StxTransferErrorMsg {
     /// The origin is the recipient.
     #[error("the origin is the current signer principal")]
     OriginIsRecipient,
-    /// No configured account or stored key rotation has the origin address.
+    /// The origin is in neither the config nor a stored rotation.
     #[error("the origin is not a known signer principal")]
     UnknownOrigin,
     /// The origin address does not match its signer set and threshold.
@@ -360,9 +358,9 @@ pub enum StxTransferErrorMsg {
     /// The fee is not the fixed STX recovery fee.
     #[error("the fee is not the fixed STX recovery fee")]
     FeeMismatch,
-    /// The amount plus the fee and reserve exceeds the spendable balance.
-    #[error("the amount plus the fee and reserve exceeds the origin's spendable balance")]
-    InsufficientBalance,
+    /// The amount is not the expected recovery amount.
+    #[error("the amount is not the expected recovery amount")]
+    AmountMismatch,
 }
 
 impl AsTxPayload for StxTransferV1 {
@@ -2238,9 +2236,11 @@ mod tests {
     #[test_case::test_case(|_| {}, OriginKeys::WithoutSigner, 1_101_000, 0,
         Some(StxTransferErrorMsg::NotInOriginSignerSet); "signer-not-in-origin-set")]
     #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 1_100_999, 0,
-        Some(StxTransferErrorMsg::InsufficientBalance); "balance-one-short")]
+        Some(StxTransferErrorMsg::AmountMismatch); "balance-one-short")]
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 1_101_001, 0,
+        Some(StxTransferErrorMsg::AmountMismatch); "balance-one-over")]
     #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 2_101_000, 1_000_001,
-        Some(StxTransferErrorMsg::InsufficientBalance); "locked-stx-not-spendable")]
+        Some(StxTransferErrorMsg::AmountMismatch); "locked-stx-not-spendable")]
     #[tokio::test]
     async fn stx_transfer_validation(
         mutate: fn(&mut StxTransferV1),

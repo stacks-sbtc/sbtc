@@ -1034,8 +1034,7 @@ async fn should_return_the_same_last_key_rotation_as_in_memory_store() {
     signer::testing::storage::drop_db(pg_store).await;
 }
 
-/// Postgres and in-memory stores return all rotations, reorged ones too,
-/// in the same order.
+/// Both stores return all rotations, reorged ones too, in the same order.
 #[tokio::test]
 async fn get_key_rotation_events_returns_all_rotations() {
     let pg_store = testing::storage::new_test_database().await;
