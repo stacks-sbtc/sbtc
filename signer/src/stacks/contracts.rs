@@ -66,6 +66,12 @@ use sbtc::WITHDRAWAL_MIN_CONFIRMATIONS;
 
 use super::api::StacksInteract;
 
+/// STX left in an old signer principal after a recovery transfer.
+pub const STX_RECOVERY_RESERVE_USTX: u64 = 1_000_000;
+/// The fee for an STX recovery transfer. It pays over 10 microSTX per byte
+/// for the largest signer set, 128-of-128 at 8,568 bytes.
+pub const STX_RECOVERY_TX_FEE_USTX: u64 = 100_000;
+
 /// The collection sBTC smart contract objects.
 ///
 /// The registry and token contracts need to be deployed first and second
@@ -234,12 +240,6 @@ impl From<StxTransferV1> for StacksTx {
         StacksTx::StxTransfer(val)
     }
 }
-
-/// STX left in an old signer principal after a recovery transfer.
-pub const STX_RECOVERY_RESERVE_USTX: u64 = 1_000_000;
-/// The fee for an STX recovery transfer. It pays over 10 microSTX per byte
-/// for the largest signer set, 128-of-128 at 8,568 bytes.
-pub const STX_RECOVERY_TX_FEE_USTX: u64 = 100_000;
 
 /// An STX transfer from a previous signer principal to the current one.
 #[derive(Clone, Debug, Hash, PartialEq)]

@@ -122,6 +122,9 @@ const FEE_RETRY_TARGET_BLOCKS: u16 = {
     taget_block
 };
 
+/// Old signer principals with this much spendable STX or less are skipped.
+const STX_RECOVERY_MIN_BALANCE_USTX: u128 = 10_000_000;
+
 /// # Transaction coordinator event loop
 ///
 /// This struct contains the implementation of the transaction coordinator
@@ -2777,9 +2780,6 @@ where
 
     Ok((needs_verification, needs_rotate_key))
 }
-
-/// Old signer principals with this much spendable STX or less are skipped.
-const STX_RECOVERY_MIN_BALANCE_USTX: u128 = 10_000_000;
 
 /// The microSTX to move out of an old signer principal, if any.
 fn stx_recovery_amount(account: &AccountInfo) -> Option<u64> {
