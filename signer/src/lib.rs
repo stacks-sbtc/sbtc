@@ -112,6 +112,15 @@ pub const MAX_MEMPOOL_PACKAGE_TX_COUNT: u64 = 25;
 /// transactions in one Bitcoin pre-sign request.
 pub const MAX_DEPOSITS_PER_BITCOIN_PACKAGE: usize = 50;
 
+/// The maximum number of Emily deposit requests the block observer
+/// validates per bitcoin block
+pub const MAX_DEPOSIT_VALIDATIONS_PER_BLOCK: usize = 100;
+
+const _: () = assert!(
+    MAX_DEPOSIT_VALIDATIONS_PER_BLOCK >= MAX_DEPOSITS_PER_BITCOIN_PACKAGE,
+    "validating fewer deposits than a package sweeps would throttle sweeps"
+);
+
 /// The maximum number of v1 Bitcoin signing rounds retained in the replay
 /// cache. This holds two full Bitcoin blocks, each containing at most 50
 /// deposit inputs and 25 signer inputs: 2 * (50 + 25) = 150 sighashes.
