@@ -231,6 +231,10 @@ impl DbRead for SharedStore {
         context_window: u16,
     ) -> Result<HashSet<bitcoin::OutPoint>, Error> {
         let store = self.lock().await;
+        // Postgres reads the window from the canonical flags.
+        if !store.canonical_bitcoin_blocks.contains_key(chain_tip) {
+            return Ok(HashSet::new());
+        }
         Ok(store
             .get_deposit_requests(chain_tip, context_window)
             .iter()

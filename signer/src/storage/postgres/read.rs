@@ -1364,11 +1364,18 @@ impl PgRead {
         let rows = sqlx::query_as::<_, (model::BitcoinTxId, i32)>(
             r#"
             SELECT dr.txid, dr.output_index
-            FROM bitcoin_blockchain_of($1, $2) AS blocks_in_window
+            FROM sbtc_signer.bitcoin_blocks AS tip
+            JOIN sbtc_signer.bitcoin_blocks AS blocks_in_window
+              ON blocks_in_window.is_canonical
+             AND blocks_in_window.block_height <= tip.block_height
+             AND blocks_in_window.block_height > tip.block_height - $2
             JOIN sbtc_signer.bitcoin_transactions AS bt
               ON bt.block_hash = blocks_in_window.block_hash
             JOIN sbtc_signer.deposit_requests AS dr
               ON dr.txid = bt.txid
+            WHERE tip.block_hash = $1
+              -- The canonical blocks below a canonical tip are its ancestors.
+              AND tip.is_canonical
             "#,
         )
         .bind(chain_tip)

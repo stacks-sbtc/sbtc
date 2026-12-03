@@ -123,7 +123,8 @@ pub trait DbRead {
     ) -> impl Future<Output = Result<bool, Error>> + Send;
 
     /// Outpoints of stored deposit requests confirmed within
-    /// `context_window` blocks of `chain_tip`.
+    /// `context_window` blocks of `chain_tip`, or none if `chain_tip` isn't
+    /// marked canonical.
     fn get_confirmed_deposit_outpoints(
         &self,
         chain_tip: &model::BitcoinBlockHash,
