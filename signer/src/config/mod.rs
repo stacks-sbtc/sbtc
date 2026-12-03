@@ -25,7 +25,6 @@ use crate::config::serialization::duration_milliseconds_deserializer;
 use crate::config::serialization::duration_seconds_deserializer;
 use crate::config::serialization::p2p_multiaddr_deserializer_vec;
 use crate::config::serialization::parse_stacks_address;
-use crate::config::serialization::parse_stacks_addresses;
 use crate::config::serialization::private_key_deserializer;
 use crate::config::serialization::url_deserializer_single;
 use crate::config::serialization::url_deserializer_vec;
@@ -465,9 +464,6 @@ pub struct SignerConfig {
     /// The aggregate key constructed during the signers' first DKG. It was
     /// used to lock the first UTXO created by the signers.
     pub bootstrap_aggregate_key: Option<PublicKey>,
-    /// Old signer principals that may be emptied into the current one.
-    #[serde(default, deserialize_with = "parse_stacks_addresses")]
-    pub stx_recovery_addresses: Vec<StacksAddress>,
 }
 
 impl Validatable for SignerConfig {
@@ -646,7 +642,6 @@ impl Settings {
             .list_separator(",")
             .try_parsing(true)
             .with_list_parse_key("signer.bootstrap_signing_set")
-            .with_list_parse_key("signer.stx_recovery_addresses")
             .with_list_parse_key("signer.p2p.seeds")
             .with_list_parse_key("signer.p2p.listen_on")
             .with_list_parse_key("signer.p2p.public_endpoints")
@@ -1900,21 +1895,5 @@ mod tests {
             settings.unwrap_err(),
             ConfigError::Message(msg) if msg == SignerConfigError::UnsupportedDatabaseDriver(driver.to_string()).to_string()
         ));
-    }
-
-    #[test]
-    fn stx_recovery_addresses_load_from_environment() {
-        clear_env();
-
-        let defaults = Settings::new_from_default_config().unwrap();
-        assert!(defaults.signer.stx_recovery_addresses.is_empty());
-
-        let address = SignerWallet::load_boostrap_wallet(&defaults.signer)
-            .unwrap()
-            .address()
-            .clone();
-        set_var("SIGNER_SIGNER__STX_RECOVERY_ADDRESSES", address.to_string());
-        let settings = Settings::new_from_default_config().unwrap();
-        assert_eq!(settings.signer.stx_recovery_addresses, vec![address]);
     }
 }

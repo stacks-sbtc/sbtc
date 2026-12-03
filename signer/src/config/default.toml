@@ -173,13 +173,6 @@ bootstrap_signing_set = [
 # Required: true Environment: SIGNER_SIGNER__BOOTSTRAP_SIGNATURES_REQUIRED
 bootstrap_signatures_required = 2
 
-# Old signer principals that may be emptied into the current one. Signers
-# only sign transfers from these, and need their key rotation stored.
-#
-# Required: false
-# Environment: SIGNER_SIGNER__STX_RECOVERY_ADDRESSES
-# stx_recovery_addresses = ["SN..."]
-
 # Seconds to wait before processing a new Bitcoin block.
 # Required: true
 # Environment: SIGNER_SIGNER__BITCOIN_PROCESSING_DELAY

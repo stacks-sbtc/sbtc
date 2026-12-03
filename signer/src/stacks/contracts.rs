@@ -265,7 +265,7 @@ impl StxTransferV1 {
         u64::try_from(amount).ok()
     }
 
-    /// Load an allowlisted origin's wallet from its stored rotation.
+    /// Load the origin's wallet from its stored rotation.
     pub async fn load_origin_wallet<C>(&self, ctx: &C) -> Result<SignerWallet, Error>
     where
         C: Context + Send + Sync,
@@ -273,9 +273,6 @@ impl StxTransferV1 {
         let error = |msg| Error::StxTransferValidation(msg, self.origin.clone());
         let config = &ctx.config().signer;
 
-        if !config.stx_recovery_addresses.contains(&self.origin) {
-            return Err(error(StxTransferErrorMsg::OriginNotAllowed));
-        }
         let origin = PrincipalData::from(self.origin.clone()).into();
         let rotation = ctx
             .get_storage()
@@ -342,9 +339,6 @@ pub enum StxTransferErrorMsg {
     /// The origin is the recipient.
     #[error("the origin is the current signer principal")]
     OriginIsRecipient,
-    /// The origin is not in this signer's STX recovery allowlist.
-    #[error("the origin is not in the STX recovery allowlist")]
-    OriginNotAllowed,
     /// No stored rotation has the origin address.
     #[error("the origin is not a known signer principal")]
     UnknownOrigin,
@@ -2150,22 +2144,23 @@ mod tests {
         Mismatched,
     }
 
-    /// A transfer of 10 STX and the context for it. The burn
-    /// address is allowlisted but has no stored rotation.
+    /// A transfer of 10 STX and the context for it.
     async fn stx_transfer_setup(
         balance: u128,
         locked: u128,
         keys: OriginKeys,
     ) -> (impl Context, StxTransferV1) {
         let mut rng = get_rng();
-        let defaults = TestContext::builder()
+        let ctx = TestContext::builder()
             .with_in_memory_storage()
             .with_mocked_clients()
             .build();
-        let network = defaults.config().signer.network;
+        let network = ctx.config().signer.network;
 
         let mut with_signer = random_keys(2);
-        with_signer.insert(defaults.config().signer.public_key());
+        with_signer.insert(ctx.config().signer.public_key());
+        // The origin address comes from `origin_keys`, and the stored
+        // rotation holds `stored_keys`; they differ only for `Mismatched`.
         let (origin_keys, stored_keys) = match keys {
             OriginKeys::WithSigner => (with_signer.clone(), with_signer),
             OriginKeys::WithoutSigner => {
@@ -2178,13 +2173,6 @@ mod tests {
             .unwrap()
             .address()
             .clone();
-
-        let allowlist = vec![origin.clone(), StacksAddress::burn_address(false)];
-        let ctx = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .modify_settings(|settings| settings.signer.stx_recovery_addresses = allowlist)
-            .build();
 
         ctx.state().update_registry_signer_set_info(SignerSetInfo {
             aggregate_key: fake::Faker.fake_with_rng(&mut rng),
@@ -2234,8 +2222,6 @@ mod tests {
         Some(StxTransferErrorMsg::OriginIsRecipient); "origin-is-recipient")]
     #[test_case::test_case(|t| t.origin = StacksAddress::burn_address(false), OriginKeys::WithSigner, 11_100_000, 0,
         Some(StxTransferErrorMsg::UnknownOrigin); "unknown-origin")]
-    #[test_case::test_case(|t| t.origin = StacksAddress::burn_address(true), OriginKeys::WithSigner, 11_100_000, 0,
-        Some(StxTransferErrorMsg::OriginNotAllowed); "origin-not-allowlisted")]
     #[test_case::test_case(|_| {}, OriginKeys::Mismatched, 11_100_000, 0,
         Some(StxTransferErrorMsg::OriginAddressMismatch); "origin-address-mismatch")]
     #[test_case::test_case(|_| {}, OriginKeys::WithoutSigner, 11_100_000, 0,
