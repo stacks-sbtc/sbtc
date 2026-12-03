@@ -122,12 +122,10 @@ pub trait DbRead {
         output_index: u32,
     ) -> impl Future<Output = Result<bool, Error>> + Send;
 
-    /// Outpoints of stored deposit requests confirmed within
-    /// `context_window` blocks of `chain_tip`, or none if `chain_tip` isn't
-    /// marked canonical.
+    /// Outpoints of stored deposit requests confirmed in the newest
+    /// `context_window` blocks marked canonical.
     fn get_confirmed_deposit_outpoints(
         &self,
-        chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
     ) -> impl Future<Output = Result<HashSet<bitcoin::OutPoint>, Error>> + Send;
 

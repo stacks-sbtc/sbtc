@@ -227,16 +227,19 @@ impl DbRead for SharedStore {
 
     async fn get_confirmed_deposit_outpoints(
         &self,
-        chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
     ) -> Result<HashSet<bitcoin::OutPoint>, Error> {
         let store = self.lock().await;
-        // Postgres reads the window from the canonical flags.
-        if !store.canonical_bitcoin_blocks.contains_key(chain_tip) {
+        // The canonical blocks are the ancestors of the highest one.
+        let Some(tip) = store
+            .canonical_bitcoin_blocks
+            .values()
+            .max_by_key(|block| block.block_height)
+        else {
             return Ok(HashSet::new());
-        }
+        };
         Ok(store
-            .get_deposit_requests(chain_tip, context_window)
+            .get_deposit_requests(&tip.block_hash, context_window)
             .iter()
             .map(model::DepositRequest::outpoint)
             .collect())
@@ -944,11 +947,10 @@ impl DbRead for InMemoryTransaction {
 
     async fn get_confirmed_deposit_outpoints(
         &self,
-        chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
     ) -> Result<HashSet<bitcoin::OutPoint>, Error> {
         self.store
-            .get_confirmed_deposit_outpoints(chain_tip, context_window)
+            .get_confirmed_deposit_outpoints(context_window)
             .await
     }
 

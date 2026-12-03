@@ -216,9 +216,7 @@ where
                     }
 
                     tracing::info!("loading latest deposit requests from Emily");
-                    let deposits =
-                        self.load_latest_deposit_requests(&chain_tip.block_hash, &mut rng);
-                    if let Err(error) = deposits.await {
+                    if let Err(error) = self.load_latest_deposit_requests(&mut rng).await {
                         tracing::error!(%error, "could not load latest deposit requests from Emily");
                     }
 
@@ -245,17 +243,13 @@ impl<C: Context, B> BlockObserver<C, B> {
     ///
     /// Requests already stored within the context window are skipped
     #[tracing::instrument(skip_all)]
-    async fn load_latest_deposit_requests(
-        &self,
-        chain_tip: &BitcoinBlockHash,
-        rng: &mut impl Rng,
-    ) -> Result<(), Error> {
+    async fn load_latest_deposit_requests(&self, rng: &mut impl Rng) -> Result<(), Error> {
         let requests = self.context.get_emily_client().get_deposits().await?;
         let context_window = self.context.config().signer.context_window;
         let known = self
             .context
             .get_storage()
-            .get_confirmed_deposit_outpoints(chain_tip, context_window)
+            .get_confirmed_deposit_outpoints(context_window)
             .await?;
 
         let fetched = requests.len();
@@ -1354,9 +1348,8 @@ mod tests {
             assert_eq!(db.deposit_requests.len(), 0);
         }
 
-        let chain_tip = block_hash.unwrap().into();
         block_observer
-            .load_latest_deposit_requests(&chain_tip, &mut rng)
+            .load_latest_deposit_requests(&mut rng)
             .await
             .unwrap();
         // Only the transactions from tx_setup0 and tx_setup3 were valid.
@@ -1446,9 +1439,8 @@ mod tests {
             bitcoin_block_source: (),
         };
 
-        let chain_tip = block_hash.unwrap().into();
         block_observer
-            .load_latest_deposit_requests(&chain_tip, &mut rng)
+            .load_latest_deposit_requests(&mut rng)
             .await
             .unwrap();
 
@@ -1498,17 +1490,17 @@ mod tests {
         test_harness.add_pending_deposits(&requests);
 
         let storage = storage::memory::Store::new_shared();
-        let (block_observer, chain_tip) = observer_on_harness_chain(&test_harness, &storage).await;
+        let block_observer = observer_on_harness_chain(&test_harness, &storage).await;
 
         block_observer
-            .load_latest_deposit_requests(&chain_tip, &mut rng)
+            .load_latest_deposit_requests(&mut rng)
             .await
             .unwrap();
         let stored = stored_outpoints(&storage).await;
         assert_eq!(stored.len(), MAX_DEPOSIT_VALIDATIONS_PER_BLOCK);
 
         block_observer
-            .load_latest_deposit_requests(&chain_tip, &mut rng)
+            .load_latest_deposit_requests(&mut rng)
             .await
             .unwrap();
         let all: BTreeSet<_> = requests.iter().map(|request| request.outpoint).collect();
@@ -1553,7 +1545,7 @@ mod tests {
         test_harness.add_pending_deposits(&requests);
 
         let storage = storage::memory::Store::new_shared();
-        let (block_observer, chain_tip) = observer_on_harness_chain(&test_harness, &storage).await;
+        let block_observer = observer_on_harness_chain(&test_harness, &storage).await;
 
         // Each block picks the deposit with probability 100/201, so 40
         // blocks miss it with probability below 1e-11.
@@ -1564,7 +1556,7 @@ mod tests {
                 "the deposit was not validated in {blocks} blocks"
             );
             block_observer
-                .load_latest_deposit_requests(&chain_tip, &mut rng)
+                .load_latest_deposit_requests(&mut rng)
                 .await
                 .unwrap();
             blocks += 1;
@@ -1572,17 +1564,14 @@ mod tests {
     }
 
     /// An observer over the bitcoin chain of `test_harness`, which it
-    /// stores and marks canonical, and that chain's tip.
+    /// stores and marks canonical.
     async fn observer_on_harness_chain(
         test_harness: &TestHarness,
         storage: &storage::memory::SharedStore,
-    ) -> (
-        BlockObserver<
-            TestContext<storage::memory::SharedStore, TestHarness, TestHarness, TestHarness>,
-            (),
-        >,
-        BitcoinBlockHash,
-    ) {
+    ) -> BlockObserver<
+        TestContext<storage::memory::SharedStore, TestHarness, TestHarness, TestHarness>,
+        (),
+    > {
         let min_height = test_harness.min_block_height();
         let ctx = TestContext::builder()
             .with_storage(storage.clone())
@@ -1600,7 +1589,7 @@ mod tests {
             .process_bitcoin_chain_tip(chain_tip)
             .await
             .unwrap();
-        (block_observer, chain_tip.into())
+        block_observer
     }
 
     async fn stored_outpoints(storage: &storage::memory::SharedStore) -> BTreeSet<OutPoint> {

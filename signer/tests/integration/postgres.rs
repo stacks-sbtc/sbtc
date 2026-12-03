@@ -2261,7 +2261,7 @@ async fn deposit_request_exists_works() {
     signer::testing::storage::drop_db(db).await;
 }
 
-/// [`DbRead::get_confirmed_deposit_outpoints`] returns the deposits in the context window, none for a tip off the canonical chain, and Postgres agrees with the in-memory store.
+/// [`DbRead::get_confirmed_deposit_outpoints`] returns the deposits in the newest canonical blocks, follows a reorg, and Postgres agrees with the in-memory store.
 #[tokio::test]
 async fn get_confirmed_deposit_outpoints_returns_deposits_in_the_context_window() {
     let pg_store = testing::storage::new_test_database().await;
@@ -2292,29 +2292,34 @@ async fn get_confirmed_deposit_outpoints_returns_deposits_in_the_context_window(
         .iter()
         .max_by_key(|block| (block.block_height, block.block_hash))
         .unwrap();
-    pg_store
-        .set_canonical_bitcoin_blockchain(&chain_tip.block_hash)
-        .await
-        .unwrap();
-    in_memory_store
-        .set_canonical_bitcoin_blockchain(&chain_tip.block_hash)
-        .await
-        .unwrap();
-
-    let canonical_chain: Vec<BitcoinBlockHash> =
-        std::iter::successors(Some(chain_tip.clone()), |block| {
+    let ancestors = |tip: &model::BitcoinBlock| -> Vec<BitcoinBlockHash> {
+        std::iter::successors(Some(tip.clone()), |block| {
             test_data.get_bitcoin_block(&block.parent_hash)
         })
         .map(|block| block.block_hash)
-        .collect();
-    // The parent is canonical too, but the tip is above its window.
-    for depth in [0, 1] {
-        let tip = canonical_chain[depth];
-        let window: HashSet<BitcoinBlockHash> = canonical_chain
-            .iter()
-            .skip(depth)
+        .collect()
+    };
+    let canonical_chain = ancestors(chain_tip);
+    let fork = test_data
+        .bitcoin_blocks
+        .iter()
+        .find(|block| !canonical_chain.contains(&block.block_hash))
+        .unwrap();
+
+    // The second tip is a reorg onto a fork.
+    for tip in [chain_tip, fork] {
+        pg_store
+            .set_canonical_bitcoin_blockchain(&tip.block_hash)
+            .await
+            .unwrap();
+        in_memory_store
+            .set_canonical_bitcoin_blockchain(&tip.block_hash)
+            .await
+            .unwrap();
+
+        let window: HashSet<BitcoinBlockHash> = ancestors(tip)
+            .into_iter()
             .take(context_window as usize)
-            .copied()
             .collect();
         let txids_in_window: HashSet<BitcoinTxId> = test_data
             .bitcoin_transactions
@@ -2332,33 +2337,16 @@ async fn get_confirmed_deposit_outpoints_returns_deposits_in_the_context_window(
         assert!(expected.len() < test_data.deposit_requests.len());
 
         let pg_confirmed = pg_store
-            .get_confirmed_deposit_outpoints(&tip, context_window)
+            .get_confirmed_deposit_outpoints(context_window)
             .await
             .unwrap();
         let in_memory_confirmed = in_memory_store
-            .get_confirmed_deposit_outpoints(&tip, context_window)
+            .get_confirmed_deposit_outpoints(context_window)
             .await
             .unwrap();
         assert_eq!(pg_confirmed, expected);
         assert_eq!(in_memory_confirmed, expected);
     }
-
-    // The canonical blocks at a fork's heights aren't its ancestors.
-    let fork = test_data
-        .bitcoin_blocks
-        .iter()
-        .find(|block| !canonical_chain.contains(&block.block_hash))
-        .unwrap();
-    let pg_confirmed = pg_store
-        .get_confirmed_deposit_outpoints(&fork.block_hash, context_window)
-        .await
-        .unwrap();
-    let in_memory_confirmed = in_memory_store
-        .get_confirmed_deposit_outpoints(&fork.block_hash, context_window)
-        .await
-        .unwrap();
-    assert!(pg_confirmed.is_empty());
-    assert!(in_memory_confirmed.is_empty());
 
     signer::testing::storage::drop_db(pg_store).await;
 }
