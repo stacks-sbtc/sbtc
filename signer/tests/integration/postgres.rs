@@ -356,33 +356,33 @@ async fn should_return_the_same_pending_deposit_requests_as_in_memory_store() {
         consecutive_blocks: false,
     };
     let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
-    let test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
+    let mut test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
+
+    // Generated deposits share one key set. Lock every other deposit,
+    // so some in every block, to a key set that is never stored.
+    let known = test_data.deposit_requests[0].key_set_id;
+    let mut unknown = BTreeSet::new();
+    for req in test_data.deposit_requests.iter_mut().step_by(2) {
+        let key: PublicKey = Faker.fake_with_rng(&mut rng);
+        req.key_set_id = signer::keys::PublicKeyXOnly::from(key).into();
+        unknown.insert((req.txid, req.output_index));
+    }
 
     test_data.write_to(&in_memory_store).await;
     test_data.write_to(&pg_store).await;
 
-    // Only deposits locked to a stored key set are pending, so store the
-    // key sets of every other deposit.
-    let key_set_ids: BTreeSet<_> = test_data
-        .deposit_requests
-        .iter()
-        .map(|req| req.key_set_id)
-        .collect();
-    let known: BTreeSet<_> = key_set_ids.into_iter().step_by(2).collect();
-    for key_set_id in &known {
-        let key_set = model::SignerKeySet {
-            key_set_id: *key_set_id,
-            version: model::KeySetVersion::V1,
-            script_pubkey: ScriptPubKey::from(bitcoin::ScriptBuf::new()),
-            public_keys: BTreeSet::new(),
-            signatures_required: 1,
-        };
-        in_memory_store
-            .write_signer_key_set(&key_set)
-            .await
-            .unwrap();
-        pg_store.write_signer_key_set(&key_set).await.unwrap();
-    }
+    let key_set = model::SignerKeySet {
+        key_set_id: known,
+        version: model::KeySetVersion::V1,
+        script_pubkey: ScriptPubKey::from(bitcoin::ScriptBuf::new()),
+        public_keys: BTreeSet::new(),
+        signatures_required: 1,
+    };
+    in_memory_store
+        .write_signer_key_set(&key_set)
+        .await
+        .unwrap();
+    pg_store.write_signer_key_set(&key_set).await.unwrap();
 
     let chain_tip = in_memory_store
         .get_bitcoin_canonical_chain_tip()
@@ -412,7 +412,12 @@ async fn should_return_the_same_pending_deposit_requests_as_in_memory_store() {
         // Both stores agree on the requests and their oldest-first order.
         assert!(pending.len() > 3);
         assert_eq!(pending, pg_pending);
-        assert!(pending.iter().all(|req| known.contains(&req.key_set_id)));
+        assert!(pending.iter().all(|req| req.key_set_id == known));
+        assert!(
+            pending
+                .iter()
+                .all(|req| !unknown.contains(&(req.txid, req.output_index)))
+        );
 
         // The limit keeps the oldest requests.
         let pg_limited = pg_store
