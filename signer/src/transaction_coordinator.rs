@@ -2720,6 +2720,7 @@ pub fn adjust_nonce(wallet: &SignerWallet, error: &Error) {
 #[cfg(test)]
 mod tests {
     use crate::bitcoin::MockBitcoinInteract;
+    use crate::bitcoin::op_return::OpReturnVersion;
     use crate::bitcoin::utxo::RequestRef;
     use crate::bitcoin::utxo::Requests;
     use crate::bitcoin::utxo::SignerBtcState;
@@ -3055,6 +3056,7 @@ mod tests {
             output_key_set: SignerUtxoKeySet::V1(x_only),
             last_fees: None,
             magic_bytes: *b"T3",
+            op_return_version: OpReturnVersion::V1,
         };
         let withdrawal = WithdrawalRequest {
             request_id: 1,
