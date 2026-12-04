@@ -1162,10 +1162,15 @@ async fn even_fee_sweep_settles_requests_equally(num_deposits: usize, num_withdr
         .map(|(withdrawal, (call, _))| (call.tx_fee, withdrawal.request.max_fee));
     let charges: Vec<(u64, u64)> = deposit_charges.chain(withdrawal_charges).collect();
 
+    let num_requests = charges.len() as u64;
     let (first_charge, _) = charges[0];
     let total_charged: u64 = charges.iter().map(|(charge, _)| charge).sum();
     assert!(charges.iter().all(|&(charge, _)| charge == first_charge));
+    assert_eq!(first_charge, tx_fee.div_ceil(num_requests));
+    // Rounding each share up adds less than one sat per request, so the
+    // shares cover the fee without overcharging.
     more_asserts::assert_ge!(total_charged, tx_fee);
+    more_asserts::assert_lt!(total_charged, tx_fee + num_requests);
     for &(charge, max_fee) in &charges {
         more_asserts::assert_le!(charge, max_fee);
     }
