@@ -471,6 +471,7 @@ async fn block_observer_writes_registry_key_set_before_processing_blocks() {
         bitcoin_block_source,
     };
 
+    let _signal_rx = ctx.get_signal_receiver();
     tokio::spawn(async move {
         flag.store(true, Ordering::Relaxed);
         block_observer.run().await
