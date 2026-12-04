@@ -57,8 +57,10 @@ const DEFAULT_MAINNET_V2_SIGNING_BLOCK_HEIGHT: BitcoinBlockHeight =
 const DEFAULT_TESTNET_V2_SIGNING_BLOCK_HEIGHT: BitcoinBlockHeight = BitcoinBlockHeight::new(245);
 
 /// The default mainnet Bitcoin height at which DKG is disabled.
+///
+/// This is the mainnet activation height of Stacks epoch 4.1.
 const DEFAULT_MAINNET_DKG_DISABLE_BLOCK_HEIGHT: BitcoinBlockHeight =
-    BitcoinBlockHeight::new(u64::MAX);
+    BitcoinBlockHeight::new(979_500);
 
 /// The default testnet Bitcoin height at which DKG is disabled.
 const DEFAULT_TESTNET_DKG_DISABLE_BLOCK_HEIGHT: BitcoinBlockHeight =

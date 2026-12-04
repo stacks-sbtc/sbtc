@@ -39,7 +39,6 @@ use blockstack_lib::clarity::vm::types::PrincipalData;
 use blockstack_lib::clarity::vm::types::SequenceData;
 use blockstack_lib::types::chainstate::StacksAddress;
 use blockstack_lib::util_lib::strings::StacksString;
-use clarity::vm::ClarityVersion;
 use clarity::vm::types::TypeSignature;
 
 use crate::DEPOSIT_DUST_LIMIT;
@@ -1569,7 +1568,7 @@ impl AsTxPayload for SmartContract {
             .expect("BUG! the clarity contracts source is invalid");
 
         let contract = TransactionSmartContract { name, code_body };
-        TransactionPayload::SmartContract(contract, Some(ClarityVersion::Clarity3))
+        TransactionPayload::SmartContract(contract, None)
     }
     fn post_conditions(&self) -> StacksTxPostConditions {
         StacksTxPostConditions {
