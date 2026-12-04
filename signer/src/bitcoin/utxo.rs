@@ -3105,26 +3105,69 @@ mod tests {
         assert_eq!(requests.construct_transactions().unwrap().len(), 2);
     }
 
+    /// How much a generated request in the even-fee package property test
+    /// is willing to pay in fees.
+    #[derive(Debug, Clone, Copy)]
+    enum FeeBudget {
+        /// The request pays nothing, so it is always filtered out.
+        None,
+        /// The request pays more than any even share in the test.
+        Generous,
+        /// The request pays for a sweep sized for itself, plus the given
+        /// number of vbytes at the fee rate. These requests sit between
+        /// their own sweep's fee and the even-fee bound, which is where a
+        /// wrong bound would admit a request that cannot pay its share.
+        Tight(u8),
+    }
+
+    impl FeeBudget {
+        /// Return a request's max fee, in sats, for a request of the given
+        /// virtual size and the given signer state.
+        fn max_fee(self, request_vsize: u64, state: &SignerBtcState) -> u64 {
+            match self {
+                FeeBudget::None => 0,
+                FeeBudget::Generous => 100_000,
+                FeeBudget::Tight(slack_vsize) => {
+                    let own_tx_vsize = BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT
+                        + state.utxo.input_vsize() as f64
+                        + request_vsize as f64;
+                    let slack = (f64::from(slack_vsize) * state.fee_rate) as u64;
+                    compute_transaction_fee(own_tx_vsize, state.fee_rate, state.last_fees) + slack
+                }
+            }
+        }
+    }
+
+    /// Generate a fee budget, mostly tight ones, since those are the
+    /// requests that test the even-fee bound.
+    fn fee_budgets() -> impl Strategy<Value = FeeBudget> {
+        prop_oneof![
+            1 => Just(FeeBudget::None),
+            1 => Just(FeeBudget::Generous),
+            4 => any::<u8>().prop_map(FeeBudget::Tight),
+        ]
+    }
+
     /// Generated inputs for one deposit in the even-fee package property test.
     #[derive(Debug, Clone)]
     struct EvenFeeDepositSpec {
         /// The deposit amount in satoshis.
         amount: u64,
-        /// Whether the request has enough fee budget to pass admission.
-        can_pay_fee: bool,
+        /// How much the request is willing to pay in fees.
+        fee_budget: FeeBudget,
         /// Whether the deposit uses the v2 signing path.
         is_v2: bool,
         /// The signers that voted against the request.
         signer_bitmap: u16,
     }
 
-    impl From<(u64, bool, bool, u16)> for EvenFeeDepositSpec {
+    impl From<(u64, FeeBudget, bool, u16)> for EvenFeeDepositSpec {
         /// Convert the values produced by the deposit strategy into a named
         /// test input.
-        fn from((amount, can_pay_fee, is_v2, signer_bitmap): (u64, bool, bool, u16)) -> Self {
+        fn from((amount, fee_budget, is_v2, signer_bitmap): (u64, FeeBudget, bool, u16)) -> Self {
             Self {
                 amount,
-                can_pay_fee,
+                fee_budget,
                 is_v2,
                 signer_bitmap,
             }
@@ -3132,17 +3175,19 @@ mod tests {
     }
 
     impl EvenFeeDepositSpec {
-        /// Construct the deposit request described by this generated input.
+        /// Construct the deposit request described by this generated input,
+        /// with a max fee of zero.
+        ///
+        /// The max fee depends on the signer state, so the test sets it
+        /// later.
         fn to_request(&self, signer_key_set: &SignerKeySet) -> DepositRequest {
-            let max_fee = if self.can_pay_fee { 100_000 } else { 0 };
             let mut deposit = if self.is_v2 {
-                v2_deposit_with_max_fee(signer_key_set, max_fee)
+                v2_deposit_with_max_fee(signer_key_set, 0)
             } else {
-                create_deposit(self.amount, max_fee, u128::from(self.signer_bitmap))
+                create_deposit(self.amount, 0, u128::from(self.signer_bitmap))
             };
             deposit.outpoint = generate_outpoint(self.amount, 1);
             deposit.amount = self.amount;
-            deposit.max_fee = max_fee;
             deposit.signer_bitmap = BitArray::new(u128::from(self.signer_bitmap).to_le_bytes());
             deposit
         }
@@ -3154,29 +3199,30 @@ mod tests {
     struct EvenFeeWithdrawalSpec {
         /// The withdrawal amount in satoshis.
         amount: u64,
-        /// Whether the request has enough fee budget to pass admission.
-        can_pay_fee: bool,
+        /// How much the request is willing to pay in fees.
+        fee_budget: FeeBudget,
         /// The signers that voted against the request.
         signer_bitmap: u16,
     }
 
-    impl From<(u64, bool, u16)> for EvenFeeWithdrawalSpec {
+    impl From<(u64, FeeBudget, u16)> for EvenFeeWithdrawalSpec {
         /// Convert the values produced by the withdrawal strategy into a
         /// named test input.
-        fn from((amount, can_pay_fee, signer_bitmap): (u64, bool, u16)) -> Self {
+        fn from((amount, fee_budget, signer_bitmap): (u64, FeeBudget, u16)) -> Self {
             Self {
                 amount,
-                can_pay_fee,
+                fee_budget,
                 signer_bitmap,
             }
         }
     }
 
     impl EvenFeeWithdrawalSpec {
-        /// Construct the withdrawal request described by this generated input.
+        /// Construct the withdrawal request described by this generated
+        /// input, with a max fee of zero. The test sets the max fee later,
+        /// once it knows the signer state.
         fn to_request(&self, request_id: u64) -> WithdrawalRequest {
-            let max_fee = if self.can_pay_fee { 100_000 } else { 0 };
-            create_withdrawal(self.amount, max_fee, u128::from(self.signer_bitmap)).wid(request_id)
+            create_withdrawal(self.amount, 0, u128::from(self.signer_bitmap)).wid(request_id)
         }
     }
 
@@ -3230,10 +3276,10 @@ mod tests {
         /// that the property cannot pass vacuously with an empty package.
         fn ensure_payable_request(&mut self) {
             if let Some(spec) = self.deposits.first_mut() {
-                spec.can_pay_fee = true;
+                spec.fee_budget = FeeBudget::Generous;
                 spec.signer_bitmap = 0;
             } else if let Some(spec) = self.withdrawals.first_mut() {
-                spec.can_pay_fee = true;
+                spec.fee_budget = FeeBudget::Generous;
                 spec.signer_bitmap = 0;
             }
         }
@@ -3242,11 +3288,11 @@ mod tests {
     /// Generate complete, nonempty cases for the even-fee package property.
     fn even_fee_package_test_cases() -> impl Strategy<Value = EvenFeePackageTestCase> {
         let amount_range = 200_000_u64..2_000_000;
-        let deposit = (amount_range, any::<bool>(), any::<bool>(), any::<u16>())
+        let deposit = (amount_range, fee_budgets(), any::<bool>(), any::<u16>())
             .prop_map(EvenFeeDepositSpec::from);
         let amount_range = 100_000_u64..1_000_000;
         let withdrawal =
-            (amount_range, any::<bool>(), any::<u16>()).prop_map(EvenFeeWithdrawalSpec::from);
+            (amount_range, fee_budgets(), any::<u16>()).prop_map(EvenFeeWithdrawalSpec::from);
         let requests = (
             prop::collection::vec(deposit, 0..10),
             prop::collection::vec(withdrawal, 0..10),
@@ -3342,21 +3388,42 @@ mod tests {
                 .collect();
 
             for last_fees in [None, Some(Fees::new_unchecked(10_000, 500))] {
-                let requests = SbtcRequests {
-                    deposits: deposits.clone(),
-                    withdrawals: withdrawals.clone(),
-                    signer_state: SignerBtcState {
-                        utxo: SignerUtxo {
-                            outpoint: generate_outpoint(1_000_000_000, 0),
-                            amount: 1_000_000_000,
-                            key_set: current_key_set.clone(),
-                        },
-                        fee_rate: f64::from(test_case.fee_rate),
-                        output_key_set: output_key_set.clone(),
-                        last_fees,
-                        op_return_version: OpReturnVersion::V2,
-                        magic_bytes: *b"T3",
+                let signer_state = SignerBtcState {
+                    utxo: SignerUtxo {
+                        outpoint: generate_outpoint(1_000_000_000, 0),
+                        amount: 1_000_000_000,
+                        key_set: current_key_set.clone(),
                     },
+                    fee_rate: f64::from(test_case.fee_rate),
+                    output_key_set: output_key_set.clone(),
+                    last_fees,
+                    op_return_version: OpReturnVersion::V2,
+                    magic_bytes: *b"T3",
+                };
+
+                // The max fees depend on the signer state, including the
+                // fees of any transaction being replaced.
+                let deposits = deposits
+                    .iter()
+                    .zip(&test_case.deposits)
+                    .map(|(deposit, spec)| DepositRequest {
+                        max_fee: spec.fee_budget.max_fee(deposit.vsize(), &signer_state),
+                        ..deposit.clone()
+                    })
+                    .collect();
+                let withdrawals = withdrawals
+                    .iter()
+                    .zip(&test_case.withdrawals)
+                    .map(|(withdrawal, spec)| WithdrawalRequest {
+                        max_fee: spec.fee_budget.max_fee(withdrawal.vsize(), &signer_state),
+                        ..withdrawal.clone()
+                    })
+                    .collect();
+
+                let requests = SbtcRequests {
+                    deposits,
+                    withdrawals,
+                    signer_state,
                     num_signers: 15,
                     accept_threshold: 11,
                     sbtc_limits: SbtcLimits::unlimited(),
