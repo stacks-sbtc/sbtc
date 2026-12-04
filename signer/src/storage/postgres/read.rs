@@ -958,6 +958,7 @@ impl PgRead {
         chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
         signer_public_key: &PublicKey,
+        limit: u16,
     ) -> Result<Vec<model::DepositRequest>, Error>
     where
         &'e mut E: sqlx::PgExecutor<'e>,
@@ -980,7 +981,7 @@ impl PgRead {
                 WHERE last.depth < $2
             ),
             transactions_in_window AS (
-                SELECT transactions.txid
+                SELECT transactions.txid, blocks_in_window.block_height
                 FROM context_window blocks_in_window
                 JOIN sbtc_signer.bitcoin_transactions transactions ON
                     transactions.block_hash = blocks_in_window.block_hash
@@ -998,16 +999,23 @@ impl PgRead {
               , deposit_requests.sender_script_pub_keys
             FROM transactions_in_window transactions
             JOIN sbtc_signer.deposit_requests AS deposit_requests USING (txid)
+            JOIN sbtc_signer.signer_key_sets AS key_sets USING (key_set_id)
             LEFT JOIN sbtc_signer.deposit_signers AS ds
               ON ds.txid = deposit_requests.txid
              AND ds.output_index = deposit_requests.output_index
              AND ds.signer_pub_key = $3
             WHERE ds.txid IS NULL
+            ORDER BY
+                transactions.block_height ASC
+              , deposit_requests.txid ASC
+              , deposit_requests.output_index ASC
+            LIMIT $4
             "#,
         )
         .bind(chain_tip)
         .bind(i32::from(context_window))
         .bind(signer_public_key)
+        .bind(i32::from(limit))
         .fetch_all(executor)
         .await
         .map_err(Error::SqlxQuery)
@@ -2757,12 +2765,14 @@ impl DbRead for PgStore {
         chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
         signer_public_key: &PublicKey,
+        limit: u16,
     ) -> Result<Vec<model::DepositRequest>, Error> {
         PgRead::get_pending_deposit_requests(
             self.get_connection().await?.as_mut(),
             chain_tip,
             context_window,
             signer_public_key,
+            limit,
         )
         .await
     }
@@ -3222,6 +3232,7 @@ impl DbRead for PgTransaction<'_> {
         chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
         signer_public_key: &crate::keys::PublicKey,
+        limit: u16,
     ) -> Result<Vec<model::DepositRequest>, Error> {
         let mut tx = self.tx.lock().await;
         PgRead::get_pending_deposit_requests(
@@ -3229,6 +3240,7 @@ impl DbRead for PgTransaction<'_> {
             chain_tip,
             context_window,
             signer_public_key,
+            limit,
         )
         .await
     }

@@ -89,10 +89,10 @@ impl DbRead for SharedStore {
         chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
         signer_public_key: &PublicKey,
+        limit: u16,
     ) -> Result<Vec<model::DepositRequest>, Error> {
         let store = self.lock().await;
 
-        let deposits_requests = store.get_deposit_requests(chain_tip, context_window);
         let voted: HashSet<(model::BitcoinTxId, u32)> = store
             .signer_to_deposit_request
             .get(signer_public_key)
@@ -101,12 +101,19 @@ impl DbRead for SharedStore {
             .into_iter()
             .collect();
 
-        let result = deposits_requests
+        let mut pending: Vec<_> = store
+            .get_deposit_requests_with_heights(chain_tip, context_window)
             .into_iter()
-            .filter(|x| !voted.contains(&(x.txid, x.output_index)))
+            .filter(|(_, req)| !voted.contains(&(req.txid, req.output_index)))
+            .filter(|(_, req)| store.signer_key_sets.contains_key(&req.key_set_id))
             .collect();
+        pending.sort_by_key(|(height, req)| (*height, req.txid, req.output_index));
 
-        Ok(result)
+        Ok(pending
+            .into_iter()
+            .map(|(_, req)| req)
+            .take(usize::from(limit))
+            .collect())
     }
 
     async fn get_pending_accepted_deposit_requests(
@@ -900,9 +907,10 @@ impl DbRead for InMemoryTransaction {
         chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
         signer_public_key: &PublicKey,
+        limit: u16,
     ) -> Result<Vec<model::DepositRequest>, Error> {
         self.store
-            .get_pending_deposit_requests(chain_tip, context_window, signer_public_key)
+            .get_pending_deposit_requests(chain_tip, context_window, signer_public_key, limit)
             .await
     }
 

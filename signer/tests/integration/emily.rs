@@ -396,7 +396,7 @@ async fn deposit_flow() {
     assert!(
         context
             .get_storage()
-            .get_pending_deposit_requests(&chain_tip, context_window, &signer_public_key)
+            .get_pending_deposit_requests(&chain_tip, context_window, &signer_public_key, u16::MAX)
             .await
             .unwrap()
             .is_empty()
@@ -427,7 +427,12 @@ async fn deposit_flow() {
     assert!(
         !context
             .get_storage()
-            .get_pending_deposit_requests(&deposit_block, context_window, &signer_public_key)
+            .get_pending_deposit_requests(
+                &deposit_block,
+                context_window,
+                &signer_public_key,
+                u16::MAX
+            )
             .await
             .unwrap()
             .is_empty()
