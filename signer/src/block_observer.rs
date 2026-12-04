@@ -183,6 +183,10 @@ where
                     )
                     .increment(1);
 
+                    if let Err(error) = self.write_registry_signer_key_set().await {
+                        tracing::error!(%error, "could not write the registry signer key set");
+                    }
+
                     if let Err(error) = self.process_bitcoin_chain_tip(block_hash).await {
                         tracing::error!(%error, "could not process bitcoin blocks");
                     }
@@ -573,6 +577,35 @@ impl<C: Context, B> BlockObserver<C, B> {
         }
 
         Ok(())
+    }
+
+    /// Write the key set of the signer set in the sbtc-registry to the
+    /// database.
+    ///
+    /// # Notes
+    ///
+    /// The block observer only records transactions that touch a
+    /// scriptPubKey that it already knows about. Without this, a signer
+    /// that joins the signer set, or whose bootstrap signer set differs
+    /// from the registry, may have no record of a signers' UTXO locked by
+    /// the registry signer set until a sweep spends it. This means that we
+    /// need to write this key set before processing new bitcoin blocks.
+    async fn write_registry_signer_key_set(&self) -> Result<(), Error> {
+        let Some(info) = get_signer_set_info(&self.context).await? else {
+            return Ok(());
+        };
+
+        let public_keys = info.signer_set.iter().map(Into::into);
+        let key_set = sbtc::SignerKeySet::derive(public_keys, info.signatures_required)?;
+        let key_set_id = key_set.id();
+
+        tracing::debug!(%key_set_id, "writing the registry signer key set");
+        // We may already have this key set from an earlier block, so we
+        // carry on processing blocks rather than stop on a failed write.
+        self.context
+            .get_storage_mut()
+            .write_signer_key_set(&SignerKeySet::from(key_set))
+            .await
     }
 
     /// Update the cached exclusive upper bound for final withdrawal-request

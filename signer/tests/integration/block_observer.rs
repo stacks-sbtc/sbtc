@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::ops::Deref as _;
 use std::sync::Arc;
@@ -352,6 +353,147 @@ async fn link_blocks() {
         .expect("missing parent block");
 
     assert_eq!(stacks_tip.bitcoin_anchor, bitcoin_tip_block.parent_hash);
+
+    testing::storage::drop_db(db).await;
+}
+
+/// This test checks that the block observer writes the key set of the
+/// signer set in the sbtc-registry before it processes bitcoin blocks.
+///
+/// A signer whose bootstrap signer set differs from the registry signer
+/// set, like a new signer joining the signer set, does not know the
+/// scriptPubKey locking the signers' UTXO. If the block observer wrote
+/// this key set after processing blocks, then it would skip transactions
+/// that pay to the registry signer set in the blocks that it backfills.
+#[tokio::test]
+async fn block_observer_writes_registry_key_set_before_processing_blocks() {
+    let mut rng = get_rng();
+
+    let stack = TestContainersBuilder::start_bitcoin().await;
+    let bitcoin = stack.bitcoin().await;
+    let rpc = bitcoin.rpc();
+    let faucet = &bitcoin.get_faucet();
+
+    let db = testing::storage::new_test_database().await;
+    let ctx = TestContext::builder()
+        .with_storage(db.clone())
+        .with_bitcoin_client(bitcoin.get_client())
+        .with_mocked_emily_client()
+        .with_mocked_stacks_client()
+        .build();
+
+    // This makes the block observer read the signer set info from the
+    // registry, rather than first checking whether the contracts have
+    // been deployed.
+    ctx.state().set_sbtc_contracts_deployed();
+
+    // The registry signer set is a random 2-of-3 signer set, so it
+    // differs from the bootstrap signer set in the config.
+    let signer_set: BTreeSet<PublicKey> = std::iter::repeat_with(|| Faker.fake_with_rng(&mut rng))
+        .take(3)
+        .collect();
+    let signer_set_info = SignerSetInfo {
+        aggregate_key: model::RegistryKey::V2(Faker.fake_with_rng(&mut rng)),
+        signer_set: signer_set.clone(),
+        signatures_required: 2,
+    };
+    let key_set = sbtc::SignerKeySet::derive(signer_set.iter().map(Into::into), 2).unwrap();
+    let script_pubkey = key_set.script_pubkey();
+    assert_ne!(
+        ctx.config().signer.bootstrap_signing_set,
+        signer_set_info.signer_set
+    );
+
+    let chain_tip = get_canonical_chain_tip(rpc);
+    ctx.with_stacks_client(|client| {
+        client
+            .expect_get_tenure_info()
+            .returning(|| Box::pin(std::future::ready(Ok(DUMMY_TENURE_INFO.clone()))));
+        client.expect_get_block().returning(|_| {
+            let response = Ok(NakamotoBlock {
+                header: NakamotoBlockHeader::empty(),
+                txs: Vec::new(),
+            });
+            Box::pin(std::future::ready(response))
+        });
+        let tenure_headers = TenureBlockHeaders::from_anchor(&chain_tip);
+
+        client
+            .expect_get_tenure_headers()
+            .returning(move |_| Box::pin(std::future::ready(Ok(tenure_headers.clone()))));
+
+        client.expect_get_epoch_status().returning(|| {
+            Box::pin(std::future::ready(Ok(StacksEpochStatus::PostNakamoto {
+                nakamoto_start_height: BitcoinBlockHeight::from(232_u32),
+            })))
+        });
+
+        client
+            .expect_get_sbtc_total_supply()
+            .returning(move |_| Box::pin(async move { Ok(Amount::ZERO) }));
+
+        client
+            .expect_get_current_signer_set_info()
+            .returning(move |_| Box::pin(std::future::ready(Ok(Some(signer_set_info.clone())))));
+    })
+    .await;
+
+    ctx.with_emily_client(|client| {
+        client
+            .expect_get_deposits()
+            .returning(|| Box::pin(std::future::ready(Ok(vec![]))));
+
+        client
+            .expect_get_limits()
+            .returning(|| Box::pin(std::future::ready(Ok(SbtcLimits::unlimited()))));
+    })
+    .await;
+
+    // We make a donation to the registry signer set before the block
+    // observer has processed any blocks, so the block observer will only
+    // see it while backfilling.
+    let donation_amount = 100_000;
+    let donation_outpoint = faucet.send_to_script(donation_amount, script_pubkey.clone());
+    faucet.generate_block();
+
+    // The database is fresh, so it does not know about the key set or the
+    // donation yet.
+    let script_pubkey = model::ScriptPubKey::from(script_pubkey);
+    assert!(!db.is_signer_script_pub_key(&script_pubkey).await.unwrap());
+    assert!(fetch_output(&db, TxOutputType::Donation).await.is_empty());
+
+    let start_flag = Arc::new(AtomicBool::new(false));
+    let flag = start_flag.clone();
+
+    let bitcoin_block_source = bitcoin.start_chain_tip_poller().await;
+    let block_observer = BlockObserver {
+        context: ctx.clone(),
+        bitcoin_block_source,
+    };
+
+    tokio::spawn(async move {
+        flag.store(true, Ordering::Relaxed);
+        block_observer.run().await
+    });
+
+    while !start_flag.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let chain_tip = faucet.generate_block().into();
+    wait_for_block_observed(&ctx, chain_tip).await;
+
+    // The key set is now known, and the donation in the backfilled block
+    // was recorded.
+    assert!(db.is_signer_script_pub_key(&script_pubkey).await.unwrap());
+
+    let donations = fetch_output(&db, TxOutputType::Donation).await;
+    assert_eq!(donations.len(), 1);
+
+    let TxOutput { txid, output_index, amount, .. } = donations[0];
+    assert_eq!(amount, donation_amount);
+    assert_eq!(output_index, donation_outpoint.vout);
+    assert_eq!(txid.deref(), &donation_outpoint.txid);
 
     testing::storage::drop_db(db).await;
 }
