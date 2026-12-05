@@ -54,10 +54,15 @@ use bitcoin::Amount;
 use bitcoin::BlockHash;
 use bitcoin::ScriptBuf;
 use futures::stream::StreamExt as _;
+use rand::Rng;
+use rand::SeedableRng as _;
+use rand::rngs::StdRng;
+use rand::seq::IteratorRandom as _;
 use sbtc::deposits::CreateDepositRequest;
 use sbtc::deposits::DepositInfo;
 use std::collections::HashSet;
 
+use crate::MAX_DEPOSIT_VALIDATIONS_PER_BLOCK;
 use crate::WITHDRAWAL_BLOCKS_EXPIRY;
 use crate::WITHDRAWAL_FINALITY_MIN_BITCOIN_BLOCKS;
 
@@ -159,6 +164,7 @@ where
         let span = tracing::Span::current();
         let term = self.context.get_termination_handle();
         let mut bitcoin_blocks = self.bitcoin_block_source.get_block_hash_stream();
+        let mut rng = StdRng::from_entropy();
 
         loop {
             if term.shutdown_signalled() {
@@ -210,7 +216,7 @@ where
                     }
 
                     tracing::info!("loading latest deposit requests from Emily");
-                    if let Err(error) = self.load_latest_deposit_requests().await {
+                    if let Err(error) = self.load_latest_deposit_requests(&mut rng).await {
                         tracing::error!(%error, "could not load latest deposit requests from Emily");
                     }
 
@@ -234,10 +240,32 @@ where
 impl<C: Context, B> BlockObserver<C, B> {
     /// Fetch deposit requests from Emily and store the ones that pass
     /// validation into the database.
+    ///
+    /// Requests already stored within the context window are skipped
     #[tracing::instrument(skip_all)]
-    async fn load_latest_deposit_requests(&self) -> Result<(), Error> {
+    async fn load_latest_deposit_requests(&self, rng: &mut impl Rng) -> Result<(), Error> {
         let requests = self.context.get_emily_client().get_deposits().await?;
-        self.load_requests(&requests).await
+        let context_window = self.context.config().signer.context_window;
+        let known = self
+            .context
+            .get_storage()
+            .get_confirmed_deposit_outpoints(context_window)
+            .await?;
+
+        let fetched = requests.len();
+        // A random sample, so requests that never confirm can't keep
+        // holding back the ones listed after them.
+        let selected = requests
+            .into_iter()
+            .filter(|request| !known.contains(&request.outpoint))
+            .choose_multiple(rng, MAX_DEPOSIT_VALIDATIONS_PER_BLOCK);
+
+        tracing::debug!(
+            fetched,
+            selected = selected.len(),
+            "selected deposit requests"
+        );
+        self.load_requests(&selected).await
     }
 
     /// Validate the given deposit requests and store the ones that pass
@@ -1320,7 +1348,10 @@ mod tests {
             assert_eq!(db.deposit_requests.len(), 0);
         }
 
-        block_observer.load_latest_deposit_requests().await.unwrap();
+        block_observer
+            .load_latest_deposit_requests(&mut rng)
+            .await
+            .unwrap();
         // Only the transactions from tx_setup0 and tx_setup3 were valid.
         // Note that, since we are not using a real block hash stored in
         // the database. Our DbRead function won't actually find it. And in
@@ -1408,7 +1439,10 @@ mod tests {
             bitcoin_block_source: (),
         };
 
-        block_observer.load_latest_deposit_requests().await.unwrap();
+        block_observer
+            .load_latest_deposit_requests(&mut rng)
+            .await
+            .unwrap();
 
         let storage = storage.lock().await;
         assert_eq!(storage.deposit_requests.len(), 1);
@@ -1420,6 +1454,151 @@ mod tests {
                 .bitcoin_transactions_to_blocks
                 .contains_key(&db_outpoint.0)
         );
+    }
+
+    /// Emily requests past the per-block cap wait for a later block, and
+    /// requests already stored don't take a slot.
+    #[tokio::test]
+    async fn deposit_validations_are_capped_per_block() {
+        let mut rng = get_rng();
+        let mut test_harness = TestHarness::generate(&mut rng, 20, 0..5);
+        let deposit_block = test_harness.bitcoin_blocks()[5].block_hash;
+
+        // Without the stored-request filter, the second block's sample
+        // includes all 50 unstored requests with probability about 5e-12.
+        let amounts = [500_000; MAX_DEPOSIT_VALIDATIONS_PER_BLOCK * 3 / 2];
+        let setup = sbtc::testing::deposits::tx_setup(150, 32_000, &amounts);
+        let txid = setup.tx.compute_txid();
+        let requests: Vec<CreateDepositRequest> = (0..)
+            .zip(setup.deposits.iter().zip(&setup.reclaims))
+            .map(|(vout, (deposit, reclaim))| CreateDepositRequest {
+                outpoint: OutPoint { txid, vout },
+                deposit_script: deposit.deposit_script(),
+                reclaim_script: reclaim.reclaim_script(),
+                recipient: None,
+                max_fee: None,
+            })
+            .collect();
+
+        let response = GetTxResponse {
+            tx: setup.tx.clone(),
+            block_hash: Some(deposit_block),
+            confirmations: None,
+            block_time: None,
+        };
+        test_harness.add_deposit(txid, response);
+        test_harness.add_pending_deposits(&requests);
+
+        let storage = storage::memory::Store::new_shared();
+        let block_observer = observer_on_harness_chain(&test_harness, &storage).await;
+
+        block_observer
+            .load_latest_deposit_requests(&mut rng)
+            .await
+            .unwrap();
+        let stored = stored_outpoints(&storage).await;
+        assert_eq!(stored.len(), MAX_DEPOSIT_VALIDATIONS_PER_BLOCK);
+
+        block_observer
+            .load_latest_deposit_requests(&mut rng)
+            .await
+            .unwrap();
+        let all: BTreeSet<_> = requests.iter().map(|request| request.outpoint).collect();
+        assert_eq!(stored_outpoints(&storage).await, all);
+    }
+
+    /// A deposit listed behind more never-confirming requests than one
+    /// block validates is still validated within a few blocks.
+    #[tokio::test]
+    async fn deposits_behind_unconfirmed_requests_get_validated() {
+        let mut rng = get_rng();
+        let mut test_harness = TestHarness::generate(&mut rng, 20, 0..5);
+        let deposit_block = test_harness.bitcoin_blocks()[5].block_hash;
+
+        let setup = sbtc::testing::deposits::tx_setup(150, 32_000, &[500_000]);
+        let deposit = CreateDepositRequest {
+            outpoint: OutPoint::new(setup.tx.compute_txid(), 0),
+            deposit_script: setup.deposits[0].deposit_script(),
+            reclaim_script: setup.reclaims[0].reclaim_script(),
+            recipient: None,
+            max_fee: None,
+        };
+        let response = GetTxResponse {
+            tx: setup.tx.clone(),
+            block_hash: Some(deposit_block),
+            confirmations: None,
+            block_time: None,
+        };
+        test_harness.add_deposit(deposit.outpoint.txid, response);
+
+        // bitcoin-core knows none of these transactions.
+        let mut requests: Vec<_> = std::iter::repeat_with(|| {
+            let txid: BitcoinTxId = fake::Faker.fake_with_rng(&mut rng);
+            CreateDepositRequest {
+                outpoint: OutPoint::new(txid.into(), 0),
+                ..deposit.clone()
+            }
+        })
+        .take(2 * MAX_DEPOSIT_VALIDATIONS_PER_BLOCK)
+        .collect();
+        requests.push(deposit.clone());
+        test_harness.add_pending_deposits(&requests);
+
+        let storage = storage::memory::Store::new_shared();
+        let block_observer = observer_on_harness_chain(&test_harness, &storage).await;
+
+        // Each block picks the deposit with probability 100/201, so 40
+        // blocks miss it with probability below 1e-11.
+        let mut blocks = 0;
+        while !stored_outpoints(&storage).await.contains(&deposit.outpoint) {
+            assert!(
+                blocks < 40,
+                "the deposit was not validated in {blocks} blocks"
+            );
+            block_observer
+                .load_latest_deposit_requests(&mut rng)
+                .await
+                .unwrap();
+            blocks += 1;
+        }
+    }
+
+    /// An observer over the bitcoin chain of `test_harness`, which it
+    /// stores and marks canonical.
+    async fn observer_on_harness_chain(
+        test_harness: &TestHarness,
+        storage: &storage::memory::SharedStore,
+    ) -> BlockObserver<
+        TestContext<storage::memory::SharedStore, TestHarness, TestHarness, TestHarness>,
+        (),
+    > {
+        let min_height = test_harness.min_block_height();
+        let ctx = TestContext::builder()
+            .with_storage(storage.clone())
+            .with_stacks_client(test_harness.clone())
+            .with_emily_client(test_harness.clone())
+            .with_bitcoin_client(test_harness.clone())
+            .modify_settings(|settings| settings.signer.sbtc_bitcoin_start_height = min_height)
+            .build();
+        let block_observer = BlockObserver {
+            context: ctx,
+            bitcoin_block_source: (),
+        };
+        let chain_tip = test_harness.bitcoin_blocks().last().unwrap().block_hash;
+        block_observer
+            .process_bitcoin_chain_tip(chain_tip)
+            .await
+            .unwrap();
+        block_observer
+    }
+
+    async fn stored_outpoints(storage: &storage::memory::SharedStore) -> BTreeSet<OutPoint> {
+        let store = storage.lock().await;
+        let outpoints = store
+            .deposit_requests
+            .values()
+            .map(model::DepositRequest::outpoint);
+        outpoints.collect()
     }
 
     /// Test that `BlockObserver::extract_sbtc_transactions` takes the
