@@ -54,13 +54,12 @@ const NEGOTIATION_TIMEOUT_SECS: u64 = 10;
 
 /// Define the behaviors of the [`SignerSwarm`] libp2p network.
 ///
-/// The derive macro composes each behavior's `handle_established_*` call
-/// in declaration order and bailing on a returned `Err`, so gatekeepers
-/// should appear before any behavior that records per-connection state.
+/// The derive macro runs each behavior's `handle_*_connection` in
+/// declaration order and stops at the first `Err`, so gatekeepers go before
+/// any behavior that records per-connection state.
 #[derive(NetworkBehaviour)]
 pub struct SignerBehavior {
-    /// The gatekeeper behavior that rejects non-signer peers during the
-    /// connection upgrade phase.
+    /// Caps pending inbound connections and rejects non-signer peers.
     pub gatekeeper: gatekeeper::Behavior,
     /// The connection limits behavior that enforces numeric slot limits.
     pub connection_limits: connection_limits::Behaviour,
@@ -167,11 +166,8 @@ impl SignerBehavior {
         // peer.
         let max_established_per_peer = 3;
 
-        // Allow for `num_signers` _incoming_ connections to be pending at once.
-        // This is conservative, but realistic as we wouldn't expect each signer
-        // to be attempting to open multiple connections to us simultaneously,
-        // even during bootstrapping.
-        let max_pending_incoming = num_signers;
+        // Backstop: the gatekeeper's per-source and per-transport caps bind first.
+        let max_pending_incoming = gatekeeper::MAX_PENDING_INBOUND_TOTAL;
 
         // Allow for `num_signers` _outgoing_ connections to be pending at once.
         // This is conservative, but realistic as we wouldn't expect to be dialing
