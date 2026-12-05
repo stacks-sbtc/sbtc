@@ -461,6 +461,7 @@ async fn block_observer_writes_registry_key_set_before_processing_blocks() {
     let script_pubkey = model::ScriptPubKey::from(script_pubkey);
     assert!(!db.is_signer_script_pub_key(&script_pubkey).await.unwrap());
     assert!(fetch_output(&db, TxOutputType::Donation).await.is_empty());
+    assert!(!ctx.state().registry_key_set_written());
 
     let start_flag = Arc::new(AtomicBool::new(false));
     let flag = start_flag.clone();
@@ -485,8 +486,10 @@ async fn block_observer_writes_registry_key_set_before_processing_blocks() {
     wait_for_block_observed(&ctx, chain_tip).await;
 
     // The key set is now known, and the donation in the backfilled block
-    // was recorded.
+    // was recorded. The block observer will not try to write the registry
+    // key set again.
     assert!(db.is_signer_script_pub_key(&script_pubkey).await.unwrap());
+    assert!(ctx.state().registry_key_set_written());
 
     let donations = fetch_output(&db, TxOutputType::Donation).await;
     assert_eq!(donations.len(), 1);
