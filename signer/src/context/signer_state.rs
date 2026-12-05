@@ -27,6 +27,10 @@ pub struct SignerState {
     sbtc_contracts_deployed: AtomicBool,
     sbtc_bitcoin_start_height: AtomicU64,
     is_sbtc_bitcoin_start_height_set: AtomicBool,
+    // Whether the block observer has written the key set of the signer
+    // set in the sbtc-registry to the database since this process
+    // started.
+    registry_key_set_written: AtomicBool,
     // The current bitcoin chain tip. This gets updated at the end of the
     // block observer's duties when it observes a new bitcoin block.
     bitcoin_chain_tip: RwLock<Option<BitcoinBlockRef>>,
@@ -171,6 +175,18 @@ impl SignerState {
     pub fn is_sbtc_bitcoin_start_height_set(&self) -> bool {
         self.is_sbtc_bitcoin_start_height_set.load(Ordering::SeqCst)
     }
+
+    /// Return whether the key set of the signer set in the sbtc-registry
+    /// has been written to the database since this process started.
+    pub fn registry_key_set_written(&self) -> bool {
+        self.registry_key_set_written.load(Ordering::SeqCst)
+    }
+
+    /// Record that the key set of the signer set in the sbtc-registry has
+    /// been written to the database.
+    pub fn set_registry_key_set_written(&self) {
+        self.registry_key_set_written.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Default for SignerState {
@@ -182,6 +198,7 @@ impl Default for SignerState {
             sbtc_contracts_deployed: Default::default(),
             sbtc_bitcoin_start_height: Default::default(),
             is_sbtc_bitcoin_start_height_set: Default::default(),
+            registry_key_set_written: Default::default(),
             // The block hash here is often used as the parent block hash
             // of the genesis block on bitcoin.
             bitcoin_chain_tip: RwLock::new(None),
