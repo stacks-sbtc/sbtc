@@ -1286,4 +1286,166 @@ mod tests {
 
         assert_eq!(message.data, signed_message.encode_to_vec());
     }
+
+    #[cfg(target_os = "linux")]
+    mod pending_inbound {
+        use std::collections::BTreeSet;
+        use std::net::Ipv4Addr;
+        use std::net::SocketAddr;
+
+        use libp2p::multiaddr::Protocol;
+        use tokio::net::TcpSocket;
+        use tokio::net::TcpStream;
+
+        use crate::context::P2PEvent;
+        use crate::context::SignerEvent;
+        use crate::context::SignerSignal;
+
+        use super::*;
+
+        /// An 11-signer swarm admitting `signers`, with its address if `listen`.
+        async fn start_signer(
+            key: PrivateKey,
+            signers: &BTreeSet<PublicKey>,
+            listen: bool,
+        ) -> (SignerSwarm, Option<Multiaddr>, tokio::task::JoinHandle<()>) {
+            let state = Arc::new(SignerState::default());
+            state.update_current_signer_set(signers.clone());
+            let mut builder = SignerSwarmBuilder::new(&key)
+                .enable_mdns(false)
+                .enable_kademlia(false)
+                .enable_autonat(false)
+                .with_initial_bootstrap_delay(Duration::MAX)
+                .with_num_signers(11)
+                .with_signer_state(state);
+            if listen {
+                builder = builder.add_listen_endpoint("/ip4/127.0.0.1/tcp/0".parse().unwrap());
+            }
+            let swarm = builder.build().unwrap();
+
+            let ctx = TestContext::builder()
+                .with_in_memory_storage()
+                .with_mocked_clients()
+                .modify_settings(|settings| settings.signer.private_key = key)
+                .build();
+            ctx.state().update_current_signer_set(signers.clone());
+            let mut started = ctx.as_signal_stream(|signal| {
+                matches!(
+                    signal,
+                    SignerSignal::Event(SignerEvent::P2P(P2PEvent::EventLoopStarted))
+                )
+            });
+            let mut running = swarm.clone();
+            let task = tokio::spawn(async move { running.start(&ctx).await.unwrap() });
+            tokio::time::timeout(Duration::from_secs(2), started.next())
+                .await
+                .expect("the swarm event loop did not start");
+
+            let addr = match listen {
+                true => swarm.listen_addrs().await.pop(),
+                false => None,
+            };
+            (swarm, addr, task)
+        }
+
+        /// Opens `count` TCP connections from `source` that never handshake.
+        async fn connect_stalled(
+            source: Ipv4Addr,
+            target: &Multiaddr,
+            count: usize,
+        ) -> Vec<TcpStream> {
+            let port = target
+                .iter()
+                .find_map(|protocol| match protocol {
+                    Protocol::Tcp(port) => Some(port),
+                    _ => None,
+                })
+                .unwrap();
+            let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let mut streams = Vec::new();
+            for _ in 0..count {
+                let socket = TcpSocket::new_v4().unwrap();
+                socket.bind(SocketAddr::from((source, 0))).unwrap();
+                streams.push(socket.connect(target).await.unwrap());
+            }
+            streams
+        }
+
+        /// Number of streams the target has not closed.
+        fn count_open(streams: &[TcpStream]) -> usize {
+            let is_open = |stream: &&TcpStream| {
+                let mut buf = [0u8; 256];
+                loop {
+                    match stream.try_read(&mut buf) {
+                        Ok(0) => return false,
+                        Ok(_) => continue,
+                        Err(error) => return error.kind() == std::io::ErrorKind::WouldBlock,
+                    }
+                }
+            };
+            streams.iter().filter(is_open).count()
+        }
+
+        /// Stalled handshakes fill only their own source's budget.
+        #[tokio::test]
+        async fn stalled_flood_from_one_host_does_not_block_a_signer() {
+            let mut rng = get_rng();
+            let target_key = PrivateKey::new(&mut rng);
+            let signer_key = PrivateKey::new(&mut rng);
+            let signers = [&target_key, &signer_key]
+                .into_iter()
+                .map(PublicKey::from_private_key)
+                .collect();
+            let (target, target_addr, target_task) = start_signer(target_key, &signers, true).await;
+            let target_addr = target_addr.unwrap();
+            // Past both the per-source budget and an 11-signer set.
+            let _flood = connect_stalled(Ipv4Addr::new(127, 0, 0, 2), &target_addr, 20).await;
+
+            let (signer, _, signer_task) = start_signer(signer_key, &signers, false).await;
+            let connected = tokio::time::timeout(Duration::from_secs(5), async {
+                while target.connection_counters().await.num_established() == 0 {
+                    if let Err(error) = signer.dial(target_addr.clone()).await {
+                        tracing::debug!(%error, "dial failed, retrying");
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+            .await;
+            target_task.abort();
+            signer_task.abort();
+
+            assert!(connected.is_ok(), "a stalled flood locked the signer out");
+        }
+
+        /// Excess handshakes are refused at once and the rest free their slots at
+        /// the negotiation timeout.
+        #[tokio::test]
+        async fn stalled_handshakes_release_their_slots_at_the_timeout() {
+            let key = PrivateKey::new(&mut get_rng());
+            let signers = BTreeSet::from([PublicKey::from_private_key(&key)]);
+            let (_target, target_addr, target_task) = start_signer(key, &signers, true).await;
+            let target_addr = target_addr.unwrap();
+            let source = Ipv4Addr::new(127, 0, 0, 3);
+            let budget = gatekeeper::MAX_PENDING_INBOUND_PER_SOURCE;
+
+            let first = connect_stalled(source, &target_addr, budget + 2).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(count_open(&first), budget);
+
+            let timeout = Duration::from_secs(NEGOTIATION_TIMEOUT_SECS + 5);
+            tokio::time::timeout(timeout, async {
+                while count_open(&first) > 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            })
+            .await
+            .expect("stalled handshakes outlived the negotiation timeout");
+
+            let second = connect_stalled(source, &target_addr, budget).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            target_task.abort();
+
+            assert_eq!(count_open(&second), budget, "slots leaked past the timeout");
+        }
+    }
 }
