@@ -1298,12 +1298,13 @@ where
             )
         });
 
+        // Only registry signers that we can reach will sign.
         let state = self.context.state();
         let candidates = stx_recovery_candidates(
             signer_sets,
             wallet.address(),
             self.context.config().signer.network,
-            |key| state.current_signer_set().is_signer(key),
+            |key| wallet.public_keys().contains(key) && state.current_signer_set().is_signer(key),
         );
 
         for origin_wallet in candidates {

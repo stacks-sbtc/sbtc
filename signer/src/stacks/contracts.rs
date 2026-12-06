@@ -308,10 +308,12 @@ impl StxTransferV1 {
         if !origin_wallet.public_keys().contains(&config.public_key()) {
             return Err(error(StxTransferErrorMsg::NotInOriginSignerSet));
         }
+        // Only registry signers that we can reach will sign.
         let current_signer_set = ctx.state().current_signer_set();
         let reachable = origin_wallet
             .public_keys()
             .iter()
+            .filter(|key| current_wallet.public_keys().contains(key))
             .filter(|key| current_signer_set.is_signer(key))
             .count();
         if reachable < usize::from(origin_wallet.signatures_required()) {
@@ -2174,9 +2176,12 @@ mod tests {
             .address()
             .clone();
 
+        // The registry overlaps the origin, as after a rotation.
+        let mut registry_keys = origin_keys.clone();
+        registry_keys.extend(random_keys(1));
         ctx.state().update_registry_signer_set_info(SignerSetInfo {
             aggregate_key: fake::Faker.fake_with_rng(&mut rng),
-            signer_set: random_keys(3),
+            signer_set: registry_keys,
             signatures_required: 2,
         });
         let recipient = SignerWallet::load(&ctx).await.unwrap().address().clone();
@@ -2260,6 +2265,33 @@ mod tests {
         let (ctx, transfer) = stx_transfer_setup(11_100_000, 0, OriginKeys::WithSigner).await;
         let signer_set = ctx.state().current_signer_set();
         signer_set.replace_signers([ctx.config().signer.public_key()].into());
+
+        match transfer
+            .validate(&ctx, STX_RECOVERY_TX_FEE_USTX)
+            .await
+            .unwrap_err()
+        {
+            Error::StxTransferValidation(error, _) => {
+                assert_eq!(error, StxTransferErrorMsg::ThresholdNotReachable)
+            }
+            error => panic!("unexpected error: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stx_transfer_validation_ignores_reachable_non_registry_signers() {
+        let (ctx, mut transfer) = stx_transfer_setup(11_100_000, 0, OriginKeys::WithSigner).await;
+        // Only this signer's origin key is in the registry; the rest are P2P-only.
+        let mut rng = get_rng();
+        ctx.state().update_registry_signer_set_info(SignerSetInfo {
+            aggregate_key: fake::Faker.fake_with_rng(&mut rng),
+            signer_set: [ctx.config().signer.public_key()]
+                .into_iter()
+                .chain(random_keys(2))
+                .collect(),
+            signatures_required: 2,
+        });
+        transfer.recipient = SignerWallet::load(&ctx).await.unwrap().address().clone();
 
         match transfer
             .validate(&ctx, STX_RECOVERY_TX_FEE_USTX)
