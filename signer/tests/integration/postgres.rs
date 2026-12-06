@@ -2261,14 +2261,17 @@ async fn deposit_request_exists_works() {
     signer::testing::storage::drop_db(db).await;
 }
 
-/// [`DbRead::get_confirmed_deposit_outpoints`] returns the deposits in the newest canonical blocks, follows a reorg, and Postgres agrees with the in-memory store.
+/// [`DbRead::get_confirmed_deposit_outpoints`] returns the deposits in
+/// the newest canonical blocks, follows a reorg, and Postgres agrees
+/// with the in-memory store.
 #[tokio::test]
 async fn get_confirmed_deposit_outpoints_returns_deposits_in_the_context_window() {
     let pg_store = testing::storage::new_test_database().await;
     let in_memory_store = storage::memory::Store::new_shared();
     let mut rng = get_rng();
 
-    // Random parents put some deposits on forks, a small window leaves others too deep.
+    // Random parents put some deposits on forks, a small window leaves
+    // others too deep.
     let context_window = 3;
     let test_model_params = testing::storage::model::Params {
         num_bitcoin_blocks: 30,
