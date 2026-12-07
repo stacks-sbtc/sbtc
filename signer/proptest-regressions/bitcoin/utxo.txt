@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ffa27dd44c292405b77b8016c1f1fd75fbbb36156629ff645e56f19a56ecf576 # shrinks to test_case = EvenFeePackageTestCase { deposits: [EvenFeeDepositSpec { amount: 200000, fee_budget: Generous, is_v2: true, signer_bitmap: 0 }], withdrawals: [EvenFeeWithdrawalSpec { amount: 100000, fee_budget: Tight(0), signer_bitmap: 0 }], fee_rate: 1, current_signer_input_is_v2: false, next_signer_input_is_v2: false, max_deposits_per_bitcoin_tx: 1 }
