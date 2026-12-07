@@ -1246,9 +1246,7 @@ impl RotateKeysV1 {
     /// Return whether the registry already contains this rotation's signer
     /// set and threshold.
     pub fn matches_registry(&self, registry: Option<&SignerSetInfo>) -> bool {
-        registry.is_some_and(|info| {
-            info.signer_set == self.new_keys && info.signatures_required == self.signatures_required
-        })
+        registry.is_some_and(|info| info.matches(&self.new_keys, self.signatures_required))
     }
 
     /// Load the key rotation target active at the given Bitcoin block reference.

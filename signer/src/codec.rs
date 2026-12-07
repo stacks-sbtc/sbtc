@@ -178,6 +178,7 @@ mod tests {
     use crate::keys::PublicKey;
     use crate::message::BitcoinPreSignAck;
     use crate::message::BitcoinPreSignRequest;
+    use crate::message::RotationReadiness;
     use crate::message::SignerDepositDecision;
     use crate::message::SignerMessage;
     use crate::message::SignerWithdrawalDecision;
@@ -243,6 +244,7 @@ mod tests {
     #[test_case(PhantomData::<(Fees, proto::Fees)>; "Fees")]
     #[test_case(PhantomData::<(BitcoinPreSignRequest, proto::BitcoinPreSignRequest)>; "BitcoinPreSignRequest")]
     #[test_case(PhantomData::<(BitcoinPreSignAck, proto::BitcoinPreSignAck)>; "BitcoinPreSignAck")]
+    #[test_case(PhantomData::<(RotationReadiness, proto::RotationReadiness)>; "RotationReadiness")]
     fn sbtc_protobuf_message_codec_tag_order<T, U, E>(_: PhantomData<(T, U)>)
     where
         // `.unwrap()` requires that `E` implement `std::fmt::Debug` and
@@ -367,6 +369,7 @@ mod tests {
     #[test_case(PhantomData::<proto::Fees>; "Fees")]
     #[test_case(PhantomData::<proto::BitcoinPreSignRequest>; "BitcoinPreSignRequest")]
     #[test_case(PhantomData::<proto::BitcoinPreSignAck>; "BitcoinPreSignAck")]
+    #[test_case(PhantomData::<proto::RotationReadiness>; "RotationReadiness")]
     #[test_case(PhantomData::<proto::OutPoint>; "OutPoint")]
     #[test_case(PhantomData::<proto::RecoverableSignature>; "RecoverableSignature")]
     #[test_case(PhantomData::<proto::EcdsaSignature>; "EcdsaSignature")]
@@ -404,5 +407,25 @@ mod tests {
         let proto_original = U::default();
         let data = proto_original.encode_to_vec();
         assert!(data.is_empty());
+    }
+
+    /// An older signer drops a new payload type during a staggered upgrade.
+    /// Prost skips the unknown field, leaving the required payload absent.
+    #[test]
+    fn unknown_payload_variants_fail_to_decode() {
+        let chain_tip: BitcoinBlockHash = Faker.fake_with_rng(&mut get_rng());
+        let known = proto::SignerMessage {
+            bitcoin_chain_tip: Some(chain_tip.into()),
+            payload: None,
+        };
+        let mut data = known.encode_to_vec();
+        // Unused field 15, length-delimited with an empty body.
+        data.extend_from_slice(&[(15 << 3) | 2, 0]);
+
+        let decoded = proto::SignerMessage::decode(data.as_slice()).unwrap();
+        assert_eq!(decoded, known);
+
+        let error = SignerMessage::try_from(decoded).unwrap_err();
+        assert!(matches!(error, Error::RequiredProtobufFieldMissing));
     }
 }

@@ -51,6 +51,7 @@ use crate::message::BitcoinPreSignRequest;
 use crate::message::BitcoinSignatureRequest;
 use crate::message::BitcoinSignatureResponse;
 use crate::message::Payload;
+use crate::message::RotationReadiness;
 use crate::message::SignerDepositDecision;
 use crate::message::SignerMessage;
 use crate::message::SignerWithdrawalDecision;
@@ -1348,6 +1349,27 @@ impl TryFrom<proto::BitcoinSignatureResponse> for BitcoinSignatureResponse {
     }
 }
 
+impl From<RotationReadiness> for proto::RotationReadiness {
+    fn from(value: RotationReadiness) -> Self {
+        Self {
+            key_set_id: Some(value.key_set_id.to_bytes().into()),
+            chain_tip_height: *value.chain_tip_height,
+        }
+    }
+}
+
+impl TryFrom<proto::RotationReadiness> for RotationReadiness {
+    type Error = Error;
+
+    fn try_from(value: proto::RotationReadiness) -> Result<Self, Self::Error> {
+        let key_set_id: [u8; 32] = value.key_set_id.required()?.into();
+        Ok(Self {
+            key_set_id: key_set_id.into(),
+            chain_tip_height: value.chain_tip_height.into(),
+        })
+    }
+}
+
 impl From<SignerMessage> for proto::SignerMessage {
     fn from(value: SignerMessage) -> Self {
         proto::SignerMessage {
@@ -1397,6 +1419,9 @@ impl From<Payload> for proto::Payload {
             Payload::BitcoinSignatureResponse(inner) => {
                 proto::signer_message::Payload::BitcoinSignatureResponse(inner.into())
             }
+            Payload::RotationReadiness(inner) => {
+                proto::signer_message::Payload::RotationReadiness(inner.into())
+            }
         }
     }
 }
@@ -1431,6 +1456,9 @@ impl TryFrom<proto::Payload> for Payload {
             }
             proto::signer_message::Payload::BitcoinSignatureResponse(inner) => {
                 Payload::BitcoinSignatureResponse(inner.try_into()?)
+            }
+            proto::signer_message::Payload::RotationReadiness(inner) => {
+                Payload::RotationReadiness(inner.try_into()?)
             }
         };
         Ok(payload)
@@ -1730,6 +1758,7 @@ impl codec::ProtoSerializable for SignerMessage {
             Payload::BitcoinPreSignAck(_) => "SBTC_BITCOIN_PRE_SIGN_ACK",
             Payload::BitcoinSignatureRequest(_) => "SBTC_BITCOIN_SIGNATURE_REQUEST",
             Payload::BitcoinSignatureResponse(_) => "SBTC_BITCOIN_SIGNATURE_RESPONSE",
+            Payload::RotationReadiness(_) => "SBTC_ROTATION_READINESS",
         }
     }
 }

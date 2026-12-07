@@ -8,6 +8,7 @@ use crate::stacks::contracts::ContractCall;
 use crate::stacks::contracts::StacksTx;
 use crate::storage::model;
 use crate::storage::model::BitcoinBlockHash;
+use crate::storage::model::BitcoinBlockHeight;
 use crate::storage::model::StacksBlockHash;
 use crate::storage::model::StacksTxId;
 
@@ -41,6 +42,8 @@ pub enum Payload {
     BitcoinSignatureRequest(BitcoinSignatureRequest),
     /// A signer's independent BIP340 signature.
     BitcoinSignatureResponse(BitcoinSignatureResponse),
+    /// A signer's readiness to rotate to a key set.
+    RotationReadiness(RotationReadiness),
 }
 
 impl std::fmt::Display for Payload {
@@ -74,6 +77,7 @@ impl std::fmt::Display for Payload {
             Self::BitcoinPreSignAck(_) => write!(f, "BitcoinPreSignAck(..)"),
             Self::BitcoinSignatureRequest(_) => write!(f, "BitcoinSignatureRequest(..)"),
             Self::BitcoinSignatureResponse(_) => write!(f, "BitcoinSignatureResponse(..)"),
+            Self::RotationReadiness(_) => write!(f, "RotationReadiness(..)"),
         }
     }
 }
@@ -139,6 +143,12 @@ impl From<BitcoinSignatureRequest> for Payload {
 impl From<BitcoinSignatureResponse> for Payload {
     fn from(value: BitcoinSignatureResponse) -> Self {
         Self::BitcoinSignatureResponse(value)
+    }
+}
+
+impl From<RotationReadiness> for Payload {
+    fn from(value: RotationReadiness) -> Self {
+        Self::RotationReadiness(value)
     }
 }
 
@@ -285,6 +295,24 @@ pub struct BitcoinSignatureResponse {
     pub signature: secp256k1::schnorr::Signature,
 }
 
+/// A signer's readiness to rotate to its configured key set.
+///
+/// After DKG ends, signers broadcast this at each Bitcoin block until the
+/// registry matches their configuration.
+///
+/// # Notes
+///
+/// The identifier hashes the set and threshold. The signed
+/// [`SignerMessage`] binds the sender's claim to a Bitcoin tip. The claimed
+/// height orders messages; anyone can relay them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RotationReadiness {
+    /// The configured v2 signer set and threshold identifier.
+    pub key_set_id: sbtc::KeySetId,
+    /// The height of the enclosing message's Bitcoin chain tip.
+    pub chain_tip_height: BitcoinBlockHeight,
+}
+
 /// The identifier for a WSTS message.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WstsMessageId {
@@ -367,6 +395,7 @@ mod tests {
     #[test_case(PhantomData::<StacksTransactionSignature> ; "StacksTransactionSignature")]
     #[test_case(PhantomData::<WstsMessage> ; "WstsMessage")]
     #[test_case(PhantomData::<BitcoinPreSignRequest> ; "BitcoinPreSignRequest")]
+    #[test_case(PhantomData::<RotationReadiness> ; "RotationReadiness")]
     fn signer_messages_should_be_signable_with_type<P>(_: PhantomData<P>)
     where
         P: fake::Dummy<fake::Faker> + Into<Payload>,
@@ -386,6 +415,7 @@ mod tests {
     #[test_case(PhantomData::<StacksTransactionSignature> ; "StacksTransactionSignature")]
     #[test_case(PhantomData::<WstsMessage> ; "WstsMessage")]
     #[test_case(PhantomData::<BitcoinPreSignRequest> ; "BitcoinPreSignRequest")]
+    #[test_case(PhantomData::<RotationReadiness> ; "RotationReadiness")]
     fn signer_messages_should_be_encodable_with_type<P>(_: PhantomData<P>)
     where
         P: fake::Dummy<fake::Faker> + Into<Payload>,

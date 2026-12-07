@@ -26,6 +26,7 @@ use signer::logging::SignerInfoLogger;
 use signer::network::P2PNetwork;
 use signer::network::libp2p::SignerSwarmBuilder;
 use signer::request_decider::RequestDeciderEventLoop;
+use signer::rotation_readiness::RotationReadinessEventLoop;
 use signer::stacks::api::StacksClient;
 use signer::storage::DbRead as _;
 use signer::storage::DbWrite as _;
@@ -168,6 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         run_checked(run_libp2p_swarm, &context),
         run_checked(run_block_observer, &context),
         run_checked(run_request_decider, &context),
+        run_checked(run_rotation_readiness, &context),
         run_checked(run_transaction_coordinator, &context),
         run_checked(run_transaction_signer, &context),
         // Signer info logger intentionally runned in unchecked mode,
@@ -457,4 +459,18 @@ async fn run_request_decider(ctx: impl Context) -> Result<(), Error> {
     };
 
     decider.run().await
+}
+
+/// Run the rotation readiness event loop.
+async fn run_rotation_readiness(ctx: impl Context) -> Result<(), Error> {
+    let signer_private_key = ctx.config().signer.private_key;
+    let network = P2PNetwork::new(&ctx);
+
+    let event_loop = RotationReadinessEventLoop {
+        network,
+        context: ctx,
+        signer_private_key,
+    };
+
+    event_loop.run().await
 }

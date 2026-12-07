@@ -268,6 +268,7 @@ fn run_loop_message_filter(signal: &SignerSignal) -> bool {
                 | message::Payload::StacksTransactionSignature(_)
                 | message::Payload::BitcoinPreSignAck(_)
                 | message::Payload::BitcoinSignatureResponse(_)
+                | message::Payload::RotationReadiness(_)
         ),
         SignerSignal::Command(SignerCommand::Shutdown)
         | SignerSignal::Event(SignerEvent::TxCoordinator(TxCoordinatorEvent::MessageGenerated(

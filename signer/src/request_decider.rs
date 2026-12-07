@@ -239,6 +239,7 @@ where
                     .await?;
             }
             Payload::StacksTransactionSignRequest(_)
+            | Payload::RotationReadiness(_)
             | Payload::BitcoinPreSignRequest(_)
             | Payload::BitcoinPreSignAck(_)
             | Payload::BitcoinSignatureRequest(_)
