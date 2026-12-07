@@ -463,14 +463,9 @@ async fn run_request_decider(ctx: impl Context) -> Result<(), Error> {
 
 /// Run the rotation readiness event loop.
 async fn run_rotation_readiness(ctx: impl Context) -> Result<(), Error> {
-    let signer_private_key = ctx.config().signer.private_key;
     let network = P2PNetwork::new(&ctx);
 
-    let event_loop = RotationReadinessEventLoop {
-        network,
-        context: ctx,
-        signer_private_key,
-    };
-
-    event_loop.run().await
+    RotationReadinessEventLoop { network, context: ctx }
+        .run()
+        .await
 }

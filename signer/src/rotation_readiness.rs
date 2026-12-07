@@ -20,7 +20,6 @@ use crate::context::SignerSignal;
 use crate::ecdsa::SignEcdsa as _;
 use crate::ecdsa::Signed;
 use crate::error::Error;
-use crate::keys::PrivateKey;
 use crate::message::Payload;
 use crate::message::RotationReadiness;
 use crate::message::SignerMessage;
@@ -58,8 +57,6 @@ pub struct RotationReadinessEventLoop<C, N> {
     pub context: C,
     /// Interface to the signer network.
     pub network: N,
-    /// Private key of the signer for network communication.
-    pub signer_private_key: PrivateKey,
 }
 
 /// Select signals for the readiness loop.
@@ -134,7 +131,7 @@ where
         };
         let msg = Payload::from(readiness)
             .to_message(chain_tip.block_hash)
-            .sign_ecdsa(&self.signer_private_key);
+            .sign_ecdsa(&self.context.config().signer.private_key);
 
         self.network.broadcast(msg).await
     }
@@ -171,6 +168,7 @@ mod tests {
     use fake::Faker;
 
     use super::*;
+    use crate::keys::PrivateKey;
     use crate::keys::PublicKey;
     use crate::network::InMemoryNetwork;
     use crate::stacks::api::SignerSetInfo;
@@ -242,7 +240,6 @@ mod tests {
         let mut event_loop = RotationReadinessEventLoop {
             context,
             network: network.connect(),
-            signer_private_key: private_key,
         };
 
         let chain_tip: BitcoinBlockRef = Faker.fake_with_rng(&mut rng);
@@ -280,7 +277,6 @@ mod tests {
         let event_loop = RotationReadinessEventLoop {
             context: context.clone(),
             network: network.connect(),
-            signer_private_key: context.config().signer.private_key,
         };
         let mut signals = context.get_signal_receiver();
         let handle = tokio::spawn(event_loop.run());

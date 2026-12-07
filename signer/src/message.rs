@@ -297,14 +297,8 @@ pub struct BitcoinSignatureResponse {
 
 /// A signer's readiness to rotate to its configured key set.
 ///
-/// After DKG ends, signers broadcast this at each Bitcoin block until the
-/// registry matches their configuration.
-///
-/// # Notes
-///
-/// The identifier hashes the set and threshold. The signed
-/// [`SignerMessage`] binds the sender's claim to a Bitcoin tip. The claimed
-/// height orders messages; anyone can relay them.
+/// Signers broadcast this at each Bitcoin block until the registry matches
+/// their configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RotationReadiness {
     /// The configured v2 signer set and threshold identifier.
