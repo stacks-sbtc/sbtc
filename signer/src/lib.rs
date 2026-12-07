@@ -125,6 +125,10 @@ pub const BITCOIN_SIGN_REQUEST_LRU_SIZE: NonZeroUsize = NonZeroUsize::new(
 /// which a signer's readiness message counts.
 pub const ROTATION_READINESS_WINDOW: u64 = 6;
 
+/// Extra ready signers required beyond the threshold. This allows one
+/// signer to go offline after rotation.
+pub const ROTATION_READINESS_MARGIN: u16 = 1;
+
 /// The default maximum number of deposit inputs per bitcoin transaction.
 ///
 /// The default here is chosen so that there is a ~50% chance that the
