@@ -225,6 +225,26 @@ impl DbRead for SharedStore {
         Ok(store.deposit_requests.contains_key(&(*txid, output_index)))
     }
 
+    async fn get_confirmed_deposit_outpoints(
+        &self,
+        context_window: u16,
+    ) -> Result<HashSet<bitcoin::OutPoint>, Error> {
+        let store = self.lock().await;
+        // The canonical blocks are the ancestors of the highest one.
+        let Some(tip) = store
+            .canonical_bitcoin_blocks
+            .values()
+            .max_by_key(|block| block.block_height)
+        else {
+            return Ok(HashSet::new());
+        };
+        Ok(store
+            .get_deposit_requests(&tip.block_hash, context_window)
+            .iter()
+            .map(model::DepositRequest::outpoint)
+            .collect())
+    }
+
     async fn get_withdrawal_signers(
         &self,
         request_id: u64,
@@ -923,6 +943,15 @@ impl DbRead for InMemoryTransaction {
         output_index: u32,
     ) -> Result<bool, Error> {
         self.store.deposit_request_exists(txid, output_index).await
+    }
+
+    async fn get_confirmed_deposit_outpoints(
+        &self,
+        context_window: u16,
+    ) -> Result<HashSet<bitcoin::OutPoint>, Error> {
+        self.store
+            .get_confirmed_deposit_outpoints(context_window)
+            .await
     }
 
     async fn get_deposit_request_report(
