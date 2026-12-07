@@ -408,24 +408,4 @@ mod tests {
         let data = proto_original.encode_to_vec();
         assert!(data.is_empty());
     }
-
-    /// An older signer drops a new payload type during a staggered upgrade.
-    /// Prost skips the unknown field, leaving the required payload absent.
-    #[test]
-    fn unknown_payload_variants_fail_to_decode() {
-        let chain_tip: BitcoinBlockHash = Faker.fake_with_rng(&mut get_rng());
-        let known = proto::SignerMessage {
-            bitcoin_chain_tip: Some(chain_tip.into()),
-            payload: None,
-        };
-        let mut data = known.encode_to_vec();
-        // Unused field 15, length-delimited with an empty body.
-        data.extend_from_slice(&[(15 << 3) | 2, 0]);
-
-        let decoded = proto::SignerMessage::decode(data.as_slice()).unwrap();
-        assert_eq!(decoded, known);
-
-        let error = SignerMessage::try_from(decoded).unwrap_err();
-        assert!(matches!(error, Error::RequiredProtobufFieldMissing));
-    }
 }

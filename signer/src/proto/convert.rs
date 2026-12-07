@@ -1870,6 +1870,7 @@ mod tests {
     #[test_case(PhantomData::<(Fees, proto::Fees)>; "Fees")]
     #[test_case(PhantomData::<(BitcoinPreSignRequest, proto::BitcoinPreSignRequest)>; "BitcoinPreSignRequest")]
     #[test_case(PhantomData::<(BitcoinPreSignAck, proto::BitcoinPreSignAck)>; "BitcoinPreSignAck")]
+    #[test_case(PhantomData::<(RotationReadiness, proto::RotationReadiness)>; "RotationReadiness")]
     #[test_case(PhantomData::<(BitcoinSignatureRequest, proto::BitcoinSignatureRequest)>; "BitcoinSignatureRequest")]
     #[test_case(PhantomData::<(BitcoinSignatureResponse, proto::BitcoinSignatureResponse)>; "BitcoinSignatureResponse")]
     fn convert_protobuf_type<T, U, E>(_: PhantomData<(T, U)>)
