@@ -998,8 +998,10 @@ impl PgRead {
               , deposit_requests.key_set_id
               , deposit_requests.sender_script_pub_keys
             FROM transactions_in_window transactions
-            JOIN sbtc_signer.deposit_requests AS deposit_requests USING (txid)
-            JOIN sbtc_signer.signer_key_sets AS key_sets USING (key_set_id)
+            JOIN sbtc_signer.deposit_requests AS deposit_requests
+              ON deposit_requests.txid = transactions.txid
+            JOIN sbtc_signer.signer_key_sets AS key_sets
+              ON key_sets.key_set_id = deposit_requests.key_set_id
             LEFT JOIN sbtc_signer.deposit_signers AS ds
               ON ds.txid = deposit_requests.txid
              AND ds.output_index = deposit_requests.output_index
