@@ -2248,6 +2248,7 @@ where
         let mut eligible_deposits: Vec<utxo::DepositRequest> = Vec::new();
 
         let signer_set = params.signer_set.signer_public_keys();
+        let signer_public_keys: Vec<PublicKey> = signer_set.iter().copied().collect();
 
         // First, we fetch pending deposit requests with initial filtering
         // done by the storage layer.
@@ -2255,7 +2256,7 @@ where
             .get_pending_accepted_deposit_requests(
                 params.bitcoin_chain_tip,
                 context_window,
-                signer_set,
+                &signer_public_keys,
             )
             .await?;
 

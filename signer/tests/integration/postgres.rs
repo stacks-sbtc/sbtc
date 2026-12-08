@@ -692,10 +692,8 @@ async fn should_return_the_same_pending_accepted_deposit_requests_as_in_memory_s
         chain_tip.block_hash
     );
 
-    let current_signer_set: BTreeSet<PublicKey> = signer_set.iter().copied().collect();
-
     let pending_accepted_deposit_requests = in_memory_store
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &current_signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
         .await
         .map(sorted_requests)
         .expect("failed to get pending deposit requests");
@@ -703,7 +701,7 @@ async fn should_return_the_same_pending_accepted_deposit_requests_as_in_memory_s
     assert!(!pending_accepted_deposit_requests.is_empty());
 
     let pg_pending_accepted_deposit_requests = pg_store
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &current_signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
         .await
         .map(sorted_requests)
         .expect("failed to get pending deposit requests");
@@ -761,7 +759,6 @@ async fn pending_accepted_deposits_use_their_key_set_threshold(
     let context_window = 20;
 
     let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, 7);
-    let current_signer_set: BTreeSet<PublicKey> = signer_set.iter().copied().collect();
     let mut test_data = accepted_deposit_test_data(&mut rng, &signer_set);
 
     // Half of the deposits are locked by a v2 key set of the same
@@ -805,11 +802,11 @@ async fn pending_accepted_deposits_use_their_key_set_threshold(
         .unwrap();
 
     let pg_rows = pg_store
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &current_signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
         .await
         .unwrap();
     let in_memory_rows = in_memory_store
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &current_signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
         .await
         .unwrap();
 
@@ -861,7 +858,7 @@ async fn pending_accepted_deposits_only_count_current_signers(
     let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, 7);
     let test_data = accepted_deposit_test_data(&mut rng, &signer_set);
     let key_set = test_data_deposit_key_set(&signer_set, 5);
-    let current_signer_set: BTreeSet<PublicKey> = signer_set
+    let current_signer_set: Vec<PublicKey> = signer_set
         .iter()
         .copied()
         .take(num_current_signers)
@@ -915,7 +912,6 @@ async fn pending_accepted_deposits_only_count_signers_that_can_sign(
     let context_window = 20;
 
     let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, 7);
-    let current_signer_set: BTreeSet<PublicKey> = signer_set.iter().copied().collect();
     let mut test_data = accepted_deposit_test_data(&mut rng, &signer_set);
     for decision in test_data.deposit_signers.iter_mut() {
         decision.can_sign = decision.signer_pub_key != signer_set[0];
@@ -937,12 +933,12 @@ async fn pending_accepted_deposits_only_count_signers_that_can_sign(
         .unwrap();
 
     let pg_requests = pg_store
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &current_signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
         .await
         .map(sorted_requests)
         .unwrap();
     let in_memory_requests = in_memory_store
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &current_signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
         .await
         .map(sorted_requests)
         .unwrap();
@@ -1007,7 +1003,6 @@ async fn pending_accepted_deposits_skip_unknown_key_sets() {
     let context_window = 20;
 
     let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, 7);
-    let current_signer_set: BTreeSet<PublicKey> = signer_set.iter().copied().collect();
     let test_data = accepted_deposit_test_data(&mut rng, &signer_set);
     test_data.write_to(&pg_store).await;
     test_data.write_to(&in_memory_store).await;
@@ -1019,11 +1014,11 @@ async fn pending_accepted_deposits_skip_unknown_key_sets() {
         .unwrap();
 
     let pg_requests = pg_store
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &current_signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
         .await
         .unwrap();
     let in_memory_requests = in_memory_store
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &current_signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
         .await
         .unwrap();
     assert!(pg_requests.is_empty());
@@ -1038,12 +1033,12 @@ async fn pending_accepted_deposits_skip_unknown_key_sets() {
         .unwrap();
 
     let pg_requests = pg_store
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &current_signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
         .await
         .map(sorted_requests)
         .unwrap();
     let in_memory_requests = in_memory_store
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &current_signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
         .await
         .map(sorted_requests)
         .unwrap();
@@ -1097,9 +1092,8 @@ async fn should_not_return_swept_deposits_as_pending_accepted() {
     // Store decisions to make it "accepted"
     setup.store_deposit_decisions(&db).await;
 
-    let signer_set: BTreeSet<PublicKey> = setup.signer_keys.iter().copied().collect();
     let requests = db
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &setup.signer_keys)
         .await
         .unwrap();
 
@@ -1110,7 +1104,7 @@ async fn should_not_return_swept_deposits_as_pending_accepted() {
     setup.store_sweep_tx(&db).await;
 
     let requests = db
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &setup.signer_keys)
         .await
         .unwrap();
 
@@ -1128,7 +1122,7 @@ async fn should_not_return_swept_deposits_as_pending_accepted() {
             // this excludes the sweep tx block
             &deposit_block_ref,
             context_window,
-            &signer_set,
+            &setup.signer_keys,
         )
         .await
         .unwrap();
@@ -1174,7 +1168,6 @@ async fn should_return_only_accepted_pending_deposits_that_are_within_reclaim_bo
     }
 
     let key_set = test_data_deposit_key_set(&signer_set, threshold);
-    let current_signer_set: BTreeSet<PublicKey> = signer_set.iter().copied().collect();
 
     // Take 1 ------------------------------------------------------------------
     test_data.write_to(&pg_store).await;
@@ -1203,13 +1196,13 @@ async fn should_return_only_accepted_pending_deposits_that_are_within_reclaim_bo
     // First ensure that we didn't break the main pending accepted deposit requests functionality
     // since all the lock times are the maximum possible value and thus should be accepted.
     let mut pending_accepted_deposit_requests = pg_store
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &current_signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
         .await
         .map(sorted_requests)
         .expect("failed to get pending deposit requests from pg store.");
 
     let in_memory_pending_accepted_deposit_requests = in_memory_store
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &current_signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
         .await
         .map(sorted_requests)
         .expect("failed to get pending deposit requests from in memory store.");
@@ -1316,13 +1309,13 @@ async fn should_return_only_accepted_pending_deposits_that_are_within_reclaim_bo
         .unwrap();
 
     let pending_accepted_deposit_requests_in_memory = in_memory_store
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &current_signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
         .await
         .map(sorted_requests)
         .expect("failed to get pending deposit requests");
 
     let pending_accepted_deposit_requests_pg_store = pg_store
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &current_signer_set)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &signer_set)
         .await
         .map(sorted_requests)
         .expect("failed to get pending deposit requests");

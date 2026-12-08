@@ -113,7 +113,7 @@ impl DbRead for SharedStore {
         &self,
         chain_tip: &model::BitcoinBlockRef,
         context_window: u16,
-        signer_set: &BTreeSet<PublicKey>,
+        signer_set: &[PublicKey],
     ) -> Result<Vec<model::DepositRequestWithKeySet>, Error> {
         let store = self.lock().await;
         let deposit_requests = store.get_deposit_requests(&chain_tip.block_hash, context_window);
@@ -942,7 +942,7 @@ impl DbRead for InMemoryTransaction {
         &self,
         chain_tip: &model::BitcoinBlockRef,
         context_window: u16,
-        signer_set: &BTreeSet<PublicKey>,
+        signer_set: &[PublicKey],
     ) -> Result<Vec<model::DepositRequestWithKeySet>, Error> {
         self.store
             .get_pending_accepted_deposit_requests(chain_tip, context_window, signer_set)

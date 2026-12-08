@@ -1070,7 +1070,7 @@ impl PgRead {
         executor: &'e mut E,
         chain_tip: &model::BitcoinBlockRef,
         context_window: u16,
-        signer_set: &BTreeSet<PublicKey>,
+        signer_set: &[PublicKey],
     ) -> Result<Vec<model::DepositRequestWithKeySet>, Error>
     where
         E: 'static,
@@ -1143,7 +1143,7 @@ impl PgRead {
         .bind(chain_tip.block_hash)
         .bind(i32::from(context_window))
         .bind(minimum_acceptable_unlock_height)
-        .bind(signer_set.iter().collect::<Vec<_>>())
+        .bind(signer_set)
         .fetch_all(&mut *executor)
         .await
         .map_err(Error::SqlxQuery)?;
@@ -2891,7 +2891,7 @@ impl DbRead for PgStore {
         &self,
         chain_tip: &model::BitcoinBlockRef,
         context_window: u16,
-        signer_set: &BTreeSet<PublicKey>,
+        signer_set: &[PublicKey],
     ) -> Result<Vec<model::DepositRequestWithKeySet>, Error> {
         PgRead::get_pending_accepted_deposit_requests(
             self.get_connection().await?.as_mut(),
@@ -3375,7 +3375,7 @@ impl DbRead for PgTransaction<'_> {
         &self,
         chain_tip: &model::BitcoinBlockRef,
         context_window: u16,
-        signer_set: &BTreeSet<PublicKey>,
+        signer_set: &[PublicKey],
     ) -> Result<Vec<model::DepositRequestWithKeySet>, Error> {
         PgRead::get_pending_accepted_deposit_requests(
             self.tx.lock().await.as_mut(),

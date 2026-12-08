@@ -112,7 +112,7 @@ pub trait DbRead {
         &self,
         chain_tip: &model::BitcoinBlockRef,
         context_window: u16,
-        signer_set: &BTreeSet<PublicKey>,
+        signer_set: &[PublicKey],
     ) -> impl Future<Output = Result<Vec<model::DepositRequestWithKeySet>, Error>> + Send;
 
     /// Check whether we have a record of the deposit request in our
