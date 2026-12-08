@@ -93,8 +93,8 @@ pub trait DbRead {
     /// These are deposit requests that have been added to our database but
     /// where the current signer has not made a decision on whether they
     /// will sign for the deposit and sweep in the funds. Only deposits
-    /// locked to a stored key set are returned, oldest first, at most
-    /// `limit` of them.
+    /// locked to a stored key set are returned, at most `limit` of them,
+    /// in a pseudo-random order seeded by the chain tip.
     fn get_pending_deposit_requests(
         &self,
         chain_tip: &model::BitcoinBlockHash,

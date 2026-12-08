@@ -981,7 +981,7 @@ impl PgRead {
                 WHERE last.depth < $2
             ),
             transactions_in_window AS (
-                SELECT transactions.txid, blocks_in_window.block_height
+                SELECT transactions.txid
                 FROM context_window blocks_in_window
                 JOIN sbtc_signer.bitcoin_transactions transactions ON
                     transactions.block_hash = blocks_in_window.block_hash
@@ -1007,10 +1007,8 @@ impl PgRead {
              AND ds.output_index = deposit_requests.output_index
              AND ds.signer_pub_key = $3
             WHERE ds.txid IS NULL
-            ORDER BY
-                transactions.block_height ASC
-              , deposit_requests.txid ASC
-              , deposit_requests.output_index ASC
+            -- Same order for every signer at a tip, reshuffled each block.
+            ORDER BY sha256(deposit_requests.txid || int4send(deposit_requests.output_index) || $1)
             LIMIT $4
             "#,
         )

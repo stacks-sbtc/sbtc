@@ -409,7 +409,7 @@ async fn should_return_the_same_pending_deposit_requests_as_in_memory_store() {
             .await
             .expect("failed to get pending deposit requests");
 
-        // Both stores agree on the requests and their oldest-first order.
+        // Both stores agree on the requests and their order.
         assert!(pending.len() > 3);
         assert_eq!(pending, pg_pending);
         assert!(pending.iter().all(|req| req.key_set_id == known));
@@ -419,7 +419,7 @@ async fn should_return_the_same_pending_deposit_requests_as_in_memory_store() {
                 .all(|req| !unknown.contains(&(req.txid, req.output_index)))
         );
 
-        // The limit keeps the oldest requests.
+        // The limit keeps the first requests in that order.
         let pg_limited = pg_store
             .get_pending_deposit_requests(&chain_tip, context_window, signer_public_key, 3)
             .await

@@ -256,43 +256,27 @@ impl Store {
         chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
     ) -> Vec<model::DepositRequest> {
-        self.get_deposit_requests_with_heights(chain_tip, context_window)
-            .into_iter()
-            .map(|(_, req)| req)
-            .collect()
-    }
-
-    /// Like [`Self::get_deposit_requests`], with the height of the block
-    /// that confirmed each request.
-    pub fn get_deposit_requests_with_heights(
-        &self,
-        chain_tip: &model::BitcoinBlockHash,
-        context_window: u16,
-    ) -> Vec<(model::BitcoinBlockHeight, model::DepositRequest)> {
-        let mut blocks = Vec::new();
-        let mut block_hash = chain_tip;
-        for _ in 0..context_window {
-            let Some(block) = self.bitcoin_blocks.get(block_hash) else {
-                break;
-            };
-            blocks.push(block);
-            block_hash = &block.parent_hash;
-        }
-
-        blocks
-            .into_iter()
-            .flat_map(|block| {
-                let txids = self
+        (0..context_window)
+            // Find all tracked transaction IDs in the context window
+            .scan(chain_tip, |block_hash, _| {
+                let transaction_ids = self
                     .bitcoin_block_to_transactions
-                    .get(&block.block_hash)
+                    .get(*block_hash)
                     .cloned()
-                    .unwrap_or_default();
-                txids.into_iter().flat_map(move |txid| {
-                    self.deposit_requests
-                        .values()
-                        .filter(move |req| req.txid == txid)
-                        .map(move |req| (block.block_height, req.clone()))
-                })
+                    .unwrap_or_else(BTreeSet::new);
+
+                let block = self.bitcoin_blocks.get(*block_hash)?;
+                *block_hash = &block.parent_hash;
+
+                Some(transaction_ids)
+            })
+            .flatten()
+            // Return all deposit requests associated with any of these transaction IDs
+            .flat_map(|txid| {
+                self.deposit_requests
+                    .values()
+                    .filter(move |req| req.txid == txid)
+                    .cloned()
             })
             .collect()
     }

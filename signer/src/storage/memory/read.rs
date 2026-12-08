@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use sha2::{Digest as _, Sha256};
+
 use crate::{
     DEPOSIT_LOCKTIME_BLOCK_BUFFER, WITHDRAWAL_FINALITY_MIN_STACKS_BLOCKS,
     bitcoin::{
@@ -102,18 +104,22 @@ impl DbRead for SharedStore {
             .collect();
 
         let mut pending: Vec<_> = store
-            .get_deposit_requests_with_heights(chain_tip, context_window)
+            .get_deposit_requests(chain_tip, context_window)
             .into_iter()
-            .filter(|(_, req)| !voted.contains(&(req.txid, req.output_index)))
-            .filter(|(_, req)| store.signer_key_sets.contains_key(&req.key_set_id))
+            .filter(|req| !voted.contains(&(req.txid, req.output_index)))
+            .filter(|req| store.signer_key_sets.contains_key(&req.key_set_id))
             .collect();
-        pending.sort_by_key(|(height, req)| (*height, req.txid, req.output_index));
+        // Mirrors the postgres `sha256(txid || int4send(output_index) || chain_tip)`.
+        pending.sort_by_cached_key(|req| {
+            Sha256::new()
+                .chain_update(req.txid.into_bytes())
+                .chain_update(req.output_index.to_be_bytes())
+                .chain_update(chain_tip.as_ref())
+                .finalize()
+        });
+        pending.truncate(usize::from(limit));
 
-        Ok(pending
-            .into_iter()
-            .map(|(_, req)| req)
-            .take(usize::from(limit))
-            .collect())
+        Ok(pending)
     }
 
     async fn get_pending_accepted_deposit_requests(
