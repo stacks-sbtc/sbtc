@@ -663,14 +663,15 @@ impl SignerSet {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use rand::rngs::OsRng;
 
     use crate::keys::PrivateKey;
 
+    use fake::Fake as _;
+
     #[test]
     fn test_signer_set() {
-        use super::*;
-
         let signer_set = SignerSet::default();
         let public_key = PublicKey::from_private_key(&PrivateKey::new(&mut OsRng));
 
@@ -683,8 +684,6 @@ mod tests {
 
     #[test]
     fn test_is_allowed_peer() {
-        use super::*;
-
         let signer_set = SignerSet::default();
         let public_key = PublicKey::from_private_key(&PrivateKey::new(&mut OsRng));
 
@@ -697,8 +696,6 @@ mod tests {
 
     #[test]
     fn withdrawal_finality_height_is_optional() {
-        use super::*;
-
         let state = SignerState::default();
         let height = BitcoinBlockHeight::from(42u64);
 
@@ -714,10 +711,8 @@ mod tests {
     }
 
     /// Build a state with a configured key set.
-    fn readiness_state<R: rand::Rng>(rng: &mut R) -> (super::SignerState, sbtc::KeySetId) {
-        use fake::Fake as _;
-
-        let mut state = super::SignerState::default();
+    fn readiness_state<R: rand::Rng>(rng: &mut R) -> (SignerState, sbtc::KeySetId) {
+        let mut state = SignerState::default();
         let key_set_id: [u8; 32] = fake::Faker.fake_with_rng(rng);
         state.set_configured_key_set_id(key_set_id.into());
         (state, key_set_id.into())
@@ -736,10 +731,6 @@ mod tests {
     /// older announcement for our key set cannot undo that.
     #[test]
     fn readiness_keeps_the_latest_announcement() {
-        use fake::Fake as _;
-
-        use super::*;
-
         let mut rng = crate::testing::get_rng();
         let member: PublicKey = fake::Faker.fake_with_rng(&mut rng);
         let (state, key_set_id) = readiness_state(&mut rng);
@@ -773,10 +764,6 @@ mod tests {
     /// Peers whose latest messages share a block are counted together.
     #[test]
     fn readiness_tips_count_peers_per_block() {
-        use fake::Fake as _;
-
-        use super::*;
-
         let mut rng = crate::testing::get_rng();
         let (state, key_set_id) = readiness_state(&mut rng);
         let shared_tip: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut rng);
@@ -803,10 +790,6 @@ mod tests {
         is_for_our_key_set: bool,
         is_same_height: bool,
     ) {
-        use fake::Fake as _;
-
-        use super::*;
-
         let mut rng = crate::testing::get_rng();
         let member: PublicKey = fake::Faker.fake_with_rng(&mut rng);
         let (state, key_set_id) = readiness_state(&mut rng);
