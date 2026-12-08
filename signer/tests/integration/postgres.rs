@@ -1036,7 +1036,7 @@ async fn should_return_the_same_last_key_rotation_as_in_memory_store() {
 
 /// Both stores return all rotations, reorged ones too, in the same order.
 #[tokio::test]
-async fn get_key_rotation_events_returns_all_rotations() {
+async fn get_all_key_rotation_events_returns_all_rotations() {
     let pg_store = testing::storage::new_test_database().await;
     let in_memory_store = storage::memory::Store::new_shared();
     let mut rng = get_rng();
@@ -1054,8 +1054,8 @@ async fn get_key_rotation_events_returns_all_rotations() {
             .unwrap();
     }
 
-    let pg_events = pg_store.get_key_rotation_events().await.unwrap();
-    let in_memory_events = in_memory_store.get_key_rotation_events().await.unwrap();
+    let pg_events = pg_store.get_all_key_rotation_events().await.unwrap();
+    let in_memory_events = in_memory_store.get_all_key_rotation_events().await.unwrap();
 
     events.sort_by_key(|event| (event.txid, event.block_hash));
     assert_eq!(pg_events, events);

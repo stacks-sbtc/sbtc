@@ -489,7 +489,7 @@ impl DbRead for SharedStore {
         Ok(event)
     }
 
-    async fn get_key_rotation_events(&self) -> Result<Vec<model::KeyRotationEvent>, Error> {
+    async fn get_all_key_rotation_events(&self) -> Result<Vec<model::KeyRotationEvent>, Error> {
         let store = self.lock().await;
         let mut events: Vec<_> = store
             .rotate_keys_transactions
@@ -1183,8 +1183,8 @@ impl DbRead for InMemoryTransaction {
         self.store.get_last_key_rotation(chain_tip).await
     }
 
-    async fn get_key_rotation_events(&self) -> Result<Vec<model::KeyRotationEvent>, Error> {
-        self.store.get_key_rotation_events().await
+    async fn get_all_key_rotation_events(&self) -> Result<Vec<model::KeyRotationEvent>, Error> {
+        self.store.get_all_key_rotation_events().await
     }
 
     async fn get_key_rotation_by_address(

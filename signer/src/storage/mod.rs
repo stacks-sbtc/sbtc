@@ -366,8 +366,8 @@ pub trait DbRead {
         chain_tip: &model::BitcoinBlockHash,
     ) -> impl Future<Output = Result<Option<model::KeyRotationEvent>, Error>> + Send;
 
-    /// Return all rotate-keys transactions, ordered by txid and block hash.
-    fn get_key_rotation_events(
+    /// Return every rotate-keys transaction (unbounded), ordered by txid and block hash.
+    fn get_all_key_rotation_events(
         &self,
     ) -> impl Future<Output = Result<Vec<model::KeyRotationEvent>, Error>> + Send;
 

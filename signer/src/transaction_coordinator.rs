@@ -1291,7 +1291,11 @@ where
             return Ok(());
         }
 
-        let rotations = self.context.get_storage().get_key_rotation_events().await?;
+        let rotations = self
+            .context
+            .get_storage()
+            .get_all_key_rotation_events()
+            .await?;
         let signer_sets = rotations.into_iter().map(|rotation| {
             (
                 rotation.signer_set.into_iter().collect(),
