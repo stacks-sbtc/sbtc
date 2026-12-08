@@ -312,8 +312,7 @@ impl StxTransferV1 {
         let current_signer_set = ctx.state().current_signer_set();
         let reachable = origin_wallet
             .public_keys()
-            .iter()
-            .filter(|key| current_wallet.public_keys().contains(key))
+            .intersection(current_wallet.public_keys())
             .filter(|key| current_signer_set.is_signer(key))
             .count();
         if reachable < usize::from(origin_wallet.signatures_required()) {
