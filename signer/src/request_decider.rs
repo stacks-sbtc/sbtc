@@ -38,7 +38,7 @@ use futures::StreamExt as _;
 use futures::TryStreamExt as _;
 
 /// The most pending deposit requests a signer evaluates per Bitcoin block.
-pub const MAX_PENDING_DEPOSITS_PER_BLOCK: u16 = 1_000;
+pub const MAX_PENDING_DEPOSITS_PER_BLOCK: u16 = 200;
 
 /// This struct is responsible for deciding whether to accept or reject
 /// requests and persisting requests from other signers.
