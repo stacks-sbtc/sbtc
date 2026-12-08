@@ -213,6 +213,10 @@ pub struct RequestPreprocessor<'a> {
     signer_input_vsize: f64,
     /// The maximum number of votes against a request can have.
     max_votes_against: u32,
+    /// The signers that can sign for the signers' UTXO. The packager drops
+    /// requests that leave it without enough signers, so we skip them
+    /// here too.
+    signer_utxo_signers: InputSigners,
     /// The largest virtual size of a signer input in the transaction package.
     max_signer_input_vsize: f64,
     /// The largest virtual-size contribution from a candidate request.
@@ -233,6 +237,7 @@ impl<'a> RequestPreprocessor<'a> {
             // functionality, so we assume a v1 signers' input.
             signer_input_vsize: BASE_WITHDRAWAL_TX_VSIZE - BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT,
             max_votes_against: u32::MAX,
+            signer_utxo_signers: InputSigners::unconstrained(),
             max_signer_input_vsize: BASE_WITHDRAWAL_TX_VSIZE - BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT,
             max_request_vsize: 0,
             fee_assessment_method: FeeAssessmentMethod::Proportional,
@@ -290,6 +295,8 @@ impl<'a> RequestPreprocessor<'a> {
         let votes_against = req.votes();
         let is_within_max_votes = votes_against.count_ones() <= self.max_votes_against;
         let has_enough_signers = req.input_signers.has_enough_signers(votes_against);
+        let signer_utxo_has_enough_signers =
+            self.signer_utxo_signers.has_enough_signers(votes_against);
 
         if is_fee_valid
             && is_above_dust
@@ -298,6 +305,7 @@ impl<'a> RequestPreprocessor<'a> {
             && is_within_max_mintable_cap
             && is_within_max_votes
             && has_enough_signers
+            && signer_utxo_has_enough_signers
         {
             *amount_to_mint += req_amount;
             Some(RequestRef::Deposit(req))
@@ -336,13 +344,17 @@ impl<'a> RequestPreprocessor<'a> {
         let tx_vsize = self.solo_tx_vsize(req.vsize());
         let is_fee_valid =
             req.max_fee >= compute_transaction_fee(tx_vsize, self.fee_rate, self.last_fees);
-        let is_within_max_votes = req.votes().count_ones() <= self.max_votes_against;
+        let votes_against = req.votes();
+        let is_within_max_votes = votes_against.count_ones() <= self.max_votes_against;
+        let signer_utxo_has_enough_signers =
+            self.signer_utxo_signers.has_enough_signers(votes_against);
 
         if is_within_rolling_limits
             && is_fee_valid
             && is_within_cap
             && is_above_minimum
             && is_within_max_votes
+            && signer_utxo_has_enough_signers
         {
             *withdrawal_amounts = new_cumulative_total;
             Some(RequestRef::Withdrawal(req))
@@ -456,6 +468,7 @@ impl SbtcRequests {
             last_fees: self.signer_state.last_fees,
             signer_input_vsize: signer_input_vsize as f64,
             max_votes_against,
+            signer_utxo_signers: self.signer_utxo_signers,
             max_signer_input_vsize: max_signer_input_vsize as f64,
             max_request_vsize: self.max_request_vsize(),
             fee_assessment_method: self.signer_state.op_return_version.fee_assessment_method(),
@@ -470,7 +483,16 @@ impl SbtcRequests {
         let items = deposits.chain(withdrawals);
 
         let max_needs_signature = self.max_deposits_per_bitcoin_tx;
-        compute_optimal_packages(items, max_votes_against, max_needs_signature)
+        // The signers' UTXO may be locked by an older key set. Only the
+        // first transaction spends it, but the packager holds every bag to
+        // it, since it doesn't know which bag comes first.
+        let packages = compute_optimal_packages(
+            items,
+            max_votes_against,
+            max_needs_signature,
+            self.signer_utxo_signers,
+        );
+        packages
             .scan(self.signer_state.clone(), |state, request_refs| {
                 let requests = Requests::new(request_refs);
                 let tx = UnsignedTransaction::new(requests, state);
@@ -492,12 +514,7 @@ impl SbtcRequests {
     }
 
     fn reject_capacity(&self) -> u32 {
-        let signer_set_capacity = self.num_signers.saturating_sub(self.accept_threshold) as u32;
-        // The signers' UTXO may be locked by an older key set, so we also
-        // need to leave it with enough signers. We don't know which bag
-        // will spend it, so the limit applies to every bag.
-        let signer_utxo_capacity = self.signer_utxo_signers.reject_capacity();
-        signer_set_capacity.min(signer_utxo_capacity)
+        self.num_signers.saturating_sub(self.accept_threshold) as u32
     }
 
     /// Return the largest virtual-size contribution among all candidate
@@ -651,15 +668,6 @@ impl InputSigners {
         let signers: u128 = self.signer_bitmap.load_le();
         let available_signers = signers & !votes_against;
         available_signers.count_ones() >= u32::from(self.signatures_required)
-    }
-
-    /// Return the number of votes against that the input can tolerate,
-    /// assuming that every vote against comes from a signer that can sign
-    /// for it.
-    pub fn reject_capacity(&self) -> u32 {
-        let signers: u128 = self.signer_bitmap.load_le();
-        let num_signers = signers.count_ones();
-        num_signers.saturating_sub(u32::from(self.signatures_required))
     }
 }
 
@@ -3091,6 +3099,7 @@ mod tests {
             last_fees: None,
             signer_input_vsize: signer_state.utxo.input_vsize() as f64,
             max_votes_against: u32::MAX,
+            signer_utxo_signers: InputSigners::unconstrained(),
             max_signer_input_vsize: signer_state.utxo.input_vsize() as f64,
             max_request_vsize: deposit.vsize().max(withdrawal.vsize()),
             fee_assessment_method: FeeAssessmentMethod::Proportional,
@@ -3801,13 +3810,18 @@ mod tests {
         assert_eq!(filtered, vec![RequestRef::Deposit(&deposits[1])]);
     }
 
-    /// Check that the preprocessor skips withdrawals with too many votes
-    /// against, so that they don't count towards the rolling withdrawal
+    /// Check that the preprocessor skips withdrawals that the packager
+    /// would drop, so that they don't count towards the rolling withdrawal
     /// cap. There is only room for one of the two withdrawals.
-    #[test]
-    fn preprocessor_skips_withdrawals_with_too_many_votes_against() {
+    #[test_case(0b11111, 0, 0b00011; "too many votes against")]
+    #[test_case(0b00111, 3, 0b00001; "too few signers for the signers' UTXO")]
+    fn preprocessor_skips_withdrawals_that_cannot_be_packaged(
+        signer_bitmap: u128,
+        signatures_required: u16,
+        votes_against: u128,
+    ) {
         let withdrawals = [
-            create_withdrawal(100_000, 30_000, 0b00011),
+            create_withdrawal(100_000, 30_000, votes_against),
             create_withdrawal(100_000, 30_000, 0),
         ];
         let rolling_limits = RollingWithdrawalLimits {
@@ -3818,6 +3832,7 @@ mod tests {
         let limits = SbtcLimits::from_withdrawal_limits(u64::MAX, rolling_limits);
         let mut preprocessor = RequestPreprocessor::new(&limits, 1.0, None);
         preprocessor.max_votes_against = 1;
+        preprocessor.signer_utxo_signers = input_signers(signer_bitmap, signatures_required);
 
         let filtered = preprocessor.preprocess_withdrawals(&withdrawals);
 
@@ -3854,16 +3869,16 @@ mod tests {
     /// Check that we only package a request if enough signers of the
     /// signers' UTXO accept it. The current signer set is 4-of-5, so it
     /// tolerates one vote against, while the signers' UTXO may be locked
-    /// by an older key set. We count every vote against as one from a
-    /// signer that can sign for the UTXO, so a vote against from a new
-    /// member counts too.
+    /// by an older key set. A vote against from a signer outside of that
+    /// key set only counts towards the current signer set's limit.
     #[test_case(0b11111, 4, 0b00000, 1; "same key set, no votes against")]
     #[test_case(0b11111, 4, 0b00001, 1; "same key set, one vote against")]
     #[test_case(0b11111, 5, 0b00000, 1; "from 5-of-5, no votes against")]
     #[test_case(0b11111, 5, 0b00001, 0; "from 5-of-5, one vote against")]
     #[test_case(0b11111, 3, 0b00011, 0; "from 3-of-5, two votes against")]
-    #[test_case(0b11110, 4, 0b00001, 0; "replaced signer, vote against from new member")]
+    #[test_case(0b11110, 4, 0b00001, 1; "replaced signer, vote against from new member")]
     #[test_case(0b11110, 4, 0b00010, 0; "replaced signer, vote against from old member")]
+    #[test_case(0b11100, 3, 0b00011, 0; "two new members, both vote against")]
     fn signer_utxo_needs_signers_that_accept_the_whole_transaction(
         signer_bitmap: u128,
         signatures_required: u16,
@@ -3877,6 +3892,38 @@ mod tests {
         let transactions = requests.construct_transactions().unwrap();
 
         assert_eq!(transactions.len(), expected_transactions);
+    }
+
+    /// Check that the votes against all requests in a transaction leave
+    /// the signers' UTXO with enough signers.
+    ///
+    /// The current signer set is 3-of-5, so it tolerates two votes
+    /// against in a transaction. The signers' UTXO is locked by a 2-of-3
+    /// key set made up of the signers at indices 2, 3 and 4, so it
+    /// tolerates one vote against from those signers. Each withdrawal has
+    /// one vote against, so each one can be packaged on its own.
+    #[test_case(0b00001, 0b00100, 1; "votes against from a new and an old member")]
+    #[test_case(0b00100, 0b01000, 2; "votes against from two old members")]
+    fn signer_utxo_limits_votes_against_across_requests(
+        first_votes_against: u128,
+        second_votes_against: u128,
+        expected_transactions: usize,
+    ) {
+        let withdrawals = vec![
+            create_withdrawal(100_000, 30_000, first_votes_against),
+            create_withdrawal(100_000, 30_000, second_votes_against),
+        ];
+        let mut requests = five_signer_requests(Vec::new(), withdrawals);
+        requests.accept_threshold = 3;
+        requests.signer_utxo_signers = input_signers(0b11100, 2);
+
+        let transactions = requests.construct_transactions().unwrap();
+
+        // Both withdrawals get packaged either way, but two votes against
+        // from members of the UTXO's key set need separate transactions.
+        assert_eq!(transactions.len(), expected_transactions);
+        let num_requests: usize = transactions.iter().map(|tx| tx.requests.len()).sum();
+        assert_eq!(num_requests, 2);
     }
 
     /// Some functions call functions that "could" panic. Check that they
@@ -5237,6 +5284,7 @@ mod tests {
             last_fees: None,
             signer_input_vsize: utxo.input_vsize() as f64,
             max_votes_against: u32::MAX,
+            signer_utxo_signers: InputSigners::unconstrained(),
             max_signer_input_vsize: utxo.input_vsize() as f64,
             max_request_vsize: req.vsize(),
             fee_assessment_method: FeeAssessmentMethod::Proportional,
