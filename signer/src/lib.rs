@@ -2,8 +2,6 @@
 
 use std::num::NonZeroUsize;
 
-use crate::storage::model::BitcoinBlockHeight;
-
 pub mod api;
 pub mod bitcoin;
 pub mod block_observer;
@@ -111,6 +109,15 @@ pub const MAX_MEMPOOL_PACKAGE_TX_COUNT: u64 = 25;
 /// The maximum number of deposit requests that may be included across all
 /// transactions in one Bitcoin pre-sign request.
 pub const MAX_DEPOSITS_PER_BITCOIN_PACKAGE: usize = 50;
+
+/// The maximum number of Emily deposit requests the block observer
+/// validates per bitcoin block
+pub const MAX_DEPOSIT_VALIDATIONS_PER_BLOCK: usize = 100;
+
+const _: () = assert!(
+    MAX_DEPOSIT_VALIDATIONS_PER_BLOCK >= MAX_DEPOSITS_PER_BITCOIN_PACKAGE,
+    "validating fewer deposits than a package sweeps would throttle sweeps"
+);
 
 /// The maximum number of v1 Bitcoin signing rounds retained in the replay
 /// cache. This holds two full Bitcoin blocks, each containing at most 50
@@ -259,20 +266,6 @@ pub const GOSSIPSUB_MAX_TRANSMIT_SIZE: usize = 65536;
 /// [2]: <https://github.com/stacks-network/stacks-core/blob/3.4.0.0.3/stackslib/src/chainstate/nakamoto/miner.rs#L924>
 /// [3]: <https://github.com/stacks-network/stacks-core/blob/3.4.0.0.3/stackslib/src/chainstate/stacks/db/blocks.rs#L4512>
 pub const NEW_BLOCK_BODY_LIMIT: usize = 256 * 1024 * 1024;
-
-/// The default mainnet activation height for v2 signer UTXOs.
-///
-/// This block height corresponds to around 2026-10-20 15:00 UTC.
-pub const MAINNET_V2_SIGNING_BLOCK_HEIGHT: BitcoinBlockHeight = BitcoinBlockHeight::new(972_295);
-
-/// The default testnet activation height for v2 signer UTXOs.
-pub const TESTNET_V2_SIGNING_BLOCK_HEIGHT: BitcoinBlockHeight = BitcoinBlockHeight::new(245);
-
-/// The default mainnet Bitcoin height at which DKG is disabled.
-pub const MAINNET_DKG_DISABLE_BLOCK_HEIGHT: BitcoinBlockHeight = BitcoinBlockHeight::new(u64::MAX);
-
-/// The default testnet Bitcoin height at which DKG is disabled.
-pub const TESTNET_DKG_DISABLE_BLOCK_HEIGHT: BitcoinBlockHeight = BitcoinBlockHeight::new(u64::MAX);
 
 // These are all build info variables. Many of them are set in build.rs.
 
