@@ -60,6 +60,7 @@ use crate::metrics::BITCOIN_BLOCKCHAIN;
 use crate::metrics::Metrics;
 use crate::metrics::STACKS_BLOCKCHAIN;
 use crate::network;
+use crate::rotation_readiness::num_ready_signers;
 use crate::signature::TaprootSignature;
 use crate::stacks::api::FeePriority;
 use crate::stacks::api::StacksEpochStatus;
@@ -463,6 +464,19 @@ where
             tracing::info!(
                 "configured signer set differs from the registry; a key rotation is necessary"
             );
+
+            // Signers also check readiness before signing. Try again next
+            // block if too few new members are ready.
+            let num_ready = num_ready_signers(&self.context, bitcoin_chain_tip).await?;
+            let num_required = rotate_keys.num_ready_signers_required();
+            if num_ready < num_required {
+                tracing::info!(
+                    %num_ready,
+                    %num_required,
+                    "too few members of the new signer set are ready; not rotating keys yet"
+                );
+                return Ok(None);
+            }
 
             // A rotation can fail while signers' configs disagree, for
             // example during a staggered rollout of a signer set change.
@@ -3419,6 +3433,75 @@ mod tests {
         };
 
         assert!(!should_run_dkg(&context, &bitcoin_chain_tip).await.unwrap());
+    }
+
+    /// A 2-of-4 rotation needs three ready members, including the
+    /// coordinator. Reaching the fee estimate proves construction began.
+    #[test_case(1, 0; "at the threshold without the margin")]
+    #[test_case(2, 1; "at the threshold with the margin")]
+    #[tokio::test]
+    async fn rotate_keys_waits_for_a_ready_signer_set(num_peer_votes: usize, fee_estimates: usize) {
+        let mut rng = testing::get_rng();
+        let private_key = PrivateKey::new(&mut rng);
+        let public_key = PublicKey::from_private_key(&private_key);
+        let peers: Vec<PublicKey> = std::iter::repeat_with(|| Faker.fake_with_rng(&mut rng))
+            .take(3)
+            .collect();
+        let signer_set: BTreeSet<PublicKey> = peers.iter().copied().chain([public_key]).collect();
+        let ctx = TestContext::builder()
+            .with_in_memory_storage()
+            .with_mocked_clients()
+            .modify_settings(|settings| {
+                settings.signer.private_key = private_key;
+                settings.signer.v2_signing_block_height = Some(0_u64.into());
+                settings.signer.dkg_disable_block_height = Some(0_u64.into());
+                settings.signer.bootstrap_signing_set = signer_set.clone();
+                settings.signer.bootstrap_signatures_required = 2;
+            })
+            .build();
+        ctx.with_stacks_client(|client| {
+            client
+                .expect_estimate_fees()
+                .times(fee_estimates)
+                .returning(|_, _, _| Box::pin(async { Err(Error::NoChainTip) }));
+        })
+        .await;
+
+        let network = WanNetwork::default();
+        let net = network.connect(&ctx);
+        let mut ev = TxCoordinatorEventLoop {
+            network: net.spawn(),
+            context: ctx.clone(),
+            context_window: 10000,
+            private_key: ctx.config().signer.private_key,
+            signing_round_max_duration: Duration::from_secs(10),
+            bitcoin_presign_request_max_duration: Duration::from_secs(10),
+            dkg_max_duration: Duration::from_secs(10),
+            is_epoch3: true,
+        };
+
+        let chain_tip_block: model::BitcoinBlock = Faker.fake_with_rng(&mut rng);
+        ctx.get_storage_mut()
+            .write_bitcoin_block(&chain_tip_block)
+            .await
+            .unwrap();
+        let chain_tip = model::BitcoinBlockRef::from(&chain_tip_block);
+        let wallet = SignerWallet::load_boostrap_wallet(&ctx.config().signer).unwrap();
+        let state = ctx.state();
+        let key_set_id = state.configured_key_set_id().unwrap();
+        for sender in peers.iter().copied().take(num_peer_votes) {
+            state.record_rotation_readiness(sender, chain_tip, key_set_id);
+        }
+
+        // Either way the coordinator submits nothing and carries on with
+        // its tenure.
+        let txid = ev
+            .check_and_submit_rotate_key_transaction(&chain_tip, &wallet)
+            .await
+            .unwrap();
+        assert_eq!(txid, None);
+
+        ctx.with_stacks_client(|client| client.checkpoint()).await;
     }
 
     fn public_key_from_seed(seed: u64) -> PublicKey {
