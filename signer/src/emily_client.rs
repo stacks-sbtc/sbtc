@@ -29,6 +29,7 @@ use emily_client::models::{DepositStatus, WithdrawalStatus};
 use sbtc::deposits::CreateDepositRequest;
 use url::Url;
 
+use crate::MAX_EMILY_DEPOSITS_PER_STATUS;
 use crate::bitcoin::utxo::RequestRef;
 use crate::bitcoin::utxo::UnsignedTransaction;
 use crate::config::EmilyClientConfig;
@@ -131,6 +132,9 @@ pub struct EmilyClient {
     /// Regardless of the page_size setting, responses are always capped at 1 MB total size.
     /// If None, only the 1 MB cap applies.
     page_size: Option<u32>,
+    /// The maximum number of deposits to list from Emily for each deposit
+    /// status. This is [`MAX_EMILY_DEPOSITS_PER_STATUS`] outside of tests.
+    max_deposits: usize,
 }
 
 impl EmilyClient {
@@ -197,6 +201,7 @@ impl EmilyClient {
             // This limitation exists because Emily needs to pass the parameter
             // to DynamoDB's as a i32.
             page_size: page_size.map(|size| size as u32),
+            max_deposits: MAX_EMILY_DEPOSITS_PER_STATUS,
         })
     }
 
@@ -206,11 +211,13 @@ impl EmilyClient {
         config: EmilyApiConfig,
         pagination_timeout: Duration,
         page_size: Option<u16>,
+        max_deposits: usize,
     ) -> Self {
         Self {
             config,
             pagination_timeout,
             page_size: page_size.map(|size| size as u32),
+            max_deposits,
         }
     }
 
@@ -298,6 +305,9 @@ impl EmilyInteract for EmilyClient {
     ) -> Result<Vec<CreateDepositRequest>, Error> {
         let mut all_deposits = Vec::new();
         let mut next_token: Option<String> = None;
+        // The number of deposits Emily has listed so far, including ones
+        // that we could not parse.
+        let mut listed: usize = 0;
         let start_time = Instant::now();
         loop {
             let resp = match deposit_api::get_deposits(
@@ -317,8 +327,11 @@ impl EmilyInteract for EmilyClient {
                     break;
                 }
             };
-            // Convert each DepositInfo to our CreateDepositRequest
-            for deposit in resp.deposits.iter() {
+            // Convert each DepositInfo to our CreateDepositRequest, up to
+            // the cap.
+            let remaining = self.max_deposits.saturating_sub(listed);
+            listed = listed.saturating_add(resp.deposits.len());
+            for deposit in resp.deposits.iter().take(remaining) {
                 match Self::parse_deposit(deposit) {
                     Ok(req) => all_deposits.push(req),
                     Err(e) => tracing::warn!(
@@ -333,6 +346,15 @@ impl EmilyInteract for EmilyClient {
             match resp.next_token.flatten() {
                 Some(token) => next_token = Some(token),
                 None => break,
+            }
+
+            if listed >= self.max_deposits {
+                tracing::warn!(
+                    %status,
+                    fetched = all_deposits.len(),
+                    "reached the cap on deposits listed from Emily; ignoring the rest"
+                );
+                break;
             }
 
             if start_time.elapsed() > self.pagination_timeout {

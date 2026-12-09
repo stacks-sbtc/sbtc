@@ -24,6 +24,7 @@ use sbtc::testing::regtest;
 use sbtc::testing::regtest::Faucet;
 use sbtc::testing::regtest::Recipient;
 use signer::DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX;
+use signer::MAX_EMILY_DEPOSITS_PER_STATUS;
 use signer::bitcoin::BitcoinInteract as _;
 use signer::bitcoin::op_return::OpReturnVersion;
 use signer::bitcoin::rpc::BitcoinCoreClient;
@@ -1307,7 +1308,12 @@ pub async fn new_emily_setup() -> (EmilyClient, EmilyTables) {
         .build()
         .unwrap();
 
-    let emily_client = EmilyClient::new(configuration, Duration::from_secs(1), None);
+    let emily_client = EmilyClient::new(
+        configuration,
+        Duration::from_secs(1),
+        None,
+        MAX_EMILY_DEPOSITS_PER_STATUS,
+    );
 
     (emily_client, tables)
 }
