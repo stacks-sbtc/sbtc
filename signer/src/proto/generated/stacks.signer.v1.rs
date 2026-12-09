@@ -302,7 +302,10 @@ pub struct SignerMessage {
         super::super::super::bitcoin::BitcoinBlockHash,
     >,
     /// The message payload
-    #[prost(oneof = "signer_message::Payload", tags = "2, 3, 4, 5, 8, 10, 11, 12, 13")]
+    #[prost(
+        oneof = "signer_message::Payload",
+        tags = "2, 3, 4, 5, 8, 10, 11, 12, 13, 14"
+    )]
     pub payload: ::core::option::Option<signer_message::Payload>,
 }
 /// Nested message and enum types in `SignerMessage`.
@@ -337,6 +340,9 @@ pub mod signer_message {
         /// A signer's independent BIP340 signature.
         #[prost(message, tag = "13")]
         BitcoinSignatureResponse(super::BitcoinSignatureResponse),
+        /// A signer's readiness to rotate to a key set.
+        #[prost(message, tag = "14")]
+        RotationReadiness(super::RotationReadiness),
     }
 }
 /// A wsts message.
@@ -469,6 +475,17 @@ pub struct BitcoinSignatureResponse {
     /// The BIP340 signature over the sighash.
     #[prost(message, optional, tag = "2")]
     pub signature: ::core::option::Option<SchnorrSignature>,
+}
+/// A signer's signed readiness to rotate to a key set at the enclosing
+/// Bitcoin tip.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RotationReadiness {
+    /// The configured v2 signer set and threshold identifier.
+    #[prost(message, optional, tag = "1")]
+    pub key_set_id: ::core::option::Option<super::super::super::crypto::Uint256>,
+    /// The height of the enclosing message's Bitcoin chain tip.
+    #[prost(uint64, tag = "2")]
+    pub chain_tip_height: u64,
 }
 /// This type is a container for all deposits and withdrawals that are part
 /// of a transaction package.

@@ -71,6 +71,7 @@ use crate::message::BitcoinPreSignAck;
 use crate::message::BitcoinPreSignRequest;
 use crate::message::BitcoinSignatureRequest;
 use crate::message::BitcoinSignatureResponse;
+use crate::message::RotationReadiness;
 use crate::message::SignerMessage;
 use crate::stacks::contracts::AcceptWithdrawalV1;
 use crate::stacks::contracts::CompleteDepositV1;
@@ -831,6 +832,16 @@ impl fake::Dummy<fake::Faker> for BitcoinPreSignRequest {
 impl fake::Dummy<fake::Faker> for BitcoinPreSignAck {
     fn dummy_with_rng<R: rand::RngCore + ?Sized>(_config: &fake::Faker, _rng: &mut R) -> Self {
         BitcoinPreSignAck {}
+    }
+}
+
+impl fake::Dummy<fake::Faker> for RotationReadiness {
+    fn dummy_with_rng<R: rand::Rng + ?Sized>(config: &fake::Faker, rng: &mut R) -> Self {
+        let key_set_id: [u8; 32] = config.fake_with_rng(rng);
+        RotationReadiness {
+            key_set_id: key_set_id.into(),
+            chain_tip_height: config.fake_with_rng(rng),
+        }
     }
 }
 

@@ -43,6 +43,7 @@ use blockstack_lib::util_lib::strings::StacksString;
 use clarity::vm::types::TypeSignature;
 
 use crate::DEPOSIT_DUST_LIMIT;
+use crate::ROTATION_READINESS_MARGIN;
 use crate::WITHDRAWAL_BLOCKS_EXPIRY;
 use crate::bitcoin::BitcoinInteract as _;
 use crate::bitcoin::utxo::FeeAssessmentError;
@@ -50,6 +51,7 @@ use crate::bitcoin::validation::WithdrawalRequestStatus;
 use crate::context::Context;
 use crate::error::Error;
 use crate::keys::PublicKey;
+use crate::rotation_readiness::num_ready_signers;
 use crate::stacks::api::AccountInfo;
 use crate::stacks::api::SignerSetInfo;
 use crate::stacks::wallet::SignerWallet;
@@ -1401,9 +1403,16 @@ impl RotateKeysV1 {
     /// Return whether the registry already contains this rotation's signer
     /// set and threshold.
     pub fn matches_registry(&self, registry: Option<&SignerSetInfo>) -> bool {
-        registry.is_some_and(|info| {
-            info.signer_set == self.new_keys && info.signatures_required == self.signatures_required
-        })
+        registry.is_some_and(|info| info.matches(&self.new_keys, self.signatures_required))
+    }
+
+    /// Require the threshold plus [`ROTATION_READINESS_MARGIN`] ready
+    /// members, capped by the new set's size.
+    pub fn num_ready_signers_required(&self) -> usize {
+        let required = self
+            .signatures_required
+            .saturating_add(ROTATION_READINESS_MARGIN);
+        usize::from(required).min(self.new_keys.len())
     }
 
     /// Load the key rotation target active at the given Bitcoin block reference.
@@ -1523,7 +1532,9 @@ impl AsContractCall for RotateKeysV1 {
     ///    most recent DKG, or after DKG is disabled the configured threshold.
     /// 6. After DKG is disabled, that the registry does not already hold this
     ///    signer set and threshold.
-    /// 7. That there are no other rotate-keys contract calls with these same
+    /// 7. After DKG is disabled, enough members of the new set have sent
+    ///    recent readiness messages for our configured key set.
+    /// 8. That there are no other rotate-keys contract calls with these same
     ///    details already confirmed on the canonical Stacks blockchain.
     async fn validate<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
     where
@@ -1592,7 +1603,17 @@ impl AsContractCall for RotateKeysV1 {
             return Err(RotateKeysErrorMsg::RegistryUpToDate.into_error(req_ctx, self));
         }
 
-        // 7. That there are no other rotate-keys contract calls with these same
+        // 7. After DKG ends, require readiness in place of DKG verification.
+        if dkg_is_disabled {
+            let num_ready = num_ready_signers(ctx, &req_ctx.chain_tip).await?;
+            let num_required = self.num_ready_signers_required();
+            if num_ready < num_required {
+                let error = RotateKeysErrorMsg::SignerSetNotReady { num_ready, num_required };
+                return Err(error.into_error(req_ctx, self));
+            }
+        }
+
+        // 8. That there are no other rotate-keys contract calls with these same
         //    details already confirmed on the canonical Stacks blockchain.
         let key_rotation_exists_fut = db.key_rotation_exists(
             &req_ctx.stacks_chain_tip,
@@ -1659,6 +1680,16 @@ pub enum RotateKeysErrorMsg {
     /// The registry already contains the signer set and threshold.
     #[error("the registry already contains the signer set and threshold")]
     RegistryUpToDate,
+    /// This happens when too few members sent recent readiness messages.
+    #[error(
+        "too few members of the new signer set are ready; ready: {num_ready}, required: {num_required}"
+    )]
+    SignerSetNotReady {
+        /// The number of members of the new signer set that are ready.
+        num_ready: usize,
+        /// The number of members of the new signer set that must be ready.
+        num_required: usize,
+    },
     /// The aggregate key is known but the associated secret shares have
     /// not passed verification.
     #[error("the shares associated with the aggregate key have not passes verification")]
@@ -1821,6 +1852,29 @@ mod tests {
     use crate::testing::get_rng;
 
     use super::*;
+
+    /// Cap the readiness threshold at the signer set's size.
+    #[test_case::test_case(2, 4, 3; "below the signer set size")]
+    #[test_case::test_case(2, 3, 3; "at the signer set size")]
+    #[test_case::test_case(3, 3, 3; "capped at the signer set size")]
+    fn num_ready_signers_required_adds_a_capped_margin(
+        signatures_required: u16,
+        num_signers: usize,
+        num_required: usize,
+    ) {
+        let mut rng = get_rng();
+        let new_keys: BTreeSet<PublicKey> =
+            std::iter::repeat_with(|| fake::Faker.fake_with_rng(&mut rng))
+                .take(num_signers)
+                .collect();
+        let rotate_keys = RotateKeysV1 {
+            new_keys,
+            aggregate_key: fake::Faker.fake_with_rng::<PublicKey, _>(&mut rng).into(),
+            deployer: StacksAddress::burn_address(false),
+            signatures_required,
+        };
+        assert_eq!(rotate_keys.num_ready_signers_required(), num_required);
+    }
 
     #[test]
     fn deposit_contract_call_creation() {

@@ -20,6 +20,7 @@ pub mod metrics;
 pub mod network;
 pub mod proto;
 pub mod request_decider;
+pub mod rotation_readiness;
 pub mod signature;
 pub mod stacks;
 pub mod storage;
@@ -126,6 +127,14 @@ pub const BITCOIN_SIGN_REQUEST_LRU_SIZE: NonZeroUsize = NonZeroUsize::new(
     2 * (MAX_DEPOSITS_PER_BITCOIN_PACKAGE + MAX_MEMPOOL_PACKAGE_TX_COUNT as usize),
 )
 .expect("the Bitcoin signing request cache size is non-zero");
+
+/// The number of most recent Bitcoin blocks, including the chain tip, in
+/// which a signer's readiness message counts.
+pub const ROTATION_READINESS_WINDOW: u64 = 6;
+
+/// Extra ready signers required beyond the threshold. This allows one
+/// signer to go offline after rotation.
+pub const ROTATION_READINESS_MARGIN: u16 = 1;
 
 /// The default maximum number of deposit inputs per bitcoin transaction.
 ///
