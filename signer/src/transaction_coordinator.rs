@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use blockstack_lib::chainstate::stacks::StacksTransaction;
+use blockstack_lib::types::chainstate::StacksAddress;
 use futures::Stream;
 use futures::StreamExt as _;
 use sha2::Digest as _;
@@ -27,10 +28,12 @@ use crate::bitcoin::rpc::assess_mempool_sweep_transaction_fees;
 use crate::bitcoin::utxo;
 use crate::bitcoin::utxo::BitcoinSignerSet;
 use crate::bitcoin::utxo::DepositSigningKey;
+use crate::bitcoin::utxo::FeeAssessmentError;
 use crate::bitcoin::utxo::SignatureCollector;
 use crate::bitcoin::utxo::SignerUtxoKeySet;
 use crate::bitcoin::utxo::UnsignedMockTransaction;
 use crate::bitcoin::utxo::V2Input;
+use crate::config::NetworkKind;
 use crate::context::Context;
 use crate::context::P2PEvent;
 use crate::context::RequestDeciderEvent;
@@ -57,6 +60,7 @@ use crate::metrics::BITCOIN_BLOCKCHAIN;
 use crate::metrics::Metrics;
 use crate::metrics::STACKS_BLOCKCHAIN;
 use crate::network;
+use crate::rotation_readiness::num_ready_signers;
 use crate::signature::TaprootSignature;
 use crate::stacks::api::FeePriority;
 use crate::stacks::api::StacksEpochStatus;
@@ -70,7 +74,9 @@ use crate::stacks::contracts::ContractCall;
 use crate::stacks::contracts::RejectWithdrawalV1;
 use crate::stacks::contracts::RotateKeysV1;
 use crate::stacks::contracts::SMART_CONTRACTS;
+use crate::stacks::contracts::STX_RECOVERY_TX_FEE_USTX;
 use crate::stacks::contracts::SmartContract;
+use crate::stacks::contracts::StxTransferV1;
 use crate::stacks::wallet::MultisigTx;
 use crate::stacks::wallet::SignerWallet;
 use crate::storage::DbRead;
@@ -409,6 +415,12 @@ where
             return Ok(());
         }
 
+        // Submit early so the transfer can confirm before the response transactions.
+        let recover_stx_fut = self.recover_stx_from_old_principals(&bitcoin_chain_tip, &wallet);
+        if let Err(error) = recover_stx_fut.await {
+            tracing::warn!(%error, "failed to recover STX from old signer principals");
+        }
+
         let bitcoin_signer_set = BitcoinSignerSet::load(&self.context, &bitcoin_chain_tip).await?;
         let bitcoin_processing_fut = self
             .construct_and_sign_bitcoin_sbtc_transactions(&bitcoin_chain_tip, &bitcoin_signer_set);
@@ -452,6 +464,19 @@ where
             tracing::info!(
                 "configured signer set differs from the registry; a key rotation is necessary"
             );
+
+            // Signers also check readiness before signing. Try again next
+            // block if too few new members are ready.
+            let num_ready = num_ready_signers(&self.context, bitcoin_chain_tip).await?;
+            let num_required = rotate_keys.num_ready_signers_required();
+            if num_ready < num_required {
+                tracing::info!(
+                    %num_ready,
+                    %num_required,
+                    "too few members of the new signer set are ready; not rotating keys yet"
+                );
+                return Ok(None);
+            }
 
             // A rotation can fail while signers' configs disagree, for
             // example during a staggered rollout of a signer set change.
@@ -1266,6 +1291,92 @@ where
         }
     }
 
+    /// Move STX from old signer principals to the current one.
+    #[tracing::instrument(skip_all)]
+    async fn recover_stx_from_old_principals(
+        &mut self,
+        chain_tip: &model::BitcoinBlockRef,
+        wallet: &SignerWallet,
+    ) -> Result<(), Error> {
+        // Don't fund a principal that a pending rotation will replace.
+        let target = RotateKeysV1::load(&self.context, chain_tip).await?;
+        let registry = self.context.state().registry_signer_set_info();
+        if !target.matches_registry(registry.as_ref()) {
+            return Ok(());
+        }
+
+        let rotations = self
+            .context
+            .get_storage()
+            .get_all_key_rotation_events()
+            .await?;
+        let signer_sets = rotations.into_iter().map(|rotation| {
+            (
+                rotation.signer_set.into_iter().collect(),
+                rotation.signatures_required,
+            )
+        });
+
+        // Only registry signers that we can reach will sign.
+        let state = self.context.state();
+        let candidates = stx_recovery_candidates(
+            signer_sets,
+            wallet.address(),
+            self.context.config().signer.network,
+            |key| wallet.public_keys().contains(key) && state.current_signer_set().is_signer(key),
+        );
+
+        for origin_wallet in candidates {
+            let origin = origin_wallet.address().clone();
+            let recover_fut = self.recover_stx(chain_tip, &origin_wallet, wallet.address());
+            if let Err(error) = recover_fut.await {
+                tracing::warn!(%error, %origin, "failed to recover STX from an old signer principal");
+            }
+        }
+        Ok(())
+    }
+
+    /// Transfer the recoverable STX in the origin wallet, if any.
+    async fn recover_stx(
+        &mut self,
+        chain_tip: &model::BitcoinBlockRef,
+        origin_wallet: &SignerWallet,
+        recipient: &StacksAddress,
+    ) -> Result<(), Error> {
+        let stacks = self.context.get_stacks_client();
+        let account = stacks.get_account(origin_wallet.address()).await?;
+        let Some(amount) = StxTransferV1::recovery_amount(&account) else {
+            return Ok(());
+        };
+        let transfer = StxTransferV1 {
+            origin: origin_wallet.address().clone(),
+            recipient: recipient.clone(),
+            amount,
+        };
+
+        origin_wallet.set_nonce(account.nonce);
+        let multi_tx = MultisigTx::new_tx(&transfer, origin_wallet, STX_RECOVERY_TX_FEE_USTX);
+        let tx = multi_tx.tx();
+        let sign_request = StacksTransactionSignRequest {
+            contract_tx: transfer.into(),
+            nonce: tx.get_origin_nonce(),
+            tx_fee: tx.get_tx_fee(),
+            txid: tx.txid().into(),
+        };
+
+        tracing::info!(
+            origin = %origin_wallet.address(),
+            %recipient,
+            amount,
+            "attempting to move STX from an old signer principal to the current one"
+        );
+        let process_request_fut =
+            self.process_sign_request(sign_request, &chain_tip.block_hash, multi_tx, origin_wallet);
+        let txid = process_request_fut.await?;
+        tracing::info!(%txid, "submitted an STX transfer from an old signer principal");
+        Ok(())
+    }
+
     /// Sign and broadcast the stacks transaction
     #[tracing::instrument(skip_all)]
     async fn process_sign_request(
@@ -1334,9 +1445,17 @@ where
             })?;
 
         let outpoint = req.deposit_outpoint();
-        let assessed_bitcoin_fee = tx_info
-            .assess_input_fee(&outpoint)
-            .ok_or_else(|| Error::OutPointMissing(outpoint))?;
+        let assessed_bitcoin_fee =
+            tx_info
+                .assess_input_fee(&outpoint)
+                .map_err(|error| match error {
+                    FeeAssessmentError::InputNotFound => Error::OutPointMissing(outpoint),
+                    FeeAssessmentError::MissingTransactionFee => {
+                        Error::BitcoinTxMissingFields(tx_info.compute_txid())
+                    }
+                    FeeAssessmentError::InvalidOpReturn => Error::SbtcTxOpReturnFormatError,
+                    FeeAssessmentError::InvalidOutputIndex => Error::SbtcTxMalformed,
+                })?;
 
         // TODO: we should validate the contract call before asking others
         // to sign it.
@@ -1395,9 +1514,19 @@ where
         let outpoint = req.withdrawal_outpoint();
         let qualified_id = req.qualified_id();
 
-        let assessed_bitcoin_fee = tx_info
-            .assess_output_fee(outpoint.vout as usize)
-            .ok_or_else(|| Error::VoutMissing(outpoint.txid, outpoint.vout))?;
+        let assessed_bitcoin_fee =
+            tx_info
+                .assess_output_fee(outpoint.vout as usize)
+                .map_err(|error| match error {
+                    FeeAssessmentError::InvalidOutputIndex => {
+                        Error::VoutMissing(outpoint.txid, outpoint.vout)
+                    }
+                    FeeAssessmentError::MissingTransactionFee => {
+                        Error::BitcoinTxMissingFields(tx_info.compute_txid())
+                    }
+                    FeeAssessmentError::InvalidOpReturn => Error::SbtcTxOpReturnFormatError,
+                    FeeAssessmentError::InputNotFound => Error::SbtcTxMalformed,
+                })?;
 
         let accept_withdrawal_v1 = AcceptWithdrawalV1 {
             id: qualified_id,
@@ -1994,6 +2123,12 @@ where
             .await?
             .ok_or(Error::MissingSignerUtxo)?;
 
+        let op_return_version = self
+            .context
+            .config()
+            .signer
+            .op_return_version(chain_tip.block_height);
+
         // We still need to send these to the other signers, since they may
         // not have upgraded their binaries yet.
         let last_fees = assess_mempool_sweep_transaction_fees(&bitcoin_client, &utxo).await?;
@@ -2003,6 +2138,7 @@ where
             utxo,
             output_key_set: output_key_set.clone(),
             last_fees,
+            op_return_version,
             magic_bytes: *b"T3",
         })
     }
@@ -2221,13 +2357,16 @@ where
         tracing::debug!("fetching eligible deposit requests");
         let mut eligible_deposits: Vec<utxo::DepositRequest> = Vec::new();
 
+        let signer_set = params.signer_set.signer_public_keys();
+        let signer_public_keys: Vec<PublicKey> = signer_set.iter().copied().collect();
+
         // First, we fetch pending deposit requests with initial filtering
         // done by the storage layer.
         let pending_deposit_requests = storage
             .get_pending_accepted_deposit_requests(
                 params.bitcoin_chain_tip,
                 context_window,
-                params.signer_set.signatures_required(),
+                &signer_public_keys,
             )
             .await?;
 
@@ -2239,20 +2378,17 @@ where
 
         // Iterate through each deposit request and fetch its votes from storage
         // for the public keys in the active signer set.
-        for req in pending_deposit_requests {
+        for model::DepositRequestWithKeySet { request, key_set } in pending_deposit_requests {
             let votes = storage
-                .get_deposit_request_signer_votes(
-                    &req.txid,
-                    req.output_index,
-                    params.signer_set.signer_public_keys(),
-                )
+                .get_deposit_request_signer_votes(&request.txid, request.output_index, signer_set)
                 .await?;
+            let input_signers = utxo::InputSigners::new(&key_set, signer_set);
 
             // A row that we cannot convert means our database is
             // inconsistent. We skip it rather than bail, since bailing
             // would stop every sweep, including ones for withdrawals.
-            let outpoint = req.outpoint();
-            match utxo::DepositRequest::from_model(req, votes) {
+            let outpoint = request.outpoint();
+            match utxo::DepositRequest::from_model(request, votes, input_signers) {
                 Ok(deposit) => eligible_deposits.push(deposit),
                 Err(error) => {
                     tracing::error!(%error, %outpoint, "skipping deposit request we could not load");
@@ -2315,6 +2451,17 @@ where
             .get_btc_state(bitcoin_chain_tip, &signer_set.output_key_set())
             .await?;
 
+        // The signers' UTXO may be locked by an older key set, so the
+        // current signer set's threshold doesn't tell us how many votes
+        // against it can tolerate.
+        let signer_utxo_key_set_id = signer_state.utxo.key_set.id();
+        let signer_utxo_key_set = storage
+            .get_signer_key_set(&signer_utxo_key_set_id)
+            .await?
+            .ok_or(Error::MissingSignerKeySet(signer_utxo_key_set_id))?;
+        let signer_utxo_signers =
+            utxo::InputSigners::new(&signer_utxo_key_set, signer_set.signer_public_keys());
+
         // Count the number of signers in the current signer set. Note that
         // the number of signers is capped at [`sbtc::MAX_SIGNERS`], so,
         // the value here is well under the u16::MAX limit.
@@ -2329,6 +2476,7 @@ where
             signer_state,
             accept_threshold: signer_set.signatures_required(),
             num_signers,
+            signer_utxo_signers,
             sbtc_limits,
             max_deposits_per_bitcoin_tx,
         }))
@@ -2680,6 +2828,27 @@ where
     Ok((needs_verification, needs_rotate_key))
 }
 
+/// Wallets of old signer principals whose threshold is reachable.
+fn stx_recovery_candidates(
+    signer_sets: impl IntoIterator<Item = (BTreeSet<PublicKey>, u16)>,
+    recipient: &StacksAddress,
+    network: NetworkKind,
+    is_reachable: impl Fn(&PublicKey) -> bool,
+) -> Vec<SignerWallet> {
+    let mut seen = HashSet::new();
+    signer_sets
+        .into_iter()
+        .filter_map(|(signer_set, signatures_required)| {
+            let wallet = SignerWallet::new(&signer_set, signatures_required, network, 0).ok()?;
+            let reachable = signer_set.iter().filter(|key| is_reachable(key)).count();
+            let is_candidate = wallet.address() != recipient
+                && reachable >= usize::from(signatures_required)
+                && seen.insert(wallet.address().clone());
+            is_candidate.then_some(wallet)
+        })
+        .collect()
+}
+
 /// Adjust the wallet nonce based on the error
 pub fn adjust_nonce(wallet: &SignerWallet, error: &Error) {
     match error {
@@ -2694,6 +2863,7 @@ pub fn adjust_nonce(wallet: &SignerWallet, error: &Error) {
 #[cfg(test)]
 mod tests {
     use crate::bitcoin::MockBitcoinInteract;
+    use crate::bitcoin::op_return::OpReturnVersion;
     use crate::bitcoin::utxo::RequestRef;
     use crate::bitcoin::utxo::Requests;
     use crate::bitcoin::utxo::SignerBtcState;
@@ -2705,7 +2875,10 @@ mod tests {
     use crate::keys::PublicKey;
     use crate::message::BitcoinPreSignAck;
     use crate::network::in_memory2::WanNetwork;
+    use crate::stacks::api::AccountInfo;
     use crate::stacks::api::MockStacksInteract;
+    use crate::stacks::api::SignerSetInfo;
+    use crate::stacks::api::SubmitTxResponse;
     use crate::storage::DbWrite as _;
     use crate::storage::memory::SharedStore;
     use crate::storage::model;
@@ -2715,8 +2888,14 @@ mod tests {
     use crate::testing::context::*;
     use crate::testing::get_rng;
     use crate::testing::transaction_coordinator::TestEnvironment;
+    use crate::transaction_signer::STACKS_SIGN_REQUEST_LRU_SIZE;
+    use crate::transaction_signer::TxSignerEventLoop;
+
+    use std::num::NonZeroUsize;
 
     use bitvec::array::BitArray;
+    use blockstack_lib::chainstate::stacks::TransactionPayload;
+    use blockstack_lib::clarity::vm::types::PrincipalData;
     use fake::Fake as _;
     use fake::Faker;
     use rand::SeedableRng as _;
@@ -3029,6 +3208,7 @@ mod tests {
             output_key_set: SignerUtxoKeySet::V1(x_only),
             last_fees: None,
             magic_bytes: *b"T3",
+            op_return_version: OpReturnVersion::V1,
         };
         let withdrawal = WithdrawalRequest {
             request_id: 1,
@@ -3255,6 +3435,75 @@ mod tests {
         assert!(!should_run_dkg(&context, &bitcoin_chain_tip).await.unwrap());
     }
 
+    /// A 2-of-4 rotation needs three ready members, including the
+    /// coordinator. Reaching the fee estimate proves construction began.
+    #[test_case(1, 0; "at the threshold without the margin")]
+    #[test_case(2, 1; "at the threshold with the margin")]
+    #[tokio::test]
+    async fn rotate_keys_waits_for_a_ready_signer_set(num_peer_votes: usize, fee_estimates: usize) {
+        let mut rng = testing::get_rng();
+        let private_key = PrivateKey::new(&mut rng);
+        let public_key = PublicKey::from_private_key(&private_key);
+        let peers: Vec<PublicKey> = std::iter::repeat_with(|| Faker.fake_with_rng(&mut rng))
+            .take(3)
+            .collect();
+        let signer_set: BTreeSet<PublicKey> = peers.iter().copied().chain([public_key]).collect();
+        let ctx = TestContext::builder()
+            .with_in_memory_storage()
+            .with_mocked_clients()
+            .modify_settings(|settings| {
+                settings.signer.private_key = private_key;
+                settings.signer.v2_signing_block_height = Some(0_u64.into());
+                settings.signer.dkg_disable_block_height = Some(0_u64.into());
+                settings.signer.bootstrap_signing_set = signer_set.clone();
+                settings.signer.bootstrap_signatures_required = 2;
+            })
+            .build();
+        ctx.with_stacks_client(|client| {
+            client
+                .expect_estimate_fees()
+                .times(fee_estimates)
+                .returning(|_, _, _| Box::pin(async { Err(Error::NoChainTip) }));
+        })
+        .await;
+
+        let network = WanNetwork::default();
+        let net = network.connect(&ctx);
+        let mut ev = TxCoordinatorEventLoop {
+            network: net.spawn(),
+            context: ctx.clone(),
+            context_window: 10000,
+            private_key: ctx.config().signer.private_key,
+            signing_round_max_duration: Duration::from_secs(10),
+            bitcoin_presign_request_max_duration: Duration::from_secs(10),
+            dkg_max_duration: Duration::from_secs(10),
+            is_epoch3: true,
+        };
+
+        let chain_tip_block: model::BitcoinBlock = Faker.fake_with_rng(&mut rng);
+        ctx.get_storage_mut()
+            .write_bitcoin_block(&chain_tip_block)
+            .await
+            .unwrap();
+        let chain_tip = model::BitcoinBlockRef::from(&chain_tip_block);
+        let wallet = SignerWallet::load_boostrap_wallet(&ctx.config().signer).unwrap();
+        let state = ctx.state();
+        let key_set_id = state.configured_key_set_id().unwrap();
+        for sender in peers.iter().copied().take(num_peer_votes) {
+            state.record_rotation_readiness(sender, chain_tip, key_set_id);
+        }
+
+        // Either way the coordinator submits nothing and carries on with
+        // its tenure.
+        let txid = ev
+            .check_and_submit_rotate_key_transaction(&chain_tip, &wallet)
+            .await
+            .unwrap();
+        assert_eq!(txid, None);
+
+        ctx.with_stacks_client(|client| client.checkpoint()).await;
+    }
+
     fn public_key_from_seed(seed: u64) -> PublicKey {
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         PublicKey::from_private_key(&PrivateKey::new(&mut rng))
@@ -3477,5 +3726,208 @@ mod tests {
                 panic!("expected success but got error: {e:?}")
             }
         }
+    }
+
+    /// Recovery gathers a threshold of signatures from the old principal's
+    /// signers, who check the transfer themselves, and submits it. The old
+    /// and current sets overlap, have different thresholds, and the
+    /// coordinator is not in the old set.
+    #[tokio::test]
+    async fn recover_stx_collects_old_principal_signatures() {
+        let mut rng = get_rng();
+        let network = NetworkKind::Regtest;
+        let chain_tip: BitcoinBlockRef = Faker.fake_with_rng(&mut rng);
+        let stacks_tip: model::StacksBlockRef = Faker.fake_with_rng(&mut rng);
+
+        let private_keys: Vec<PrivateKey> = std::iter::repeat_with(|| PrivateKey::new(&mut rng))
+            .take(6)
+            .collect();
+        let public_key = |key: &PrivateKey| PublicKey::from_private_key(key);
+        let current_set: BTreeSet<PublicKey> = private_keys[..5].iter().map(public_key).collect();
+        let coordinator_key = *private_keys[..5]
+            .iter()
+            .find(|key| {
+                given_key_is_coordinator(public_key(key), &chain_tip.block_hash, &current_set)
+            })
+            .unwrap();
+
+        // A 3-of-4 old set: three current signers, not the coordinator,
+        // and one signer that has left.
+        let old_keys: Vec<PrivateKey> = private_keys[..5]
+            .iter()
+            .filter(|key| **key != coordinator_key)
+            .take(3)
+            .chain(&private_keys[5..])
+            .copied()
+            .collect();
+        let old_set: BTreeSet<PublicKey> = old_keys.iter().map(public_key).collect();
+        let origin = SignerWallet::new(&old_set, 3, network, 0).unwrap();
+        let rotation = model::KeyRotationEvent {
+            address: PrincipalData::from(origin.address().clone()).into(),
+            signer_set: old_set.iter().copied().collect(),
+            signatures_required: 3,
+            ..Faker.fake_with_rng(&mut rng)
+        };
+
+        let balance = 50_000_000;
+        let nonce = 7;
+        let (submitted_tx, submitted_rx) = tokio::sync::oneshot::channel();
+        let submitted_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(submitted_tx)));
+
+        let wan = WanNetwork::default();
+        let mut coordinator = None;
+        for key in &private_keys[..5] {
+            let ctx = TestContext::builder()
+                .with_in_memory_storage()
+                .with_mocked_clients()
+                .modify_settings(|settings| {
+                    settings.signer.private_key = *key;
+                    settings.signer.network = network;
+                    settings.signer.bootstrap_signing_set = current_set.clone();
+                    settings.signer.bootstrap_signatures_required = 3;
+                    settings.signer.dkg_disable_block_height = Some(0u64.into());
+                })
+                .build();
+
+            let state = ctx.state();
+            state.update_registry_signer_set_info(SignerSetInfo {
+                aggregate_key: Faker.fake_with_rng(&mut rng),
+                signer_set: current_set.clone(),
+                signatures_required: 3,
+            });
+            state.update_current_signer_set(current_set.clone());
+            state.set_bitcoin_chain_tip(chain_tip);
+            state.set_stacks_chain_tip(stacks_tip.clone());
+            ctx.get_storage_mut()
+                .write_rotate_keys_transaction(&rotation)
+                .await
+                .unwrap();
+
+            let submitted_tx = submitted_tx.clone();
+            ctx.with_stacks_client(|client| {
+                client.expect_get_account().returning(move |_| {
+                    Box::pin(std::future::ready(Ok(AccountInfo {
+                        balance,
+                        locked: 0,
+                        unlock_height: 0u64.into(),
+                        nonce,
+                    })))
+                });
+                client.expect_submit_tx().returning(move |tx| {
+                    let txid = tx.txid().into();
+                    if let Some(sender) = submitted_tx.lock().unwrap().take() {
+                        sender.send(tx.clone()).unwrap();
+                    }
+                    Box::pin(std::future::ready(Ok(SubmitTxResponse::Acceptance(txid))))
+                });
+            })
+            .await;
+
+            let net = wan.connect(&ctx);
+            let mut started = ctx.get_signal_receiver();
+            let signer = TxSignerEventLoop {
+                network: net.spawn(),
+                context: ctx.clone(),
+                context_window: 10,
+                wsts_state_machines: lru::LruCache::new(NonZeroUsize::new(10).unwrap()),
+                signer_private_key: *key,
+                last_presign_block: None,
+                dkg_begin_pause: None,
+                dkg_verification_state_machines: lru::LruCache::new(NonZeroUsize::new(5).unwrap()),
+                stacks_sign_request: lru::LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
+                bitcoin_sign_request: lru::LruCache::new(crate::BITCOIN_SIGN_REQUEST_LRU_SIZE),
+            };
+            tokio::spawn(signer.run());
+            while !matches!(
+                started.recv().await.unwrap(),
+                SignerSignal::Event(SignerEvent::TxSigner(TxSignerEvent::EventLoopStarted))
+            ) {}
+
+            if *key == coordinator_key {
+                coordinator = Some(TxCoordinatorEventLoop {
+                    network: net.spawn(),
+                    context: ctx.clone(),
+                    context_window: 10,
+                    private_key: *key,
+                    signing_round_max_duration: Duration::from_secs(10),
+                    bitcoin_presign_request_max_duration: Duration::from_secs(10),
+                    dkg_max_duration: Duration::from_secs(10),
+                    is_epoch3: true,
+                });
+            }
+        }
+
+        let mut coordinator = coordinator.unwrap();
+        let current = SignerWallet::load(&coordinator.context).await.unwrap();
+        coordinator
+            .recover_stx_from_old_principals(&chain_tip, &current)
+            .await
+            .unwrap();
+
+        let tx = tokio::time::timeout(Duration::from_secs(5), submitted_rx)
+            .await
+            .expect("no transfer was submitted")
+            .unwrap();
+        tx.verify().unwrap();
+        assert_eq!(&tx.origin_address(), origin.address());
+        assert_eq!(tx.get_origin_nonce(), nonce);
+        assert_eq!(tx.get_tx_fee(), STX_RECOVERY_TX_FEE_USTX);
+        let TransactionPayload::TokenTransfer(recipient, amount, _) = &tx.payload else {
+            panic!("expected a token transfer payload");
+        };
+        assert_eq!(*recipient, PrincipalData::from(current.address().clone()));
+        let expected = StxTransferV1::recovery_amount(&AccountInfo {
+            balance,
+            locked: 0,
+            unlock_height: 0u64.into(),
+            nonce,
+        });
+        assert_eq!(Some(*amount), expected);
+    }
+
+    #[test]
+    fn stx_recovery_candidates_are_reachable_old_principals() {
+        let mut rng = get_rng();
+        let network = NetworkKind::Regtest;
+        let mut keys = |count| -> Vec<PublicKey> {
+            std::iter::repeat_with(|| Faker.fake_with_rng(&mut rng))
+                .take(count)
+                .collect()
+        };
+        let signer_set = |keys: Vec<PublicKey>, signatures_required: u16| {
+            (
+                keys.into_iter().collect::<BTreeSet<_>>(),
+                signatures_required,
+            )
+        };
+
+        let current = keys(3);
+        let reachable_old = keys(3);
+        let unreachable_old = keys(3);
+        let recipient = SignerWallet::new(&current, 2, network, 0).unwrap();
+        let reachable: HashSet<PublicKey> = current
+            .iter()
+            .chain(&reachable_old)
+            .chain(&unreachable_old[..1])
+            .copied()
+            .collect();
+
+        let signer_sets = vec![
+            signer_set(current.clone(), 2),
+            signer_set(reachable_old.clone(), 2),
+            // The same principal again, e.g. from a reorged rotation.
+            signer_set(reachable_old.clone(), 2),
+            signer_set(unreachable_old.clone(), 2),
+            // Not a valid multi-sig wallet.
+            signer_set(keys(2), 3),
+        ];
+        let candidates =
+            stx_recovery_candidates(signer_sets, recipient.address(), network, |key| {
+                reachable.contains(key)
+            });
+
+        let origin = SignerWallet::new(&reachable_old, 2, network, 0).unwrap();
+        let addresses: Vec<_> = candidates.iter().map(|w| w.address()).collect();
+        assert_eq!(addresses, vec![origin.address()]);
     }
 }

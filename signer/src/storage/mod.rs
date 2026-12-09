@@ -14,6 +14,7 @@ pub mod sqlx;
 pub mod util;
 
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::future::Future;
 
 use libp2p::Multiaddr;
@@ -100,18 +101,19 @@ pub trait DbRead {
         signer_public_key: &PublicKey,
     ) -> impl Future<Output = Result<Vec<model::DepositRequest>, Error>> + Send;
 
-    /// Get pending deposit requests that have been accepted by at least
-    /// `signatures_required` signers and has no responses.
+    /// Get pending deposit requests, with the key set locking each one,
+    /// that have been accepted by at least as many signers in
+    /// `signer_set` as their key set requires and that have no responses.
     ///
     /// For an individual signer, 'accepted' means their blocklist client
-    /// hasn't blocked the request and they are part of the signing set
-    /// that generated the aggregate key locking the deposit.
+    /// hasn't blocked the request and they are part of the key set
+    /// locking the deposit.
     fn get_pending_accepted_deposit_requests(
         &self,
         chain_tip: &model::BitcoinBlockRef,
         context_window: u16,
-        signatures_required: u16,
-    ) -> impl Future<Output = Result<Vec<model::DepositRequest>, Error>> + Send;
+        signer_set: &[PublicKey],
+    ) -> impl Future<Output = Result<Vec<model::DepositRequestWithKeySet>, Error>> + Send;
 
     /// Check whether we have a record of the deposit request in our
     /// database.
@@ -120,6 +122,13 @@ pub trait DbRead {
         txid: &model::BitcoinTxId,
         output_index: u32,
     ) -> impl Future<Output = Result<bool, Error>> + Send;
+
+    /// Outpoints of stored deposit requests confirmed in the newest
+    /// `context_window` blocks marked canonical.
+    fn get_confirmed_deposit_outpoints(
+        &self,
+        context_window: u16,
+    ) -> impl Future<Output = Result<HashSet<bitcoin::OutPoint>, Error>> + Send;
 
     /// This function returns a deposit request report that does the
     /// following:
@@ -358,6 +367,17 @@ pub trait DbRead {
         chain_tip: &model::BitcoinBlockHash,
     ) -> impl Future<Output = Result<Option<model::KeyRotationEvent>, Error>> + Send;
 
+    /// Return every rotate-keys transaction (unbounded), ordered by txid and block hash.
+    fn get_all_key_rotation_events(
+        &self,
+    ) -> impl Future<Output = Result<Vec<model::KeyRotationEvent>, Error>> + Send;
+
+    /// Return any rotate-keys transaction that set this signer principal.
+    fn get_key_rotation_by_address(
+        &self,
+        address: &model::StacksPrincipal,
+    ) -> impl Future<Output = Result<Option<model::KeyRotationEvent>, Error>> + Send;
+
     /// Checks if a key rotation exists on the canonical chain
     fn key_rotation_exists(
         &self,
@@ -372,6 +392,12 @@ pub trait DbRead {
     fn get_signers_script_pubkeys(
         &self,
     ) -> impl Future<Output = Result<Vec<model::Bytes>, Error>> + Send;
+
+    /// Get the signer key set with the given ID.
+    fn get_signer_key_set(
+        &self,
+        key_set_id: &model::KeySetId,
+    ) -> impl Future<Output = Result<Option<model::SignerKeySet>, Error>> + Send;
 
     /// Get the outstanding signer UTXO.
     ///
@@ -391,6 +417,9 @@ pub trait DbRead {
 
     /// For the given outpoint, get the votes for every member of the supplied
     /// signer set.
+    ///
+    /// A vote records whether the signer accepted the deposit, not whether
+    /// they can sign for it.
     fn get_deposit_request_signer_votes(
         &self,
         txid: &model::BitcoinTxId,

@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 
 use bitcoin::script::PushBytesError;
+use blockstack_lib::types::chainstate::StacksAddress;
 
 use crate::bitcoin::validation::InputValidationResult;
 use crate::bitcoin::validation::WithdrawalCapContext;
@@ -13,9 +14,11 @@ use crate::keys::PublicKey;
 use crate::keys::PublicKeyXOnly;
 use crate::stacks::contracts::DepositValidationError;
 use crate::stacks::contracts::RotateKeysValidationError;
+use crate::stacks::contracts::StxTransferErrorMsg;
 use crate::stacks::contracts::WithdrawalAcceptValidationError;
 use crate::stacks::contracts::WithdrawalRejectValidationError;
 use crate::storage::model::BitcoinBlockHash;
+use crate::storage::model::KeySetId;
 use crate::storage::model::SigHash;
 use crate::storage::model::StacksBlockHash;
 use crate::storage::model::StacksTxId;
@@ -605,6 +608,11 @@ pub enum Error {
     #[error("missing signer utxo")]
     MissingSignerUtxo,
 
+    /// This happens when we cannot find the key set locking the signers'
+    /// UTXO.
+    #[error("missing key set for the signers' UTXO; key set ID {0}")]
+    MissingSignerKeySet(KeySetId),
+
     /// The public key indicated in the message does not match the sender
     /// public key.
     #[error("public key from sender does not match one in state machine {wsts} {sender}")]
@@ -700,6 +708,10 @@ pub enum Error {
     /// transaction fails at the validation step.
     #[error("rotate keys validation error: {0}")]
     RotateKeysValidation(#[source] Box<RotateKeysValidationError>),
+
+    /// An STX transfer from a previous signer principal failed validation.
+    #[error("STX transfer from {1} failed validation: {0}")]
+    StxTransferValidation(#[source] StxTransferErrorMsg, StacksAddress),
 
     /// Thrown when the recoverable signature has a public key that is
     /// unexpected.

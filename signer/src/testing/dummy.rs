@@ -50,6 +50,7 @@ use wsts::traits::PartyState;
 use wsts::traits::SignerState;
 
 use crate::MAX_BITCOIN_BLOCK_VSIZE;
+use crate::bitcoin::op_return::OpReturnVersion;
 use crate::bitcoin::rpc::BitcoinBlockInfo;
 use crate::bitcoin::rpc::BitcoinTxInfo;
 use crate::bitcoin::rpc::BitcoinTxVin;
@@ -70,11 +71,13 @@ use crate::message::BitcoinPreSignAck;
 use crate::message::BitcoinPreSignRequest;
 use crate::message::BitcoinSignatureRequest;
 use crate::message::BitcoinSignatureResponse;
+use crate::message::RotationReadiness;
 use crate::message::SignerMessage;
 use crate::stacks::contracts::AcceptWithdrawalV1;
 use crate::stacks::contracts::CompleteDepositV1;
 use crate::stacks::contracts::RejectWithdrawalV1;
 use crate::stacks::contracts::RotateKeysV1;
+use crate::stacks::contracts::StxTransferV1;
 use crate::storage::model;
 use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::BitcoinBlockHeight;
@@ -583,6 +586,7 @@ impl fake::Dummy<&[PublicKey]> for SignerBtcState {
         Self {
             fee_rate: Faker.fake_with_rng(rng),
             last_fees: Faker.fake_with_rng(rng),
+            op_return_version: OpReturnVersion::V1,
             magic_bytes: [1, 2],
             output_key_set: SignerUtxoKeySet::V1(aggregate_key_x_only),
             utxo: SignerUtxo {
@@ -763,6 +767,23 @@ impl fake::Dummy<fake::Faker> for RotateKeysV1 {
     }
 }
 
+impl fake::Dummy<fake::Faker> for StxTransferV1 {
+    fn dummy_with_rng<R: rand::RngCore + ?Sized>(config: &fake::Faker, rng: &mut R) -> Self {
+        let mut address = || {
+            let public_key: PublicKey = config.fake_with_rng(rng);
+            StacksAddress::p2pkh(false, &Secp256k1PublicKey::from(&public_key))
+        };
+        let origin = address();
+        let recipient = address();
+
+        StxTransferV1 {
+            origin,
+            recipient,
+            amount: config.fake_with_rng(rng),
+        }
+    }
+}
+
 impl fake::Dummy<fake::Faker> for QualifiedRequestId {
     fn dummy_with_rng<R: rand::RngCore + ?Sized>(config: &fake::Faker, rng: &mut R) -> Self {
         QualifiedRequestId {
@@ -811,6 +832,16 @@ impl fake::Dummy<fake::Faker> for BitcoinPreSignRequest {
 impl fake::Dummy<fake::Faker> for BitcoinPreSignAck {
     fn dummy_with_rng<R: rand::RngCore + ?Sized>(_config: &fake::Faker, _rng: &mut R) -> Self {
         BitcoinPreSignAck {}
+    }
+}
+
+impl fake::Dummy<fake::Faker> for RotationReadiness {
+    fn dummy_with_rng<R: rand::Rng + ?Sized>(config: &fake::Faker, rng: &mut R) -> Self {
+        let key_set_id: [u8; 32] = config.fake_with_rng(rng);
+        RotationReadiness {
+            key_set_id: key_set_id.into(),
+            chain_tip_height: config.fake_with_rng(rng),
+        }
     }
 }
 

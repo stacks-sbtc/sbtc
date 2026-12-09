@@ -1,6 +1,7 @@
 //! Module for signer state
 
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::{
     RwLock,
@@ -12,6 +13,7 @@ use libp2p::PeerId;
 
 use crate::keys::PublicKey;
 use crate::stacks::api::SignerSetInfo;
+use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::BitcoinBlockHeight;
 use crate::storage::model::BitcoinBlockRef;
 use crate::storage::model::StacksBlockRef;
@@ -40,6 +42,19 @@ pub struct SignerState {
     // The exclusive upper bound for final withdrawal-request burn-view
     // heights. None makes withdrawal requests ineligible for sweeps.
     withdrawal_finality_height: RwLock<Option<BitcoinBlockHeight>>,
+    // The configured v2 signer set and threshold identifier.
+    configured_key_set_id: Option<sbtc::KeySetId>,
+    // Each peer's latest readiness announcement, for any key set.
+    rotation_readiness: RwLock<HashMap<PublicKey, ReadinessAnnouncement>>,
+}
+
+/// A peer's latest readiness announcement.
+#[derive(Debug, Clone, Copy)]
+struct ReadinessAnnouncement {
+    /// The announcement's Bitcoin tip, at the height the peer claims.
+    chain_tip: BitcoinBlockRef,
+    /// The key set the peer announced.
+    key_set_id: sbtc::KeySetId,
 }
 
 impl SignerState {
@@ -89,6 +104,61 @@ impl SignerState {
             .write()
             .expect("BUG: Failed to acquire write lock")
             .replace(chain_tip);
+    }
+
+    /// Return the identifier of the v2 signer key set in our config.
+    pub fn configured_key_set_id(&self) -> Option<sbtc::KeySetId> {
+        self.configured_key_set_id
+    }
+
+    /// Set the configured v2 key set identifier during context creation.
+    pub fn set_configured_key_set_id(&mut self, key_set_id: sbtc::KeySetId) {
+        self.configured_key_set_id = Some(key_set_id);
+    }
+
+    /// Store `sender`'s readiness announcement if its claimed height is
+    /// greater than the stored one's.
+    ///
+    /// Announcements for other key sets are stored too, so their height
+    /// rejects a replayed older one for ours. At the same height, the first
+    /// announcement received is kept.
+    pub fn record_rotation_readiness(
+        &self,
+        sender: PublicKey,
+        chain_tip: BitcoinBlockRef,
+        key_set_id: sbtc::KeySetId,
+    ) {
+        let mut announcements = self
+            .rotation_readiness
+            .write()
+            .expect("BUG: Failed to acquire write lock");
+
+        let is_newer = announcements
+            .get(&sender)
+            .is_none_or(|stored| stored.chain_tip.block_height < chain_tip.block_height);
+
+        if is_newer {
+            announcements.insert(sender, ReadinessAnnouncement { chain_tip, key_set_id });
+        }
+    }
+
+    /// Return the number of peers whose latest announcement names our key
+    /// set at each Bitcoin block hash.
+    pub fn rotation_readiness_tips(&self) -> HashMap<BitcoinBlockHash, usize> {
+        let announcements = self
+            .rotation_readiness
+            .read()
+            .expect("BUG: Failed to acquire read lock");
+
+        let mut tips = HashMap::new();
+        let for_our_key_set = announcements
+            .values()
+            .filter(|a| self.configured_key_set_id == Some(a.key_set_id));
+
+        for announcement in for_our_key_set {
+            *tips.entry(announcement.chain_tip.block_hash).or_default() += 1;
+        }
+        tips
     }
 
     /// Get the current stacks chain tip.
@@ -204,6 +274,8 @@ impl Default for SignerState {
             bitcoin_chain_tip: RwLock::new(None),
             stacks_chain_tip: RwLock::new(None),
             withdrawal_finality_height: RwLock::new(None),
+            configured_key_set_id: None,
+            rotation_readiness: RwLock::new(HashMap::new()),
         }
     }
 }
@@ -608,14 +680,15 @@ impl SignerSet {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use rand::rngs::OsRng;
 
     use crate::keys::PrivateKey;
 
+    use fake::Fake as _;
+
     #[test]
     fn test_signer_set() {
-        use super::*;
-
         let signer_set = SignerSet::default();
         let public_key = PublicKey::from_private_key(&PrivateKey::new(&mut OsRng));
 
@@ -628,8 +701,6 @@ mod tests {
 
     #[test]
     fn test_is_allowed_peer() {
-        use super::*;
-
         let signer_set = SignerSet::default();
         let public_key = PublicKey::from_private_key(&PrivateKey::new(&mut OsRng));
 
@@ -642,8 +713,6 @@ mod tests {
 
     #[test]
     fn withdrawal_finality_height_is_optional() {
-        use super::*;
-
         let state = SignerState::default();
         let height = BitcoinBlockHeight::from(42u64);
 
@@ -656,5 +725,111 @@ mod tests {
         state.set_withdrawal_finality_height(None);
 
         assert_eq!(state.withdrawal_finality_height(), None);
+    }
+
+    /// Build a state with a configured key set.
+    fn readiness_state<R: rand::Rng>(rng: &mut R) -> (SignerState, sbtc::KeySetId) {
+        let mut state = SignerState::default();
+        let key_set_id: [u8; 32] = fake::Faker.fake_with_rng(rng);
+        state.set_configured_key_set_id(key_set_id.into());
+        (state, key_set_id.into())
+    }
+
+    /// Return a random key set identifier.
+    fn other_key_set_id<R: rand::Rng>(rng: &mut R) -> sbtc::KeySetId {
+        use fake::Fake as _;
+
+        let other: [u8; 32] = fake::Faker.fake_with_rng(rng);
+        other.into()
+    }
+
+    /// An announcement at a greater claimed height replaces the stored one.
+    /// One for another key set makes the sender unready, and a relayed
+    /// older announcement for our key set cannot undo that.
+    #[test]
+    fn readiness_keeps_the_latest_announcement() {
+        let mut rng = crate::testing::get_rng();
+        let member: PublicKey = fake::Faker.fake_with_rng(&mut rng);
+        let (state, key_set_id) = readiness_state(&mut rng);
+        let tips: Vec<BitcoinBlockRef> = (100..103_u64)
+            .map(|height| BitcoinBlockRef {
+                block_hash: fake::Faker.fake_with_rng(&mut rng),
+                block_height: height.into(),
+            })
+            .collect();
+
+        state.record_rotation_readiness(member, tips[0], key_set_id);
+        assert_eq!(
+            state.rotation_readiness_tips(),
+            HashMap::from([(tips[0].block_hash, 1)])
+        );
+
+        state.record_rotation_readiness(member, tips[1], key_set_id);
+        assert_eq!(
+            state.rotation_readiness_tips(),
+            HashMap::from([(tips[1].block_hash, 1)])
+        );
+
+        let other = other_key_set_id(&mut rng);
+        state.record_rotation_readiness(member, tips[2], other);
+        assert!(state.rotation_readiness_tips().is_empty());
+
+        state.record_rotation_readiness(member, tips[1], key_set_id);
+        assert!(state.rotation_readiness_tips().is_empty());
+    }
+
+    /// Peers whose latest messages share a block are counted together.
+    #[test]
+    fn readiness_tips_count_peers_per_block() {
+        let mut rng = crate::testing::get_rng();
+        let (state, key_set_id) = readiness_state(&mut rng);
+        let shared_tip: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut rng);
+        let other_tip: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut rng);
+
+        for _ in 0..3 {
+            let member: PublicKey = fake::Faker.fake_with_rng(&mut rng);
+            state.record_rotation_readiness(member, shared_tip, key_set_id);
+        }
+        let member: PublicKey = fake::Faker.fake_with_rng(&mut rng);
+        state.record_rotation_readiness(member, other_tip, key_set_id);
+
+        let expected = HashMap::from([(shared_tip.block_hash, 3), (other_tip.block_hash, 1)]);
+        assert_eq!(state.rotation_readiness_tips(), expected);
+    }
+
+    /// A lower or equal claimed height cannot replace a stored
+    /// announcement.
+    #[test_case::test_case(true, false; "older announcement for our key set")]
+    #[test_case::test_case(false, false; "older announcement for another key set")]
+    #[test_case::test_case(true, true; "same height announcement for our key set")]
+    #[test_case::test_case(false, true; "same height announcement for another key set")]
+    fn readiness_ignores_announcements_no_higher_than_the_latest(
+        is_for_our_key_set: bool,
+        is_same_height: bool,
+    ) {
+        let mut rng = crate::testing::get_rng();
+        let member: PublicKey = fake::Faker.fake_with_rng(&mut rng);
+        let (state, key_set_id) = readiness_state(&mut rng);
+        let chain_tip = BitcoinBlockRef {
+            block_hash: fake::Faker.fake_with_rng(&mut rng),
+            block_height: 100_u64.into(),
+        };
+        let stale_height = if is_same_height { 100_u64 } else { 99 };
+        let stale_tip = BitcoinBlockRef {
+            block_hash: fake::Faker.fake_with_rng(&mut rng),
+            block_height: stale_height.into(),
+        };
+
+        state.record_rotation_readiness(member, chain_tip, key_set_id);
+        let stale_key_set_id = if is_for_our_key_set {
+            key_set_id
+        } else {
+            other_key_set_id(&mut rng)
+        };
+        state.record_rotation_readiness(member, stale_tip, stale_key_set_id);
+        assert_eq!(
+            state.rotation_readiness_tips(),
+            HashMap::from([(chain_tip.block_hash, 1)])
+        );
     }
 }
