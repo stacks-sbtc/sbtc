@@ -1585,7 +1585,8 @@ mod tests {
     }
 
     /// Signers at the same chain tip validate the same Emily requests,
-    /// and a different chain tip gives a different selection.
+    /// wherever those requests appear in Emily's list, and a different
+    /// chain tip gives a different selection.
     #[tokio::test]
     async fn deposit_selection_depends_only_on_the_chain_tip() {
         let mut rng = get_rng();
@@ -1613,15 +1614,27 @@ mod tests {
             block_time: None,
         };
         test_harness.add_deposit(txid, response);
+
+        // Emily lists newest first, so requests added between two
+        // signers' calls shift where every other request appears. Reading
+        // the list reversed checks that the rank ignores list position.
+        let mut reversed_harness = test_harness.clone();
         test_harness.add_pending_deposits(&requests);
+        let reversed: Vec<_> = requests.iter().rev().cloned().collect();
+        reversed_harness.add_pending_deposits(&reversed);
 
         let tip_a: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut rng);
         let tip_b: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut rng);
 
+        let runs = [
+            (&test_harness, tip_a),
+            (&reversed_harness, tip_a),
+            (&test_harness, tip_b),
+        ];
         let mut selections = Vec::new();
-        for chain_tip in [tip_a, tip_a, tip_b] {
+        for (harness, chain_tip) in runs {
             let storage = storage::memory::Store::new_shared();
-            let block_observer = observer_on_harness_chain(&test_harness, &storage).await;
+            let block_observer = observer_on_harness_chain(harness, &storage).await;
             block_observer
                 .load_latest_deposit_requests(&chain_tip)
                 .await
