@@ -200,7 +200,7 @@ pub trait GetFees {
 }
 
 /// Filter out the deposit and withdrawal requests that do not meet the
-/// amount or fee requirements.
+/// vote, amount or fee requirements.
 pub struct RequestPreprocessor<'a> {
     /// The current sBTC limits on deposits and withdrawals.
     sbtc_limits: &'a SbtcLimits,
@@ -211,6 +211,12 @@ pub struct RequestPreprocessor<'a> {
     last_fees: Option<Fees>,
     /// The virtual size of the signers' input.
     signer_input_vsize: f64,
+    /// The maximum number of votes against a request can have.
+    max_votes_against: u32,
+    /// The signers that can sign for the signers' UTXO. The packager drops
+    /// requests that leave it without enough signers, so we skip them
+    /// here too.
+    signer_utxo_signers: InputSigners,
     /// The largest virtual size of a signer input in the transaction package.
     max_signer_input_vsize: f64,
     /// The largest virtual-size contribution from a candidate request.
@@ -230,6 +236,8 @@ impl<'a> RequestPreprocessor<'a> {
             // At this time, this function is only used to test v1
             // functionality, so we assume a v1 signers' input.
             signer_input_vsize: BASE_WITHDRAWAL_TX_VSIZE - BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT,
+            max_votes_against: u32::MAX,
+            signer_utxo_signers: InputSigners::unconstrained(),
             max_signer_input_vsize: BASE_WITHDRAWAL_TX_VSIZE - BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT,
             max_request_vsize: 0,
             fee_assessment_method: FeeAssessmentMethod::Proportional,
@@ -256,12 +264,13 @@ impl<'a> RequestPreprocessor<'a> {
         }
     }
 
-    /// Validate deposit requests based on four constraints:
+    /// Validate deposit requests based on five constraints:
     /// 1. The user's max fee must be >= our minimum required fee for deposits
     ///    (based on fixed deposit tx size)
     /// 2. The deposit amount must be greater than or equal to the per-deposit minimum
     /// 3. The deposit amount must be less than or equal to the per-deposit cap
     /// 4. The total amount being minted must stay under the peg cap
+    /// 5. Enough signers must accept the deposit for it to be packaged
     fn validate_deposit_amount(
         &self,
         amount_to_mint: &mut Amount,
@@ -281,12 +290,22 @@ impl<'a> RequestPreprocessor<'a> {
             } else {
                 false
             };
+        // The packager drops these deposits too, but we need to drop them
+        // before they count towards the amount limits.
+        let votes_against = req.votes();
+        let is_within_max_votes = votes_against.count_ones() <= self.max_votes_against;
+        let has_enough_signers = req.input_signers.has_enough_signers(votes_against);
+        let signer_utxo_has_enough_signers =
+            self.signer_utxo_signers.has_enough_signers(votes_against);
 
         if is_fee_valid
             && is_above_dust
             && is_above_per_deposit_minimum
             && is_within_per_deposit_cap
             && is_within_max_mintable_cap
+            && is_within_max_votes
+            && has_enough_signers
+            && signer_utxo_has_enough_signers
         {
             *amount_to_mint += req_amount;
             Some(RequestRef::Deposit(req))
@@ -295,7 +314,7 @@ impl<'a> RequestPreprocessor<'a> {
         }
     }
 
-    /// Validate withdrawal requests based on three constraints:
+    /// Validate withdrawal requests based on four constraints:
     /// 1. The user's max fee must be >= our minimum required fee for
     ///    withdrawals (based on the max transaction size for the allowed
     ///    scriptPubKeys).
@@ -303,6 +322,7 @@ impl<'a> RequestPreprocessor<'a> {
     ///    per-withdrawal cap.
     /// 3. The total amount being withdrawn must stay under the rolling
     ///    withdrawal limits.
+    /// 4. Enough signers must accept the withdrawal for it to be packaged.
     fn validate_withdrawal_amounts(
         &self,
         withdrawal_amounts: &mut u64,
@@ -324,8 +344,18 @@ impl<'a> RequestPreprocessor<'a> {
         let tx_vsize = self.solo_tx_vsize(req.vsize());
         let is_fee_valid =
             req.max_fee >= compute_transaction_fee(tx_vsize, self.fee_rate, self.last_fees);
+        let votes_against = req.votes();
+        let is_within_max_votes = votes_against.count_ones() <= self.max_votes_against;
+        let signer_utxo_has_enough_signers =
+            self.signer_utxo_signers.has_enough_signers(votes_against);
 
-        if is_within_rolling_limits && is_fee_valid && is_within_cap && is_above_minimum {
+        if is_within_rolling_limits
+            && is_fee_valid
+            && is_within_cap
+            && is_above_minimum
+            && is_within_max_votes
+            && signer_utxo_has_enough_signers
+        {
             *withdrawal_amounts = new_cumulative_total;
             Some(RequestRef::Withdrawal(req))
         } else {
@@ -404,6 +434,8 @@ pub struct SbtcRequests {
     pub accept_threshold: u16,
     /// The total number of signers.
     pub num_signers: u16,
+    /// The signers that can sign for the signers' UTXO.
+    pub signer_utxo_signers: InputSigners,
     /// The maximum amount of sBTC that can be minted in sats.
     pub sbtc_limits: SbtcLimits,
     /// The maximum number of deposit request inputs that can be included
@@ -426,6 +458,7 @@ impl SbtcRequests {
             return Ok(Vec::new());
         }
 
+        let max_votes_against = self.reject_capacity();
         let signer_input_vsize = self.signer_state.utxo.input_vsize();
         let max_signer_input_vsize =
             signer_input_vsize.max(self.signer_state.output_key_set.input_vsize());
@@ -434,6 +467,8 @@ impl SbtcRequests {
             fee_rate: self.signer_state.fee_rate,
             last_fees: self.signer_state.last_fees,
             signer_input_vsize: signer_input_vsize as f64,
+            max_votes_against,
+            signer_utxo_signers: self.signer_utxo_signers,
             max_signer_input_vsize: max_signer_input_vsize as f64,
             max_request_vsize: self.max_request_vsize(),
             fee_assessment_method: self.signer_state.op_return_version.fee_assessment_method(),
@@ -447,9 +482,17 @@ impl SbtcRequests {
         // Create a list of requests where each request can be approved on its own.
         let items = deposits.chain(withdrawals);
 
-        let max_votes_against = self.reject_capacity();
         let max_needs_signature = self.max_deposits_per_bitcoin_tx;
-        compute_optimal_packages(items, max_votes_against, max_needs_signature)
+        // The signers' UTXO may be locked by an older key set. Only the
+        // first transaction spends it, but the packager holds every bag to
+        // it, since it doesn't know which bag comes first.
+        let packages = compute_optimal_packages(
+            items,
+            max_votes_against,
+            max_needs_signature,
+            self.signer_utxo_signers,
+        );
+        packages
             .scan(self.signer_state.clone(), |state, request_refs| {
                 let requests = Requests::new(request_refs);
                 let tx = UnsignedTransaction::new(requests, state);
@@ -543,6 +586,8 @@ pub struct DepositRequest {
     /// 128 distinct signers. Here, we assume that a 1 (or true) implies
     /// that the signer voted *against* the transaction.
     pub signer_bitmap: BitArray<[u8; 16]>,
+    /// The signers that can sign for the deposit UTXO.
+    pub input_signers: InputSigners,
     /// The amount of sats in the deposit UTXO.
     pub amount: u64,
     /// The deposit script used so that the signers' can spend funds.
@@ -571,6 +616,59 @@ pub enum DepositSigningKey {
         /// deposit-data preimage is derived from it and the max fee.
         recipient: StacksPrincipal,
     },
+}
+
+/// The signers in the current signer set that can sign for an input, and
+/// the number of signatures that the input needs.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InputSigners {
+    /// A 1 means the signer can sign for the input. The bit positions
+    /// match the signer bitmap of the requests.
+    pub signer_bitmap: BitArray<[u8; 16]>,
+    /// The number of signatures needed to spend the input.
+    pub signatures_required: u16,
+}
+
+impl InputSigners {
+    /// Create a new one from the key set locking an input and the current
+    /// signer set. Bit `i` is the `i`-th signer in `signer_set`, which is
+    /// the order of [`SignerVotes`].
+    pub fn new(key_set: &model::SignerKeySet, signer_set: &BTreeSet<PublicKey>) -> Self {
+        let mut signer_bitmap = BitArray::ZERO;
+
+        signer_set
+            .iter()
+            .enumerate()
+            .take(signer_bitmap.len())
+            .for_each(|(index, signer_public_key)| {
+                // BitArray::set panics on an out-of-bounds index, but we
+                // take at most 128 values.
+                let member_key = key_set.version.member_key(signer_public_key);
+                signer_bitmap.set(index, key_set.public_keys.contains(&member_key));
+            });
+
+        Self {
+            signer_bitmap,
+            signatures_required: key_set.signatures_required,
+        }
+    }
+
+    /// Return input signers that never constrain packaging.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn unconstrained() -> Self {
+        Self {
+            signer_bitmap: BitArray::new([u8::MAX; 16]),
+            signatures_required: 0,
+        }
+    }
+
+    /// Return whether enough signers can sign for the input after we
+    /// exclude the signers in `votes_against`.
+    pub fn has_enough_signers(&self, votes_against: u128) -> bool {
+        let signers: u128 = self.signer_bitmap.load_le();
+        let available_signers = signers & !votes_against;
+        available_signers.count_ones() >= u32::from(self.signatures_required)
+    }
 }
 
 impl DepositRequest {
@@ -703,7 +801,11 @@ impl DepositRequest {
     }
 
     /// Try convert from a model::DepositRequest with some additional info.
-    pub fn from_model(request: model::DepositRequest, votes: SignerVotes) -> Result<Self, Error> {
+    pub fn from_model(
+        request: model::DepositRequest,
+        votes: SignerVotes,
+        input_signers: InputSigners,
+    ) -> Result<Self, Error> {
         let signers_public_key = match request.key_set_id {
             KeySetId::V1(public_key) => DepositSigningKey::V1(public_key.into()),
             KeySetId::V2(_) => {
@@ -721,6 +823,7 @@ impl DepositRequest {
             outpoint: request.outpoint(),
             max_fee: request.max_fee,
             signer_bitmap: votes.into(),
+            input_signers,
             amount: request.amount,
             deposit_script: ScriptBuf::from_bytes(request.spend_script),
             reclaim_script_hash: request.reclaim_script_hash,
@@ -735,6 +838,9 @@ impl Weighted for DepositRequest {
     }
     fn votes(&self) -> u128 {
         self.signer_bitmap.load_le()
+    }
+    fn input_signers(&self) -> Option<&InputSigners> {
+        Some(&self.input_signers)
     }
     fn vsize(&self) -> u64 {
         self.as_tx_input().segwit_weight().to_vbytes_ceil()
@@ -809,6 +915,9 @@ impl Weighted for WithdrawalRequest {
     fn votes(&self) -> u128 {
         self.signer_bitmap.load_le()
     }
+    fn input_signers(&self) -> Option<&InputSigners> {
+        None
+    }
     fn vsize(&self) -> u64 {
         self.as_tx_output().weight().to_vbytes_ceil()
     }
@@ -868,6 +977,12 @@ impl Weighted for RequestRef<'_> {
         match self {
             Self::Deposit(req) => req.votes(),
             Self::Withdrawal(req) => req.votes(),
+        }
+    }
+    fn input_signers(&self) -> Option<&InputSigners> {
+        match self {
+            Self::Deposit(req) => req.input_signers(),
+            Self::Withdrawal(req) => req.input_signers(),
         }
     }
     fn vsize(&self) -> u64 {
@@ -2257,6 +2372,7 @@ mod tests {
     use crate::DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX;
     use crate::MAX_MEMPOOL_PACKAGE_TX_COUNT;
     use crate::context::RollingWithdrawalLimits;
+    use crate::storage::model::KeySetVersion;
     use crate::testing;
     use crate::testing::btc::base_signer_transaction;
 
@@ -2349,6 +2465,7 @@ mod tests {
             outpoint: generate_outpoint(amount, 1),
             max_fee,
             signer_bitmap: BitArray::new(signer_bitmap.to_le_bytes()),
+            input_signers: InputSigners::unconstrained(),
             amount,
             deposit_script: deposit_inputs.deposit_script(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
@@ -2554,6 +2671,7 @@ mod tests {
             outpoint: OutPoint::null(),
             max_fee: inputs.max_fee,
             signer_bitmap: BitArray::ZERO,
+            input_signers: InputSigners::unconstrained(),
             amount: 100_000,
             deposit_script: inputs.deposit_script(),
             reclaim_script_hash: TaprootScriptHash::from(&reclaim_script),
@@ -2739,6 +2857,7 @@ mod tests {
                 outpoint: generate_outpoint(100_000, 0),
                 max_fee: inputs.max_fee,
                 signer_bitmap: BitArray::ZERO,
+                input_signers: InputSigners::unconstrained(),
                 amount: 100_000,
                 deposit_script: inputs.deposit_script(),
                 reclaim_script_hash: TaprootScriptHash::zeros(),
@@ -2769,6 +2888,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 15,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 11,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -2807,6 +2927,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 10,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 2,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -2926,6 +3047,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 15,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 11,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -2976,6 +3098,8 @@ mod tests {
             fee_rate,
             last_fees: None,
             signer_input_vsize: signer_state.utxo.input_vsize() as f64,
+            max_votes_against: u32::MAX,
+            signer_utxo_signers: InputSigners::unconstrained(),
             max_signer_input_vsize: signer_state.utxo.input_vsize() as f64,
             max_request_vsize: deposit.vsize().max(withdrawal.vsize()),
             fee_assessment_method: FeeAssessmentMethod::Proportional,
@@ -2999,6 +3123,7 @@ mod tests {
             withdrawals: vec![withdrawal.clone()],
             signer_state: signer_state.clone(),
             num_signers: 15,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 11,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -3036,6 +3161,7 @@ mod tests {
             withdrawals: vec![withdrawal],
             signer_state,
             num_signers: 15,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 11,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -3094,6 +3220,7 @@ mod tests {
                 magic_bytes: *b"T3",
             },
             num_signers: 15,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 11,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: 1,
@@ -3425,6 +3552,7 @@ mod tests {
                     withdrawals,
                     signer_state,
                     num_signers: 15,
+                    signer_utxo_signers: InputSigners::unconstrained(),
                     accept_threshold: 11,
                     sbtc_limits: SbtcLimits::unlimited(),
                     max_deposits_per_bitcoin_tx: test_case.max_deposits_per_bitcoin_tx,
@@ -3464,6 +3592,7 @@ mod tests {
             outpoint: OutPoint::null(),
             max_fee: 0,
             signer_bitmap: bitmap,
+            input_signers: InputSigners::unconstrained(),
             amount: 100_000,
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
@@ -3475,6 +3604,328 @@ mod tests {
         assert_eq!(deposit.votes().count_ones(), expected);
     }
 
+    /// Return input signers where the given bits mark the signers that
+    /// can sign.
+    fn input_signers(signer_bitmap: u128, signatures_required: u16) -> InputSigners {
+        InputSigners {
+            signer_bitmap: BitArray::new(signer_bitmap.to_le_bytes()),
+            signatures_required,
+        }
+    }
+
+    /// Return requests for a 4-of-5 signer set.
+    fn five_signer_requests(
+        deposits: Vec<DepositRequest>,
+        withdrawals: Vec<WithdrawalRequest>,
+    ) -> SbtcRequests {
+        SbtcRequests {
+            deposits,
+            withdrawals,
+            signer_state: SignerBtcState {
+                output_key_set: SignerUtxoKeySet::V1(generate_x_only_public_key()),
+                utxo: SignerUtxo {
+                    outpoint: generate_outpoint(550_000_000, 0),
+                    amount: 550_000_000,
+                    key_set: SignerUtxoKeySet::V1(generate_x_only_public_key()),
+                },
+                fee_rate: 5.0,
+                last_fees: None,
+                op_return_version: OpReturnVersion::V1,
+                magic_bytes: [0; 2],
+            },
+            num_signers: 5,
+            signer_utxo_signers: InputSigners::unconstrained(),
+            accept_threshold: 4,
+            sbtc_limits: SbtcLimits::unlimited(),
+            max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
+        }
+    }
+
+    /// Check that the input signers mark the key set's members by their
+    /// position in the signer set.
+    #[test_case(KeySetVersion::V1; "v1")]
+    #[test_case(KeySetVersion::V2; "v2")]
+    fn input_signers_mark_key_set_members(version: KeySetVersion) {
+        let signer_set: BTreeSet<PublicKey> = (0..5)
+            .map(|_| fake::Faker.fake_with_rng(&mut OsRng))
+            .collect();
+        // The key set has the signers at sorted positions 0, 2 and 3,
+        // plus a signer that is not in the current signer set.
+        let outsider: PublicKey = fake::Faker.fake_with_rng(&mut OsRng);
+        let members = signer_set
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| [0, 2, 3].contains(index))
+            .map(|(_, key)| key)
+            .chain([&outsider]);
+        let key_set = model::SignerKeySet {
+            key_set_id: KeySetId::from(PublicKeyXOnly::from(outsider)),
+            version,
+            script_pubkey: generate_address(),
+            public_keys: members.map(|key| version.member_key(key)).collect(),
+            signatures_required: 2,
+        };
+
+        let input_signers = InputSigners::new(&key_set, &signer_set);
+
+        assert_eq!(input_signers.signer_bitmap.load_le::<u128>(), 0b01101);
+        assert_eq!(input_signers.signatures_required, 2);
+    }
+
+    /// Check both sides of the threshold.
+    #[test_case(0b0000, 3, true; "no votes against")]
+    #[test_case(0b1000, 3, true; "vote against from a non-member")]
+    #[test_case(0b0001, 3, false; "vote against from a member")]
+    #[test_case(0b0001, 2, true; "vote against from a member, lower threshold")]
+    fn input_signers_have_enough_signers(
+        votes_against: u128,
+        signatures_required: u16,
+        expected: bool,
+    ) {
+        let input_signers = input_signers(0b0111, signatures_required);
+        assert_eq!(input_signers.has_enough_signers(votes_against), expected);
+    }
+
+    /// Check that we package a deposit locked by a 2-of-3 key set within a
+    /// 4-of-5 signer set.
+    #[test]
+    fn deposits_locked_by_a_smaller_key_set_are_packaged() {
+        let mut deposit = create_deposit(123456, 30_000, 0);
+        deposit.input_signers = input_signers(0b00111, 2);
+        let requests = five_signer_requests(vec![deposit.clone()], Vec::new());
+
+        let transactions = requests.construct_transactions().unwrap();
+
+        assert_eq!(transactions.len(), 1);
+        let deposits: Vec<_> = transactions[0]
+            .requests
+            .iter()
+            .filter_map(RequestRef::as_deposit)
+            .collect();
+        assert_eq!(deposits, vec![&deposit]);
+    }
+
+    /// Check that we only put a deposit and a withdrawal in the same
+    /// transaction if enough of the deposit's signers accept both. One of
+    /// the deposit's three signers votes against the withdrawal.
+    #[test_case(2, 1; "two signers are enough")]
+    #[test_case(3, 2; "three signers are needed")]
+    fn deposits_need_signers_that_accept_the_whole_transaction(
+        signatures_required: u16,
+        expected_transactions: usize,
+    ) {
+        let mut deposit = create_deposit(123456, 30_000, 0);
+        deposit.input_signers = input_signers(0b00111, signatures_required);
+        let withdrawal = create_withdrawal(100_000, 30_000, 0b00001);
+        let requests = five_signer_requests(vec![deposit], vec![withdrawal]);
+
+        let transactions = requests.construct_transactions().unwrap();
+
+        assert_eq!(transactions.len(), expected_transactions);
+        let num_requests: usize = transactions.iter().map(|tx| tx.requests.len()).sum();
+        assert_eq!(num_requests, 2);
+    }
+
+    /// Check that we skip a deposit without enough signers and still
+    /// package the other requests.
+    #[test]
+    fn deposits_without_enough_signers_are_not_packaged() {
+        let mut deposit = create_deposit(123456, 30_000, 0);
+        deposit.input_signers = input_signers(0b00111, 4);
+        let withdrawal = create_withdrawal(100_000, 30_000, 0);
+        let requests = five_signer_requests(vec![deposit], vec![withdrawal.clone()]);
+
+        let transactions = requests.construct_transactions().unwrap();
+
+        assert_eq!(transactions.len(), 1);
+        let packaged: Vec<_> = transactions[0].requests.iter().copied().collect();
+        assert_eq!(packaged, vec![RequestRef::Withdrawal(&withdrawal)]);
+    }
+
+    /// Check that we split deposits into separate transactions when one
+    /// deposit's votes against leave another without enough signers,
+    /// whatever their order. Signer 0 votes against the second deposit
+    /// and is one of the first deposit's three signers.
+    #[test_case(3, false, 2; "first deposit needs signer 0")]
+    #[test_case(3, true, 2; "first deposit needs signer 0, reversed")]
+    #[test_case(2, false, 1; "first deposit does not need signer 0")]
+    #[test_case(2, true, 1; "first deposit does not need signer 0, reversed")]
+    fn deposits_with_different_key_sets(
+        signatures_required: u16,
+        reversed: bool,
+        expected_transactions: usize,
+    ) {
+        let mut first = create_deposit(123456, 30_000, 0);
+        first.input_signers = input_signers(0b00111, signatures_required);
+        let mut second = create_deposit(123456, 30_000, 0b00001);
+        second.input_signers = input_signers(0b11000, 2);
+        let mut deposits = vec![first, second];
+        if reversed {
+            deposits.reverse();
+        }
+        let requests = five_signer_requests(deposits, Vec::new());
+
+        let transactions = requests.construct_transactions().unwrap();
+
+        assert_eq!(transactions.len(), expected_transactions);
+        let num_requests: usize = transactions.iter().map(|tx| tx.requests.len()).sum();
+        assert_eq!(num_requests, 2);
+    }
+
+    /// Check that deposits locked by the same key set share a transaction
+    /// when enough of its signers accept both.
+    #[test]
+    fn deposits_with_the_same_key_set_share_a_transaction() {
+        let mut first = create_deposit(123456, 30_000, 0);
+        first.input_signers = input_signers(0b00111, 2);
+        let mut second = create_deposit(123456, 30_000, 0b00001);
+        second.input_signers = input_signers(0b00111, 2);
+        let requests = five_signer_requests(vec![first, second], Vec::new());
+
+        let transactions = requests.construct_transactions().unwrap();
+
+        assert_eq!(transactions.len(), 1);
+        assert_eq!(transactions[0].requests.len(), 2);
+    }
+
+    /// Check that the preprocessor skips deposits that the packager would
+    /// drop, so that they don't count towards the mintable cap. There is
+    /// only room to mint one of the two deposits.
+    #[test_case(0b00111, 2, 0b11000; "too many votes against")]
+    #[test_case(0b00111, 3, 0b00001; "too few signers")]
+    fn preprocessor_skips_deposits_that_cannot_be_packaged(
+        signer_bitmap: u128,
+        signatures_required: u16,
+        votes_against: u128,
+    ) {
+        let mut skipped = create_deposit(100_000, 30_000, votes_against);
+        skipped.input_signers = input_signers(signer_bitmap, signatures_required);
+        let deposits = [skipped, create_deposit(100_000, 30_000, 0)];
+        let limits = create_limits_for_deposits_and_max_mintable(0, 100_000, 100_000);
+        let mut preprocessor = RequestPreprocessor::new(&limits, 1.0, None);
+        preprocessor.max_votes_against = 1;
+
+        let filtered = preprocessor.filter_deposits(&deposits);
+
+        assert_eq!(filtered, vec![RequestRef::Deposit(&deposits[1])]);
+    }
+
+    /// Check that the preprocessor skips withdrawals that the packager
+    /// would drop, so that they don't count towards the rolling withdrawal
+    /// cap. There is only room for one of the two withdrawals.
+    #[test_case(0b11111, 0, 0b00011; "too many votes against")]
+    #[test_case(0b00111, 3, 0b00001; "too few signers for the signers' UTXO")]
+    fn preprocessor_skips_withdrawals_that_cannot_be_packaged(
+        signer_bitmap: u128,
+        signatures_required: u16,
+        votes_against: u128,
+    ) {
+        let withdrawals = [
+            create_withdrawal(100_000, 30_000, votes_against),
+            create_withdrawal(100_000, 30_000, 0),
+        ];
+        let rolling_limits = RollingWithdrawalLimits {
+            blocks: 10,
+            cap: 100_000,
+            withdrawn_total: 0,
+        };
+        let limits = SbtcLimits::from_withdrawal_limits(u64::MAX, rolling_limits);
+        let mut preprocessor = RequestPreprocessor::new(&limits, 1.0, None);
+        preprocessor.max_votes_against = 1;
+        preprocessor.signer_utxo_signers = input_signers(signer_bitmap, signatures_required);
+
+        let filtered = preprocessor.preprocess_withdrawals(&withdrawals);
+
+        assert_eq!(filtered, vec![RequestRef::Withdrawal(&withdrawals[1])]);
+    }
+
+    /// Check that deposits the packager would drop don't take the place
+    /// of other deposits under the per-package deposit limit.
+    #[test]
+    fn unpackageable_deposits_do_not_crowd_out_other_deposits() {
+        // These deposits are locked by a 2-of-3 key set, and the two
+        // signers outside of it vote against them, which is more than
+        // the 4-of-5 signer set tolerates.
+        let mut deposits: Vec<DepositRequest> = (0..MAX_DEPOSITS_PER_BITCOIN_PACKAGE)
+            .map(|_| {
+                let mut deposit = create_deposit(100_000, 30_000, 0b11000);
+                deposit.input_signers = input_signers(0b00111, 2);
+                deposit
+            })
+            .collect();
+        let accepted = create_deposit(100_000, 30_000, 0);
+        deposits.push(accepted.clone());
+        let requests = five_signer_requests(deposits, Vec::new());
+
+        let transactions = requests.construct_transactions().unwrap();
+
+        let packaged: Vec<_> = transactions
+            .iter()
+            .flat_map(|tx| tx.requests.iter().filter_map(RequestRef::as_deposit))
+            .collect();
+        assert_eq!(packaged, vec![&accepted]);
+    }
+
+    /// Check that we only package a request if enough signers of the
+    /// signers' UTXO accept it. The current signer set is 4-of-5, so it
+    /// tolerates one vote against, while the signers' UTXO may be locked
+    /// by an older key set. A vote against from a signer outside of that
+    /// key set only counts towards the current signer set's limit.
+    #[test_case(0b11111, 4, 0b00000, 1; "same key set, no votes against")]
+    #[test_case(0b11111, 4, 0b00001, 1; "same key set, one vote against")]
+    #[test_case(0b11111, 5, 0b00000, 1; "from 5-of-5, no votes against")]
+    #[test_case(0b11111, 5, 0b00001, 0; "from 5-of-5, one vote against")]
+    #[test_case(0b11111, 3, 0b00011, 0; "from 3-of-5, two votes against")]
+    #[test_case(0b11110, 4, 0b00001, 1; "replaced signer, vote against from new member")]
+    #[test_case(0b11110, 4, 0b00010, 0; "replaced signer, vote against from old member")]
+    #[test_case(0b11100, 3, 0b00011, 0; "two new members, both vote against")]
+    fn signer_utxo_needs_signers_that_accept_the_whole_transaction(
+        signer_bitmap: u128,
+        signatures_required: u16,
+        votes_against: u128,
+        expected_transactions: usize,
+    ) {
+        let withdrawal = create_withdrawal(100_000, 30_000, votes_against);
+        let mut requests = five_signer_requests(Vec::new(), vec![withdrawal]);
+        requests.signer_utxo_signers = input_signers(signer_bitmap, signatures_required);
+
+        let transactions = requests.construct_transactions().unwrap();
+
+        assert_eq!(transactions.len(), expected_transactions);
+    }
+
+    /// Check that the votes against all requests in a transaction leave
+    /// the signers' UTXO with enough signers.
+    ///
+    /// The current signer set is 3-of-5, so it tolerates two votes
+    /// against in a transaction. The signers' UTXO is locked by a 2-of-3
+    /// key set made up of the signers at indices 2, 3 and 4, so it
+    /// tolerates one vote against from those signers. Each withdrawal has
+    /// one vote against, so each one can be packaged on its own.
+    #[test_case(0b00001, 0b00100, 1; "votes against from a new and an old member")]
+    #[test_case(0b00100, 0b01000, 2; "votes against from two old members")]
+    fn signer_utxo_limits_votes_against_across_requests(
+        first_votes_against: u128,
+        second_votes_against: u128,
+        expected_transactions: usize,
+    ) {
+        let withdrawals = vec![
+            create_withdrawal(100_000, 30_000, first_votes_against),
+            create_withdrawal(100_000, 30_000, second_votes_against),
+        ];
+        let mut requests = five_signer_requests(Vec::new(), withdrawals);
+        requests.accept_threshold = 3;
+        requests.signer_utxo_signers = input_signers(0b11100, 2);
+
+        let transactions = requests.construct_transactions().unwrap();
+
+        // Both withdrawals get packaged either way, but two votes against
+        // from members of the UTXO's key set need separate transactions.
+        assert_eq!(transactions.len(), expected_transactions);
+        let num_requests: usize = transactions.iter().map(|tx| tx.requests.len()).sum();
+        assert_eq!(num_requests, 2);
+    }
+
     /// Some functions call functions that "could" panic. Check that they
     /// don't.
     #[test]
@@ -3483,6 +3934,7 @@ mod tests {
             outpoint: OutPoint::null(),
             max_fee: 0,
             signer_bitmap: BitArray::ZERO,
+            input_signers: InputSigners::unconstrained(),
             amount: 100_000,
             deposit_script: ScriptBuf::from_bytes(vec![1, 2, 3]),
             reclaim_script_hash: TaprootScriptHash::zeros(),
@@ -3607,6 +4059,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 10,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 0,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -3705,6 +4158,7 @@ mod tests {
                 magic_bytes: *b"ST",
             },
             num_signers: 10,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 8,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -3821,6 +4275,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 10,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 0,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -3867,6 +4322,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 10,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 0,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -3919,6 +4375,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 10,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 0,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -3968,6 +4425,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 10,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 8,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -4033,6 +4491,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 10,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 8,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -4134,6 +4593,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 10,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 8,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -4201,6 +4661,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 10,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 8,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -4279,6 +4740,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 10,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 8,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -4325,6 +4787,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 10,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 0,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -4384,6 +4847,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 10,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 8,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -4442,7 +4906,9 @@ mod tests {
         ];
         let votes = SignerVotes::from(signer_votes.to_vec());
         let request: model::DepositRequest = fake::Faker.fake_with_rng(&mut OsRng);
-        let deposit_request = DepositRequest::from_model(request, votes.clone()).unwrap();
+        let deposit_request =
+            DepositRequest::from_model(request, votes.clone(), InputSigners::unconstrained())
+                .unwrap();
 
         // One explicit vote against and one implicit vote against.
         assert_eq!(deposit_request.votes().count_ones(), 2);
@@ -4817,6 +5283,8 @@ mod tests {
             fee_rate: 1.0,
             last_fees: None,
             signer_input_vsize: utxo.input_vsize() as f64,
+            max_votes_against: u32::MAX,
+            signer_utxo_signers: InputSigners::unconstrained(),
             max_signer_input_vsize: utxo.input_vsize() as f64,
             max_request_vsize: req.vsize(),
             fee_assessment_method: FeeAssessmentMethod::Proportional,
@@ -4837,6 +5305,7 @@ mod tests {
                 magic_bytes: [0; 2],
             },
             num_signers: 11,
+            signer_utxo_signers: InputSigners::unconstrained(),
             accept_threshold: 6,
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
@@ -4885,6 +5354,7 @@ mod tests {
             },
             accept_threshold: 127,
             num_signers: 128,
+            signer_utxo_signers: InputSigners::unconstrained(),
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
         };
@@ -4939,6 +5409,7 @@ mod tests {
             },
             accept_threshold: 10,
             num_signers: 14,
+            signer_utxo_signers: InputSigners::unconstrained(),
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
         };
