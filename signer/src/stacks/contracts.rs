@@ -24,6 +24,7 @@ use std::sync::OnceLock;
 use bitcoin::Amount;
 use bitcoin::OutPoint;
 use bitcoin::TxOut;
+use blockstack_lib::chainstate::stacks::TokenTransferMemo;
 use blockstack_lib::chainstate::stacks::TransactionContractCall;
 use blockstack_lib::chainstate::stacks::TransactionPayload;
 use blockstack_lib::chainstate::stacks::TransactionPostCondition;
@@ -51,6 +52,7 @@ use crate::context::Context;
 use crate::error::Error;
 use crate::keys::PublicKey;
 use crate::rotation_readiness::num_ready_signers;
+use crate::stacks::api::AccountInfo;
 use crate::stacks::api::SignerSetInfo;
 use crate::stacks::wallet::SignerWallet;
 use crate::storage::DbRead;
@@ -66,6 +68,13 @@ use crate::storage::model::ToLittleEndianOrder as _;
 use sbtc::WITHDRAWAL_MIN_CONFIRMATIONS;
 
 use super::api::StacksInteract;
+
+/// STX left in an old signer principal after a recovery transfer.
+pub const STX_RECOVERY_RESERVE_USTX: u128 = 1_000_000;
+/// The fixed STX recovery fee, enough for the largest signer set.
+pub const STX_RECOVERY_TX_FEE_USTX: u64 = 100_000;
+/// Old signer principals with this much spendable STX or less are skipped.
+pub const STX_RECOVERY_MIN_BALANCE_USTX: u128 = 10_000_000;
 
 /// The collection sBTC smart contract objects.
 ///
@@ -209,6 +218,8 @@ pub enum StacksTx {
     ContractCall(ContractCall),
     /// A smart contract transaction used for deploying smart contract.
     SmartContract(SmartContract),
+    /// An STX transfer from a previous signer principal.
+    StxTransfer(StxTransferV1),
 }
 
 impl AsTxPayload for StacksTx {
@@ -216,12 +227,154 @@ impl AsTxPayload for StacksTx {
         match self {
             StacksTx::ContractCall(call) => call.tx_payload(),
             StacksTx::SmartContract(deploy) => deploy.tx_payload(),
+            StacksTx::StxTransfer(transfer) => transfer.tx_payload(),
         }
     }
     fn post_conditions(&self) -> StacksTxPostConditions {
         match self {
             StacksTx::ContractCall(call) => call.post_conditions(),
             StacksTx::SmartContract(deploy) => deploy.post_conditions(),
+            StacksTx::StxTransfer(transfer) => transfer.post_conditions(),
+        }
+    }
+}
+
+impl From<StxTransferV1> for StacksTx {
+    fn from(val: StxTransferV1) -> Self {
+        StacksTx::StxTransfer(val)
+    }
+}
+
+/// An STX transfer from a previous signer principal to the current one.
+#[derive(Clone, Debug, Hash, PartialEq)]
+pub struct StxTransferV1 {
+    /// The previous signer principal sending the STX.
+    pub origin: StacksAddress,
+    /// The current signer principal receiving the STX.
+    pub recipient: StacksAddress,
+    /// The amount of microSTX to transfer.
+    pub amount: u64,
+}
+
+impl StxTransferV1 {
+    /// The exact microSTX a recovery transfer sends from the account, if any.
+    pub fn recovery_amount(account: &AccountInfo) -> Option<u64> {
+        let spendable = account.balance;
+        if spendable <= STX_RECOVERY_MIN_BALANCE_USTX {
+            return None;
+        }
+        let amount = spendable - STX_RECOVERY_RESERVE_USTX - u128::from(STX_RECOVERY_TX_FEE_USTX);
+        u64::try_from(amount).ok()
+    }
+
+    /// Load the origin's wallet from its stored rotation.
+    pub async fn load_origin_wallet<C>(&self, ctx: &C) -> Result<SignerWallet, Error>
+    where
+        C: Context + Send + Sync,
+    {
+        let error = |msg| Error::StxTransferValidation(msg, self.origin.clone());
+        let config = &ctx.config().signer;
+
+        let origin = PrincipalData::from(self.origin.clone()).into();
+        let rotation = ctx
+            .get_storage()
+            .get_key_rotation_by_address(&origin)
+            .await?
+            .ok_or_else(|| error(StxTransferErrorMsg::UnknownOrigin))?;
+        let signer_set = rotation.signer_set.into_iter().collect::<BTreeSet<_>>();
+
+        let wallet =
+            SignerWallet::new(&signer_set, rotation.signatures_required, config.network, 0)?;
+        if wallet.address() != &self.origin {
+            return Err(error(StxTransferErrorMsg::OriginAddressMismatch));
+        }
+        Ok(wallet)
+    }
+
+    /// Check that this signer may sign this transfer with the given fee.
+    pub async fn validate<C>(&self, ctx: &C, tx_fee: u64) -> Result<(), Error>
+    where
+        C: Context + Send + Sync,
+    {
+        let error = |msg| Error::StxTransferValidation(msg, self.origin.clone());
+        let config = &ctx.config().signer;
+
+        let current_wallet = SignerWallet::load(ctx).await?;
+        if &self.recipient != current_wallet.address() {
+            return Err(error(StxTransferErrorMsg::RecipientMismatch));
+        }
+        if self.origin == self.recipient {
+            return Err(error(StxTransferErrorMsg::OriginIsRecipient));
+        }
+        let origin_wallet = self.load_origin_wallet(ctx).await?;
+        if !origin_wallet.public_keys().contains(&config.public_key()) {
+            return Err(error(StxTransferErrorMsg::NotInOriginSignerSet));
+        }
+        // Only registry signers that we can reach will sign.
+        let current_signer_set = ctx.state().current_signer_set();
+        let reachable = origin_wallet
+            .public_keys()
+            .intersection(current_wallet.public_keys())
+            .filter(|key| current_signer_set.is_signer(key))
+            .count();
+        if reachable < usize::from(origin_wallet.signatures_required()) {
+            return Err(error(StxTransferErrorMsg::ThresholdNotReachable));
+        }
+
+        if tx_fee != STX_RECOVERY_TX_FEE_USTX {
+            return Err(error(StxTransferErrorMsg::FeeMismatch));
+        }
+        let account = ctx.get_stacks_client().get_account(&self.origin).await?;
+        if Some(self.amount) != Self::recovery_amount(&account) {
+            return Err(error(StxTransferErrorMsg::AmountMismatch));
+        }
+
+        Ok(())
+    }
+}
+
+/// Why a signer refuses to sign an STX transfer.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum StxTransferErrorMsg {
+    /// The recipient is not the current signer principal.
+    #[error("the recipient is not the current signer principal")]
+    RecipientMismatch,
+    /// The origin is the recipient.
+    #[error("the origin is the current signer principal")]
+    OriginIsRecipient,
+    /// No stored rotation has the origin address.
+    #[error("the origin is not a known signer principal")]
+    UnknownOrigin,
+    /// The origin address does not match its signer set and threshold.
+    #[error("the origin address does not match its signer set and threshold")]
+    OriginAddressMismatch,
+    /// This signer's key is not in the origin signer set.
+    #[error("this signer is not in the origin signer set")]
+    NotInOriginSignerSet,
+    /// Too few origin signers are in the current signer set to sign.
+    #[error("too few origin signers are in the current signer set")]
+    ThresholdNotReachable,
+    /// The fee is not the fixed STX recovery fee.
+    #[error("the fee is not the fixed STX recovery fee")]
+    FeeMismatch,
+    /// The amount is not the expected recovery amount.
+    #[error("the amount is not the expected recovery amount")]
+    AmountMismatch,
+}
+
+impl AsTxPayload for StxTransferV1 {
+    fn tx_payload(&self) -> TransactionPayload {
+        TransactionPayload::TokenTransfer(
+            PrincipalData::from(self.recipient.clone()),
+            self.amount,
+            TokenTransferMemo([0; 34]),
+        )
+    }
+    /// Stacks rejects token transfers that have post-conditions.
+    fn post_conditions(&self) -> StacksTxPostConditions {
+        StacksTxPostConditions {
+            post_condition_mode: TransactionPostConditionMode::Allow,
+            post_conditions: Vec::new(),
         }
     }
 }
@@ -1686,7 +1839,9 @@ mod tests {
     use secp256k1::SecretKey;
 
     use crate::config::NetworkKind;
+    use crate::stacks::wallet::MultisigTx;
     use crate::storage::DbWrite as _;
+    use crate::storage::model::KeyRotationEvent;
     use crate::storage::model::StacksBlockHash;
     use crate::storage::model::StacksTxId;
     use crate::testing::context::BuildContext as _;
@@ -1988,5 +2143,232 @@ mod tests {
         // This is to check that this function doesn't implicitly panic. If
         // it doesn't panic now, it can never panic at runtime.
         let _ = smart_contract.tx_payload();
+    }
+
+    #[test]
+    fn stx_transfer_is_sent_from_the_origin_wallet() {
+        let network = NetworkKind::Testnet;
+        let origin_wallet = SignerWallet::new(&random_keys(3), 2, network, 0).unwrap();
+        let transfer = StxTransferV1 {
+            origin: origin_wallet.address().clone(),
+            recipient: StacksAddress::burn_address(false),
+            amount: 1_000,
+        };
+
+        let tx = MultisigTx::new_tx(&transfer, &origin_wallet, 100);
+        let tx = tx.tx();
+
+        assert_eq!(tx.origin_address(), transfer.origin);
+        assert!(tx.post_conditions.is_empty());
+        let TransactionPayload::TokenTransfer(recipient, amount, _) = &tx.payload else {
+            panic!("expected a token transfer payload");
+        };
+        assert_eq!(*recipient, PrincipalData::from(transfer.recipient.clone()));
+        assert_eq!(*amount, transfer.amount);
+    }
+
+    #[test_case::test_case(0, 0, None; "empty")]
+    #[test_case::test_case(10_000_000, 0, None; "at-minimum")]
+    #[test_case::test_case(10_000_001, 0, Some(8_900_001); "just-above-minimum")]
+    #[test_case::test_case(20_000_000, 10_000_000, Some(18_900_000); "locked-stx-excluded")]
+    #[test_case::test_case(11_684_940_000, 0, Some(11_683_840_000); "mainnet-sized")]
+    fn stx_recovery_amount_keeps_a_reserve(balance: u128, locked: u128, expected: Option<u64>) {
+        let account = AccountInfo {
+            balance,
+            locked,
+            unlock_height: 0u64.into(),
+            nonce: 0,
+        };
+        assert_eq!(StxTransferV1::recovery_amount(&account), expected);
+    }
+
+    fn random_keys(count: usize) -> BTreeSet<PublicKey> {
+        let mut rng = get_rng();
+        std::iter::repeat_with(|| fake::Faker.fake_with_rng(&mut rng))
+            .take(count)
+            .collect()
+    }
+
+    /// The origin signer set, and the one the signer has stored for it.
+    #[derive(Clone, Copy)]
+    enum OriginKeys {
+        /// Both include this signer's key.
+        WithSigner,
+        /// Both exclude this signer's key.
+        WithoutSigner,
+        /// The stored signer set does not match the origin address.
+        Mismatched,
+    }
+
+    /// A transfer of 10 STX and the context for it.
+    async fn stx_transfer_setup(
+        balance: u128,
+        locked: u128,
+        keys: OriginKeys,
+    ) -> (impl Context, StxTransferV1) {
+        let mut rng = get_rng();
+        let ctx = TestContext::builder()
+            .with_in_memory_storage()
+            .with_mocked_clients()
+            .build();
+        let network = ctx.config().signer.network;
+
+        let mut with_signer = random_keys(2);
+        with_signer.insert(ctx.config().signer.public_key());
+        // The origin address comes from `origin_keys`, and the stored
+        // rotation holds `stored_keys`; they differ only for `Mismatched`.
+        let (origin_keys, stored_keys) = match keys {
+            OriginKeys::WithSigner => (with_signer.clone(), with_signer),
+            OriginKeys::WithoutSigner => {
+                let keys = random_keys(3);
+                (keys.clone(), keys)
+            }
+            OriginKeys::Mismatched => (with_signer, random_keys(3)),
+        };
+        let origin = SignerWallet::new(&origin_keys, 2, network, 0)
+            .unwrap()
+            .address()
+            .clone();
+
+        // The registry overlaps the origin, as after a rotation.
+        let mut registry_keys = origin_keys.clone();
+        registry_keys.extend(random_keys(1));
+        ctx.state().update_registry_signer_set_info(SignerSetInfo {
+            aggregate_key: fake::Faker.fake_with_rng(&mut rng),
+            signer_set: registry_keys,
+            signatures_required: 2,
+        });
+        let recipient = SignerWallet::load(&ctx).await.unwrap().address().clone();
+        ctx.state()
+            .current_signer_set()
+            .replace_signers(origin_keys.clone());
+
+        let rotation = KeyRotationEvent {
+            address: PrincipalData::from(origin.clone()).into(),
+            signer_set: stored_keys.into_iter().collect(),
+            signatures_required: 2,
+            ..fake::Faker.fake_with_rng(&mut rng)
+        };
+        ctx.get_storage_mut()
+            .write_rotate_keys_transaction(&rotation)
+            .await
+            .unwrap();
+
+        ctx.with_stacks_client(|client| {
+            client.expect_get_account().returning(move |_| {
+                Box::pin(std::future::ready(Ok(AccountInfo {
+                    balance,
+                    locked,
+                    unlock_height: 0u64.into(),
+                    nonce: 0,
+                })))
+            });
+        })
+        .await;
+
+        let transfer = StxTransferV1 {
+            origin,
+            recipient,
+            amount: 10_000_000,
+        };
+        (ctx, transfer)
+    }
+
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 11_100_000, 0, None; "valid")]
+    #[test_case::test_case(|t| t.recipient = StacksAddress::burn_address(false), OriginKeys::WithSigner, 11_100_000, 0,
+        Some(StxTransferErrorMsg::RecipientMismatch); "recipient-not-current-principal")]
+    #[test_case::test_case(|t| t.origin = t.recipient.clone(), OriginKeys::WithSigner, 11_100_000, 0,
+        Some(StxTransferErrorMsg::OriginIsRecipient); "origin-is-recipient")]
+    #[test_case::test_case(|t| t.origin = StacksAddress::burn_address(false), OriginKeys::WithSigner, 11_100_000, 0,
+        Some(StxTransferErrorMsg::UnknownOrigin); "unknown-origin")]
+    #[test_case::test_case(|_| {}, OriginKeys::Mismatched, 11_100_000, 0,
+        Some(StxTransferErrorMsg::OriginAddressMismatch); "origin-address-mismatch")]
+    #[test_case::test_case(|_| {}, OriginKeys::WithoutSigner, 11_100_000, 0,
+        Some(StxTransferErrorMsg::NotInOriginSignerSet); "signer-not-in-origin-set")]
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 11_099_999, 0,
+        Some(StxTransferErrorMsg::AmountMismatch); "balance-one-short")]
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 11_100_001, 0,
+        Some(StxTransferErrorMsg::AmountMismatch); "balance-one-over")]
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 11_100_000, 5_000_000, None;
+        "locked-stx-excluded")]
+    #[test_case::test_case(|_| {}, OriginKeys::WithSigner, 10_000_000, 0,
+        Some(StxTransferErrorMsg::AmountMismatch); "balance-at-minimum")]
+    #[tokio::test]
+    async fn stx_transfer_validation(
+        mutate: fn(&mut StxTransferV1),
+        keys: OriginKeys,
+        balance: u128,
+        locked: u128,
+        expected: Option<StxTransferErrorMsg>,
+    ) {
+        let (ctx, mut transfer) = stx_transfer_setup(balance, locked, keys).await;
+        mutate(&mut transfer);
+
+        let result = transfer.validate(&ctx, STX_RECOVERY_TX_FEE_USTX).await;
+        match expected {
+            None => result.unwrap(),
+            Some(expected) => match result.unwrap_err() {
+                Error::StxTransferValidation(error, _) => assert_eq!(error, expected),
+                error => panic!("unexpected error: {error}"),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn stx_transfer_validation_needs_a_reachable_threshold() {
+        let (ctx, transfer) = stx_transfer_setup(11_100_000, 0, OriginKeys::WithSigner).await;
+        let signer_set = ctx.state().current_signer_set();
+        signer_set.replace_signers([ctx.config().signer.public_key()].into());
+
+        match transfer
+            .validate(&ctx, STX_RECOVERY_TX_FEE_USTX)
+            .await
+            .unwrap_err()
+        {
+            Error::StxTransferValidation(error, _) => {
+                assert_eq!(error, StxTransferErrorMsg::ThresholdNotReachable)
+            }
+            error => panic!("unexpected error: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stx_transfer_validation_ignores_reachable_non_registry_signers() {
+        let (ctx, mut transfer) = stx_transfer_setup(11_100_000, 0, OriginKeys::WithSigner).await;
+        // Only this signer's origin key is in the registry; the rest are P2P-only.
+        let mut rng = get_rng();
+        ctx.state().update_registry_signer_set_info(SignerSetInfo {
+            aggregate_key: fake::Faker.fake_with_rng(&mut rng),
+            signer_set: [ctx.config().signer.public_key()]
+                .into_iter()
+                .chain(random_keys(2))
+                .collect(),
+            signatures_required: 2,
+        });
+        transfer.recipient = SignerWallet::load(&ctx).await.unwrap().address().clone();
+
+        match transfer
+            .validate(&ctx, STX_RECOVERY_TX_FEE_USTX)
+            .await
+            .unwrap_err()
+        {
+            Error::StxTransferValidation(error, _) => {
+                assert_eq!(error, StxTransferErrorMsg::ThresholdNotReachable)
+            }
+            error => panic!("unexpected error: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stx_transfer_validation_needs_the_fixed_fee() {
+        let (ctx, transfer) = stx_transfer_setup(11_100_000, 0, OriginKeys::WithSigner).await;
+        let fee = STX_RECOVERY_TX_FEE_USTX - 1;
+
+        match transfer.validate(&ctx, fee).await.unwrap_err() {
+            Error::StxTransferValidation(error, _) => {
+                assert_eq!(error, StxTransferErrorMsg::FeeMismatch)
+            }
+            error => panic!("unexpected error: {error}"),
+        }
     }
 }

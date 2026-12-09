@@ -502,8 +502,7 @@ pub enum SubmitTxResponse {
 
 /// The account info for a stacks address.
 pub struct AccountInfo {
-    /// The total balance of the account in micro-STX. This amount includes
-    /// the amount locked.
+    /// The unlocked balance of the account in micro-STX.
     pub balance: u128,
     /// The amount locked (stacked) in micro-STX.
     pub locked: u128,

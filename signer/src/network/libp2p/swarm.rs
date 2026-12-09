@@ -595,6 +595,7 @@ mod tests {
 
     use crate::bitcoin::packaging::MAX_PRESIGN_REQUEST_SIZE;
     use crate::bitcoin::packaging::compute_optimal_packages;
+    use crate::bitcoin::utxo::InputSigners;
     use crate::bitcoin::utxo::WithdrawalRequest;
     use crate::bitcoin::validation::TxRequestIds;
     use crate::ecdsa::SignEcdsa as _;
@@ -1166,7 +1167,12 @@ mod tests {
 
         let max_votes_against = 3;
         let max_needs_signature = crate::DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX;
-        let bags = compute_optimal_packages(items, max_votes_against, max_needs_signature);
+        let bags = compute_optimal_packages(
+            items,
+            max_votes_against,
+            max_needs_signature,
+            InputSigners::unconstrained(),
+        );
         let request_package: Vec<TxRequestIds> = bags
             .map(|bag| TxRequestIds::from(&crate::bitcoin::utxo::Requests::new(bag)))
             .collect();
