@@ -68,7 +68,7 @@ const DEFAULT_TESTNET_DKG_DISABLE_BLOCK_HEIGHT: BitcoinBlockHeight =
 
 /// The default mainnet activation height for even fee assessment.
 const DEFAULT_MAINNET_EVEN_FEES_BLOCK_HEIGHT: BitcoinBlockHeight =
-    BitcoinBlockHeight::new(u64::MAX);
+    BitcoinBlockHeight::new(980_570);
 
 /// The default testnet activation height for even fee assessment.
 const DEFAULT_TESTNET_EVEN_FEES_BLOCK_HEIGHT: BitcoinBlockHeight =
