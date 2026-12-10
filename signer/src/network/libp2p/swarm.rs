@@ -20,6 +20,8 @@ use super::errors::SignerSwarmError;
 
 use super::gatekeeper;
 use super::{bootstrap, event_loop};
+use crate::GOSSIPSUB_MAX_CONTROL_MESSAGE_SIZE;
+use crate::GOSSIPSUB_MAX_GOSSIP_MESSAGE_IDS;
 use crate::GOSSIPSUB_MAX_TRANSMIT_SIZE;
 use crate::context::Context;
 use crate::context::SignerState;
@@ -198,6 +200,8 @@ impl SignerBehavior {
             .heartbeat_interval(Duration::from_secs(1)) // Default is 1 second
             .validation_mode(gossipsub::ValidationMode::Strict)
             .max_transmit_size(max_transmit_size)
+            .max_control_message_size(GOSSIPSUB_MAX_CONTROL_MESSAGE_SIZE)
+            .max_control_messages_sent(GOSSIPSUB_MAX_GOSSIP_MESSAGE_IDS)
             .message_id_fn(message_id_fn)
             .build()
             .map_err(|e| SignerSwarmError::LibP2P(Box::new(e)))?;
@@ -586,6 +590,7 @@ mod tests {
     use libp2p::swarm::SwarmEvent;
     use prost::Message as _;
     use rand::RngCore as _;
+    use test_case::test_case;
     use tokio::time::error::Elapsed;
 
     use crate::bitcoin::packaging::MAX_PRESIGN_REQUEST_SIZE;
@@ -1290,5 +1295,109 @@ mod tests {
             .unwrap();
 
         assert_eq!(message.data, signed_message.encode_to_vec());
+    }
+
+    /// A copy of the parts of libp2p-gossipsub's `RPC` protobuf message
+    /// that carry IHAVE and IWANT lists, with the same field numbers.
+    ///
+    /// Source (libp2p-gossipsub 0.50.1):
+    /// <https://github.com/libp2p/rust-libp2p/blob/f2244686b3ad217d6cb62e5703e6d7fa90e20d99/protocols/gossipsub/src/generated/rpc.proto#L5-L52>
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct GossipsubRpc {
+        /// The control messages in the RPC.
+        #[prost(message, optional, tag = "3")]
+        control: Option<GossipsubControlMessage>,
+    }
+
+    /// A copy of libp2p-gossipsub's `ControlMessage`, without the GRAFT,
+    /// PRUNE, IDONTWANT and extension fields.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct GossipsubControlMessage {
+        /// The IHAVE messages.
+        #[prost(message, repeated, tag = "1")]
+        ihave: Vec<GossipsubControlIHave>,
+        /// The IWANT messages.
+        #[prost(message, repeated, tag = "2")]
+        iwant: Vec<GossipsubControlIWant>,
+    }
+
+    /// A copy of libp2p-gossipsub's `ControlIHave`.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct GossipsubControlIHave {
+        /// The topic that the message IDs were published on.
+        #[prost(string, optional, tag = "1")]
+        topic_id: Option<String>,
+        /// The IDs of the messages the sender has.
+        #[prost(bytes = "vec", repeated, tag = "2")]
+        message_ids: Vec<Vec<u8>>,
+    }
+
+    /// A copy of libp2p-gossipsub's `ControlIWant`.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct GossipsubControlIWant {
+        /// The IDs of the messages the sender wants.
+        #[prost(bytes = "vec", repeated, tag = "1")]
+        message_ids: Vec<Vec<u8>>,
+    }
+
+    /// The kind of message ID list in a gossipsub control message.
+    enum GossipList {
+        /// An IHAVE message, which also carries the topic.
+        IHave,
+        /// An IWANT message.
+        IWant,
+    }
+
+    /// Check that an IHAVE or IWANT RPC with GOSSIPSUB_MAX_GOSSIP_MESSAGE_IDS
+    /// of the longest message IDs that our `message_id_fn` can produce
+    /// stays within the control message limit and the frame limit that
+    /// receivers enforce, even when the receiver's read buffer also holds
+    /// a full 8 KiB read of the next RPC, and that the library default of
+    /// 5,000 IDs does not.
+    ///
+    /// libp2p-gossipsub sends each IHAVE and each IWANT in its own RPC, so
+    /// we check them one at a time.
+    #[test_case(GossipList::IHave, GOSSIPSUB_MAX_GOSSIP_MESSAGE_IDS, true; "ihave at our cap fits")]
+    #[test_case(GossipList::IWant, GOSSIPSUB_MAX_GOSSIP_MESSAGE_IDS, true; "iwant at our cap fits")]
+    #[test_case(GossipList::IHave, 5000, false; "ihave at the library default does not fit")]
+    #[test_case(GossipList::IWant, 5000, false; "iwant at the library default does not fit")]
+    fn gossip_message_id_cap_fits_receiver_limits(
+        list: GossipList,
+        num_message_ids: usize,
+        expected_to_fit: bool,
+    ) {
+        // Our message IDs are the decimal string of a u64, and u64::MAX
+        // has the most digits.
+        let longest_message_id = u64::MAX.to_string().into_bytes();
+        assert_eq!(longest_message_id.len(), 20);
+
+        let message_ids = vec![longest_message_id; num_message_ids];
+        let control = match list {
+            GossipList::IHave => GossipsubControlMessage {
+                ihave: vec![GossipsubControlIHave {
+                    topic_id: Some(TOPIC.hash().into_string()),
+                    message_ids,
+                }],
+                iwant: Vec::new(),
+            },
+            GossipList::IWant => GossipsubControlMessage {
+                ihave: Vec::new(),
+                iwant: vec![GossipsubControlIWant { message_ids }],
+            },
+        };
+        let rpc = GossipsubRpc { control: Some(control) };
+
+        // The RPC only has the control field, so its encoded length is
+        // the control size that receivers compare with
+        // `max_control_message_size`. The frame adds a varint length
+        // prefix. libp2p-gossipsub 0.50.1 compares the whole read buffer
+        // with `max_transmit_size`, and the buffer can also hold up to
+        // one 8 KiB read of the next RPC.
+        let control_size = rpc.encoded_len();
+        let frame_size = rpc.encode_length_delimited_to_vec().len();
+        let read_buffer_size = frame_size + 8 * 1024;
+        let fits = control_size <= GOSSIPSUB_MAX_CONTROL_MESSAGE_SIZE
+            && read_buffer_size <= GOSSIPSUB_MAX_TRANSMIT_SIZE;
+        assert_eq!(fits, expected_to_fit);
     }
 }
