@@ -689,6 +689,8 @@ pub enum InputValidationResult {
     NoVote,
     /// The signer has rejected the deposit request.
     RejectedRequest,
+    /// The recipient's contract name is too long for Stacks 4.1.
+    RecipientContractNameTooLong,
     /// The signer does not have a record of the deposit request in their
     /// database.
     Unknown,
@@ -877,6 +879,8 @@ pub enum DepositRequestSigningData {
         signers_public_key: XOnlyPublicKey,
         /// The status of the DKG shares associated with the aggregate key.
         dkg_shares_status: Option<DkgSharesStatus>,
+        /// The Stacks principal in the deposit script.
+        recipient: StacksPrincipal,
     },
     /// A deposit locked by independent signatures over a `multi_a` script.
     V2 {
@@ -885,6 +889,15 @@ pub enum DepositRequestSigningData {
         /// The Stacks principal committed to by the deposit script.
         recipient: StacksPrincipal,
     },
+}
+
+impl DepositRequestSigningData {
+    /// The Stacks principal that receives the minted sBTC.
+    fn recipient(&self) -> &StacksPrincipal {
+        match self {
+            Self::V1 { recipient, .. } | Self::V2 { recipient, .. } => recipient,
+        }
+    }
 }
 
 impl DepositRequestReport {
@@ -955,6 +968,10 @@ impl DepositRequestReport {
 
         if self.amount.saturating_sub(assessed_fee.to_sat()) < DEPOSIT_DUST_LIMIT {
             return InputValidationResult::MintAmountBelowDustLimit;
+        }
+
+        if !sbtc::deposits::has_supported_contract_name(self.signing_data.recipient()) {
+            return InputValidationResult::RecipientContractNameTooLong;
         }
 
         // Let's check whether we rejected this deposit.
@@ -1188,11 +1205,21 @@ mod tests {
 
     const TX_FEE: Amount = Amount::from_sat(10000);
 
+    /// A contract recipient with a name of the given length.
+    fn contract_recipient(name_length: usize) -> StacksPrincipal {
+        let issuer = StacksAddress::burn_address(false);
+        let name = "a".repeat(name_length);
+        PrincipalData::parse(&format!("{issuer}.{name}"))
+            .unwrap()
+            .into()
+    }
+
     /// Construct legacy signing data for deposit-report validation tests.
     fn v1_signing_data(dkg_shares_status: Option<DkgSharesStatus>) -> DepositRequestSigningData {
         DepositRequestSigningData::V1 {
             signers_public_key: *sbtc::UNSPENDABLE_TAPROOT_KEY,
             dkg_shares_status,
+            recipient: PrincipalData::from(StacksAddress::burn_address(false)).into(),
         }
     }
 
@@ -1369,6 +1396,46 @@ mod tests {
         chain_tip_height: 2u64.into(),
         limits: SbtcLimits::new_per_deposit(0, u64::MAX),
     } ; "v2-does-not-require-dkg-shares")]
+    #[test_case(DepositReportErrorMapping {
+        report: DepositRequestReport {
+            status: DepositConfirmationStatus::Confirmed(0u64.into(), BitcoinBlockHash::from([0; 32])),
+            can_sign: Some(true),
+            can_accept: Some(true),
+            amount: 100_000_000,
+            max_fee: u64::MAX,
+            lock_time: LockTime::from_height(DEPOSIT_LOCKTIME_BLOCK_BUFFER + 3),
+            outpoint: OutPoint::null(),
+            deposit_script: ScriptBuf::new(),
+            reclaim_script_hash: TaprootScriptHash::zeros(),
+            signing_data: DepositRequestSigningData::V2 {
+                key_set: SignerKeySet::new([*sbtc::UNSPENDABLE_TAPROOT_KEY], 1).unwrap(),
+                recipient: contract_recipient(41),
+            },
+        },
+        status: InputValidationResult::RecipientContractNameTooLong,
+        chain_tip_height: 2u64.into(),
+        limits: SbtcLimits::new_per_deposit(0, u64::MAX),
+    } ; "contract-name-too-long")]
+    #[test_case(DepositReportErrorMapping {
+        report: DepositRequestReport {
+            status: DepositConfirmationStatus::Confirmed(0u64.into(), BitcoinBlockHash::from([0; 32])),
+            can_sign: Some(true),
+            can_accept: Some(true),
+            amount: 100_000_000,
+            max_fee: u64::MAX,
+            lock_time: LockTime::from_height(DEPOSIT_LOCKTIME_BLOCK_BUFFER + 3),
+            outpoint: OutPoint::null(),
+            deposit_script: ScriptBuf::new(),
+            reclaim_script_hash: TaprootScriptHash::zeros(),
+            signing_data: DepositRequestSigningData::V2 {
+                key_set: SignerKeySet::new([*sbtc::UNSPENDABLE_TAPROOT_KEY], 1).unwrap(),
+                recipient: contract_recipient(40),
+            },
+        },
+        status: InputValidationResult::Ok,
+        chain_tip_height: 2u64.into(),
+        limits: SbtcLimits::new_per_deposit(0, u64::MAX),
+    } ; "contract-name-at-the-limit")]
     #[test_case(DepositReportErrorMapping {
         report: DepositRequestReport {
             status: DepositConfirmationStatus::Confirmed(0u64.into(), BitcoinBlockHash::from([0; 32])),
