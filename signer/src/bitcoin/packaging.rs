@@ -4,6 +4,7 @@ use sbtc::idpack::BitmapSegmenter;
 use sbtc::idpack::Segmenter as _;
 
 use crate::GOSSIPSUB_MAX_TRANSMIT_SIZE;
+use crate::GOSSIPSUB_READ_BUFFER_SLACK;
 use crate::MAX_MEMPOOL_PACKAGE_SIZE;
 use crate::MAX_MEMPOOL_PACKAGE_TX_COUNT;
 
@@ -30,12 +31,13 @@ use super::utxo::OP_RETURN_AVAILABLE_SIZE;
 /// field tag.
 const BAG_OVERHEAD: usize = 4;
 
-/// The protobuf overhead in bytes of wrapping a `BitcoinPreSignRequest`
-/// inside a `Signed<SignerMessage>` in libp2p gossipsub.
+/// The bytes that we set aside when sizing a `BitcoinPreSignRequest` so
+/// that, once wrapped in a `Signed<SignerMessage>` and published over
+/// libp2p gossipsub, receivers accept it.
 ///
 /// Note that the gossipsub `max_transmit_size` check applies to the
-/// encoded `Signed<SignerMessage>` bytes during publishing, and the full
-/// wire frame on receive [1].
+/// encoded `Signed<SignerMessage>` bytes during publishing, and to the
+/// full wire frame on receive; see [`GOSSIPSUB_MAX_TRANSMIT_SIZE`].
 ///
 /// This overhead accounts for:
 /// 1. The `fee_rate` and `last_fees` fields of the `BitcoinPreSignRequest`
@@ -45,7 +47,7 @@ const BAG_OVERHEAD: usize = 4;
 ///    chain tip block hash.
 /// 3. The protobuf fields added by libp2p-gossipsub. Each published
 ///    message is wrapped in a Message protobuf. The `Message` proto adds
-///    five fields around our payload [2]:
+///    five fields around our payload [1]:
 ///
 ///    ```proto
 ///    message Message {
@@ -58,7 +60,7 @@ const BAG_OVERHEAD: usize = 4;
 ///    }
 ///    ```
 ///
-///    These fields are populated in `build_raw_message` [3] in libp2p and
+///    These fields are populated in `build_raw_message` [2] in libp2p and
 ///    have the following max sizes:
 ///    1. 75 bytes. The `from` field is a peer ID, which is a
 ///       Multihash<64>. It needs 73 bytes in Rust and maxes out at 75
@@ -72,18 +74,21 @@ const BAG_OVERHEAD: usize = 4;
 ///       the message, DER encoded.
 ///    6. 33 bytes. The `key` field is the secp256k1 compressed public key
 ///       of the signer.
+/// 4. The start of the next RPC, which can sit in the receiver's read
+///    buffer when it checks the size of our RPC; see
+///    [`GOSSIPSUB_READ_BUFFER_SLACK`].
 ///
-/// [1]: <https://github.com/libp2p/rust-libp2p/blob/84153a559bdbcb92a48413dd2a31035800cb882d/misc/quick-protobuf-codec/src/lib.rs#L74-L89>
-/// [2]: <https://github.com/libp2p/rust-libp2p/blob/84153a559bdbcb92a48413dd2a31035800cb882d/protocols/gossipsub/src/generated/rpc.proto#L16-L23>
-/// [3]: <https://github.com/libp2p/rust-libp2p/blob/84153a559bdbcb92a48413dd2a31035800cb882d/protocols/gossipsub/src/behaviour.rs#L2810-L2821>
+/// [1]: <https://github.com/libp2p/rust-libp2p/blob/f2244686b3ad217d6cb62e5703e6d7fa90e20d99/protocols/gossipsub/src/generated/rpc.proto#L27-L34>
+/// [2]: <https://github.com/libp2p/rust-libp2p/blob/f2244686b3ad217d6cb62e5703e6d7fa90e20d99/protocols/gossipsub/src/behaviour.rs#L3044-L3128>
 ///
-/// Note that this overhead varies slightly with the inner payload size
+/// Note that items 1 through 3 vary slightly with the inner payload size
 /// because protobuf length varints grow with the encoded length. A
 /// Signed<SignerMessage> with an empty `BitcoinPreSignRequest` measures
 /// 162 bytes of overhead; and measures 168 bytes of overhead with a
 /// near-maximum-size `BitcoinPreSignRequest`. And as we can see from
-/// above, the libp2p gossipsub code adds around 200 bytes of overhead.
-const SIGNED_MESSAGE_OVERHEAD: usize = 1024;
+/// above, the libp2p gossipsub code adds around 200 bytes of overhead. We
+/// set aside 1 KiB for these items.
+const SIGNED_MESSAGE_OVERHEAD: usize = 1024 + GOSSIPSUB_READ_BUFFER_SLACK;
 
 /// Maximum serialized size of a `BitcoinPreSignRequest` message, not
 /// accounting for the `fee_rate` and `last_fees` fields.

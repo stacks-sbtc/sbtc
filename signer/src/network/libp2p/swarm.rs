@@ -593,6 +593,7 @@ mod tests {
     use test_case::test_case;
     use tokio::time::error::Elapsed;
 
+    use crate::GOSSIPSUB_READ_BUFFER_SLACK;
     use crate::bitcoin::packaging::MAX_PRESIGN_REQUEST_SIZE;
     use crate::bitcoin::packaging::compute_optimal_packages;
     use crate::bitcoin::utxo::InputSigners;
@@ -1210,9 +1211,13 @@ mod tests {
 
         // The full Signed<SignerMessage> is larger than
         // MAX_PRESIGN_REQUEST_SIZE because of the wrapper overhead, but
-        // must still fit within GOSSIPSUB_MAX_TRANSMIT_SIZE.
+        // must still fit within GOSSIPSUB_MAX_TRANSMIT_SIZE, even when the
+        // receiver's read buffer also holds the start of the next RPC.
         more_asserts::assert_le!(MAX_PRESIGN_REQUEST_SIZE, data_len);
-        more_asserts::assert_lt!(data_len, GOSSIPSUB_MAX_TRANSMIT_SIZE);
+        more_asserts::assert_lt!(
+            data_len + GOSSIPSUB_READ_BUFFER_SLACK,
+            GOSSIPSUB_MAX_TRANSMIT_SIZE
+        );
 
         signed_proto
     }
@@ -1395,7 +1400,7 @@ mod tests {
         // one 8 KiB read of the next RPC.
         let control_size = rpc.encoded_len();
         let frame_size = rpc.encode_length_delimited_to_vec().len();
-        let read_buffer_size = frame_size + 8 * 1024;
+        let read_buffer_size = frame_size + GOSSIPSUB_READ_BUFFER_SLACK;
         let fits = control_size <= GOSSIPSUB_MAX_CONTROL_MESSAGE_SIZE
             && read_buffer_size <= GOSSIPSUB_MAX_TRANSMIT_SIZE;
         assert_eq!(fits, expected_to_fit);
