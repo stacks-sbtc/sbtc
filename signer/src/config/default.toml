@@ -43,6 +43,12 @@ endpoints = [
 # Environment: SIGNER_EMILY__PAGINATION_TIMEOUT
 # pagination_timeout = 10
 
+# The maximum number of deposit requests to list from Emily for each deposit
+# status. The signer lists pending and accepted deposits.
+# Required: false
+# Environment: SIGNER_EMILY__MAX_DEPOSITS_PER_STATUS
+# max_deposits_per_status = 10000
+
 # The timeout, in seconds, used when making requests to Emily.
 # Required: false
 # Environment: SIGNER_EMILY__TIMEOUT

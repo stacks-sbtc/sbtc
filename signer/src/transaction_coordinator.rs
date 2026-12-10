@@ -885,6 +885,12 @@ where
 
             let outpoint = req.deposit_outpoint();
 
+            // Stacks 4.1 rejects mints to these recipients.
+            if !sbtc::deposits::has_supported_contract_name(&req.recipient) {
+                tracing::warn!(%outpoint, "skipping mint to an unsupported recipient");
+                continue;
+            }
+
             let is_completed = stacks.is_deposit_completed(&deployer, &outpoint).await;
             match is_completed {
                 Err(error) => {
@@ -2379,6 +2385,12 @@ where
         // Iterate through each deposit request and fetch its votes from storage
         // for the public keys in the active signer set.
         for model::DepositRequestWithKeySet { request, key_set } in pending_deposit_requests {
+            // Stacks 4.1 can't mint to these; they may predate validation.
+            if !sbtc::deposits::has_supported_contract_name(&request.recipient) {
+                let outpoint = request.outpoint();
+                tracing::warn!(%outpoint, "skipping deposit with an unsupported recipient");
+                continue;
+            }
             let votes = storage
                 .get_deposit_request_signer_votes(&request.txid, request.output_index, signer_set)
                 .await?;
