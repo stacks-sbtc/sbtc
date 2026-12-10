@@ -1319,6 +1319,7 @@ impl PgRead {
                 DepositRequestSigningData::V1 {
                     signers_public_key: key.into(),
                     dkg_shares_status: dkg_shares.map(|shares| shares.dkg_shares_status),
+                    recipient: summary.recipient,
                 }
             }
             model::KeySetId::V2(_) => {
