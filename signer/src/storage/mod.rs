@@ -93,12 +93,15 @@ pub trait DbRead {
     ///
     /// These are deposit requests that have been added to our database but
     /// where the current signer has not made a decision on whether they
-    /// will sign for the deposit and sweep in the funds.
+    /// will sign for the deposit and sweep in the funds. Only deposits
+    /// locked to a stored key set are returned, at most `limit` of them,
+    /// in a pseudo-random order seeded by the chain tip.
     fn get_pending_deposit_requests(
         &self,
         chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
         signer_public_key: &PublicKey,
+        limit: u16,
     ) -> impl Future<Output = Result<Vec<model::DepositRequest>, Error>> + Send;
 
     /// Get pending deposit requests, with the key set locking each one,
