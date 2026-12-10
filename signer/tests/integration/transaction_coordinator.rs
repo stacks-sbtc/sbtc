@@ -5678,11 +5678,16 @@ async fn process_rejected_withdrawal(is_completed: bool, is_in_mempool: bool) {
 }
 
 /// Test that the coordinator doesn't try to sign a complete deposit stacks tx
-/// for a swept deposit if the smart contract consider the deposit confirmed.
-#[test_case(true; "deposit completed")]
-#[test_case(false; "deposit not completed")]
+/// for a swept deposit if the smart contract consider the deposit confirmed,
+/// or if the recipient's contract name is too long for Stacks 4.1.
+#[test_case(true, false; "deposit completed")]
+#[test_case(false, false; "deposit not completed")]
+#[test_case(false, true; "recipient contract name too long")]
 #[tokio::test]
-async fn coordinator_skip_onchain_completed_deposits(deposit_completed: bool) {
+async fn coordinator_skip_onchain_completed_deposits(
+    deposit_completed: bool,
+    long_contract_name: bool,
+) {
     let stack = TestContainersBuilder::start_bitcoin().await;
     let bitcoin = stack.bitcoin().await;
     let rpc = bitcoin.rpc();
@@ -5758,6 +5763,11 @@ async fn coordinator_skip_onchain_completed_deposits(deposit_completed: bool) {
     setup.store_dkg_shares(&db).await;
     setup.store_donation(&db).await;
     setup.store_deposit_txs(&db).await;
+    if long_contract_name {
+        let issuer = StacksAddress::burn_address(false);
+        let recipient = format!("{issuer}.{}", "a".repeat(41));
+        setup.deposits[0].0.recipient = PrincipalData::parse(&recipient).unwrap();
+    }
     setup.store_deposit_request(&db).await;
     setup.store_deposit_decisions(&db).await;
     setup.store_sweep_tx(&db).await;
@@ -5825,7 +5835,7 @@ async fn coordinator_skip_onchain_completed_deposits(deposit_completed: bool) {
 
     let network_msg = tokio::time::timeout(signing_round_max_duration, fake_signer.receive()).await;
 
-    if deposit_completed {
+    if deposit_completed || long_contract_name {
         network_msg.expect_err("expected timeout, got something instead");
     } else {
         let network_msg = network_msg.expect("failed to get a msg").unwrap();
