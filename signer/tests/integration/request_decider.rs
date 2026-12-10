@@ -16,6 +16,7 @@ use emily_client::apis::deposit_api;
 use emily_client::models::CreateDepositRequestBody;
 use signer::bitcoin::MockBitcoinInteract;
 use signer::blocklist_client::BlocklistClient;
+use signer::config::DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS;
 use signer::context::Context as _;
 use signer::emily_client::EmilyClient;
 use signer::emily_client::MockEmilyInteract;
@@ -326,6 +327,7 @@ async fn persist_received_deposit_decision_fetches_missing_deposit_requests() {
         Duration::from_secs(1),
         Duration::from_secs(1),
         None,
+        DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS,
     )
     .unwrap();
 

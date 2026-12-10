@@ -32,6 +32,7 @@ use signer::bitcoin::rpc::BitcoinBlockInfo;
 use signer::bitcoin::rpc::BitcoinTxInfo;
 use signer::bitcoin::rpc::GetTxResponse;
 use signer::block_observer;
+use signer::config::DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS;
 use signer::context::Context;
 use signer::context::RequestDeciderEvent;
 use signer::emily_client::EmilyClient;
@@ -727,6 +728,7 @@ mod serial {
             Duration::from_secs(1),
             Duration::from_secs(1),
             None,
+            DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS,
         )
         .unwrap();
         let limits = client.get_limits().await;
@@ -737,6 +739,7 @@ mod serial {
             Duration::from_nanos(1),
             Duration::from_secs(1),
             None,
+            DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS,
         )
         .unwrap();
         let limits = client.get_limits().await;

@@ -115,10 +115,6 @@ pub const MAX_DEPOSITS_PER_BITCOIN_PACKAGE: usize = 50;
 /// validates per bitcoin block
 pub const MAX_DEPOSIT_VALIDATIONS_PER_BLOCK: usize = 100;
 
-/// The maximum number of deposit requests the signer lists from Emily for
-/// each deposit status.
-pub const MAX_EMILY_DEPOSITS_PER_STATUS: usize = 10_000;
-
 const _: () = assert!(
     MAX_DEPOSIT_VALIDATIONS_PER_BLOCK >= MAX_DEPOSITS_PER_BITCOIN_PACKAGE,
     "validating fewer deposits than a package sweeps would throttle sweeps"

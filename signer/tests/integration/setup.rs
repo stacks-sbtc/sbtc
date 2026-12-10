@@ -24,7 +24,6 @@ use sbtc::testing::regtest;
 use sbtc::testing::regtest::Faucet;
 use sbtc::testing::regtest::Recipient;
 use signer::DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX;
-use signer::MAX_EMILY_DEPOSITS_PER_STATUS;
 use signer::bitcoin::BitcoinInteract as _;
 use signer::bitcoin::op_return::OpReturnVersion;
 use signer::bitcoin::rpc::BitcoinCoreClient;
@@ -41,6 +40,7 @@ use signer::bitcoin::validation::WithdrawalValidationResult;
 use signer::block_observer;
 use signer::block_observer::Deposit;
 use signer::codec::Encode as _;
+use signer::config::DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS;
 use signer::config::NetworkKind;
 use signer::context::Context as _;
 use signer::context::SbtcLimits;
@@ -1315,7 +1315,7 @@ pub async fn new_emily_setup() -> (EmilyClient, EmilyTables) {
         configuration,
         Duration::from_secs(1),
         None,
-        MAX_EMILY_DEPOSITS_PER_STATUS,
+        DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS.get() as usize,
     );
 
     (emily_client, tables)

@@ -1,5 +1,6 @@
 //! Emily API client module
 
+use std::num::NonZeroU32;
 use std::str::FromStr as _;
 use std::time::Duration;
 use std::time::Instant;
@@ -29,7 +30,6 @@ use emily_client::models::{DepositStatus, WithdrawalStatus};
 use sbtc::deposits::CreateDepositRequest;
 use url::Url;
 
-use crate::MAX_EMILY_DEPOSITS_PER_STATUS;
 use crate::bitcoin::utxo::RequestRef;
 use crate::bitcoin::utxo::UnsignedTransaction;
 use crate::config::EmilyClientConfig;
@@ -133,8 +133,8 @@ pub struct EmilyClient {
     /// If None, only the 1 MB cap applies.
     page_size: Option<u32>,
     /// The maximum number of deposits to list from Emily for each deposit
-    /// status. This is [`MAX_EMILY_DEPOSITS_PER_STATUS`] outside of tests.
-    max_deposits: usize,
+    /// status.
+    max_deposits_per_status: usize,
 }
 
 impl EmilyClient {
@@ -155,6 +155,7 @@ impl EmilyClient {
         timeout: Duration,
         pagination_timeout: Duration,
         page_size: Option<u16>,
+        max_deposits_per_status: NonZeroU32,
     ) -> Result<Self, Error> {
         let mut url = url.clone();
         let api_key = if url.username().is_empty() {
@@ -201,7 +202,7 @@ impl EmilyClient {
             // This limitation exists because Emily needs to pass the parameter
             // to DynamoDB's as a i32.
             page_size: page_size.map(|size| size as u32),
-            max_deposits: MAX_EMILY_DEPOSITS_PER_STATUS,
+            max_deposits_per_status: max_deposits_per_status.get() as usize,
         })
     }
 
@@ -211,13 +212,13 @@ impl EmilyClient {
         config: EmilyApiConfig,
         pagination_timeout: Duration,
         page_size: Option<u16>,
-        max_deposits: usize,
+        max_deposits_per_status: usize,
     ) -> Self {
         Self {
             config,
             pagination_timeout,
             page_size: page_size.map(|size| size as u32),
-            max_deposits,
+            max_deposits_per_status,
         }
     }
 
@@ -329,7 +330,7 @@ impl EmilyInteract for EmilyClient {
             };
             // Convert each DepositInfo to our CreateDepositRequest, up to
             // the cap.
-            let remaining = self.max_deposits.saturating_sub(listed);
+            let remaining = self.max_deposits_per_status.saturating_sub(listed);
             listed = listed.saturating_add(resp.deposits.len());
             for deposit in resp.deposits.iter().take(remaining) {
                 match Self::parse_deposit(deposit) {
@@ -348,7 +349,7 @@ impl EmilyInteract for EmilyClient {
                 None => break,
             }
 
-            if listed >= self.max_deposits {
+            if listed >= self.max_deposits_per_status {
                 tracing::warn!(
                     %status,
                     fetched = all_deposits.len(),
@@ -547,7 +548,15 @@ impl TryFrom<&EmilyClientConfig> for ApiFallbackClient<EmilyClient> {
         let clients = config
             .endpoints
             .iter()
-            .map(|url| EmilyClient::try_new(url, config.timeout, config.pagination_timeout, None))
+            .map(|url| {
+                EmilyClient::try_new(
+                    url,
+                    config.timeout,
+                    config.pagination_timeout,
+                    None,
+                    config.max_deposits_per_status,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
 
         Self::new(clients).map_err(Into::into)
@@ -558,14 +567,21 @@ impl TryFrom<&EmilyClientConfig> for ApiFallbackClient<EmilyClient> {
 mod tests {
     use super::*;
 
+    use crate::config::DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS;
+
     #[test]
     fn try_from_url_with_key() {
         // Arrange.
         let url = Url::parse("http://test_key@localhost:8080").unwrap();
         // Act.
-        let client =
-            EmilyClient::try_new(&url, Duration::from_secs(1), Duration::from_secs(1), None)
-                .unwrap();
+        let client = EmilyClient::try_new(
+            &url,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            None,
+            DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS,
+        )
+        .unwrap();
         // Assert.
         assert_eq!(client.config.base_path, "http://localhost:8080");
         assert_eq!(client.config.api_key.unwrap().key, "test_key");
@@ -576,9 +592,14 @@ mod tests {
         // Arrange.
         let url = Url::parse("http://localhost:8080").unwrap();
         // Act.
-        let client =
-            EmilyClient::try_new(&url, Duration::from_secs(1), Duration::from_secs(1), None)
-                .unwrap();
+        let client = EmilyClient::try_new(
+            &url,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            None,
+            DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS,
+        )
+        .unwrap();
         // Assert.
         assert_eq!(client.config.base_path, "http://localhost:8080");
         assert!(client.config.api_key.is_none());
