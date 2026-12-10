@@ -40,6 +40,7 @@ use signer::bitcoin::validation::WithdrawalValidationResult;
 use signer::block_observer;
 use signer::block_observer::Deposit;
 use signer::codec::Encode as _;
+use signer::config::DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS;
 use signer::config::NetworkKind;
 use signer::context::Context as _;
 use signer::context::SbtcLimits;
@@ -1310,7 +1311,12 @@ pub async fn new_emily_setup() -> (EmilyClient, EmilyTables) {
         .build()
         .unwrap();
 
-    let emily_client = EmilyClient::new(configuration, Duration::from_secs(1), None);
+    let emily_client = EmilyClient::new(
+        configuration,
+        Duration::from_secs(1),
+        None,
+        DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS.get() as usize,
+    );
 
     (emily_client, tables)
 }

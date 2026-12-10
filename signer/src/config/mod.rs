@@ -9,6 +9,7 @@ use serde::Deserialize;
 use stacks_common::types::chainstate::StacksAddress;
 use std::collections::BTreeSet;
 use std::num::NonZeroU16;
+use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 use std::path::Path;
 use url::Url;
@@ -46,6 +47,11 @@ pub const MAX_REQUESTS_PROCESSING_DELAY_SECONDS: u64 = 300;
 /// other signers, and in the role of signer potentially falling outside of the
 /// coordinator's timeouts.
 pub const MAX_BITCOIN_CHAIN_TIP_POLLING_INTERVAL_SECONDS: u64 = 10;
+
+/// The default maximum number of deposit requests the signer lists from
+/// Emily for each deposit status. The signer lists pending and accepted
+/// deposits, so it lists at most twice this many in total.
+pub const DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
 
 /// The default mainnet activation height for v2 signer UTXOs.
 ///
@@ -352,6 +358,9 @@ pub struct EmilyClientConfig {
     /// The max time waiting for an HTTP response from Emily.
     #[serde(deserialize_with = "duration_seconds_deserializer")]
     pub timeout: std::time::Duration,
+    /// The maximum number of deposit requests to list from Emily per
+    /// status. Default to [`DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS`].
+    pub max_deposits_per_status: NonZeroU32,
 }
 
 impl Validatable for EmilyClientConfig {
@@ -717,6 +726,10 @@ impl Settings {
         )?;
         cfg_builder = cfg_builder.set_default("emily.pagination_timeout", 10)?;
         cfg_builder = cfg_builder.set_default("emily.timeout", 10)?;
+        cfg_builder = cfg_builder.set_default(
+            "emily.max_deposits_per_status",
+            DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS.get(),
+        )?;
         cfg_builder = cfg_builder.set_default("signer.dkg_verification_window", 10)?;
         cfg_builder = cfg_builder.set_default("signer.stacks_fees_max_ustx", 1_500_000)?;
         cfg_builder = cfg_builder.set_default("bitcoin.chain_tip_polling_interval", 5)?;
@@ -883,6 +896,10 @@ mod tests {
         );
         assert_eq!(settings.emily.pagination_timeout, Duration::from_secs(10));
         assert_eq!(settings.emily.timeout, Duration::from_secs(10));
+        assert_eq!(
+            settings.emily.max_deposits_per_status,
+            DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS
+        );
     }
 
     #[test]
@@ -1236,13 +1253,26 @@ mod tests {
 
         set_var("SIGNER_EMILY__PAGINATION_TIMEOUT", "12345");
         set_var("SIGNER_EMILY__TIMEOUT", "300");
+        set_var("SIGNER_EMILY__MAX_DEPOSITS_PER_STATUS", "500");
 
         let settings = Settings::new_from_default_config().unwrap();
         let timeout = settings.emily.timeout.as_secs();
         let pagination_timeout = settings.emily.pagination_timeout.as_secs();
+        let max_deposits_per_status = settings.emily.max_deposits_per_status.get();
 
         assert_eq!(timeout, 300);
         assert_eq!(pagination_timeout, 12345);
+        assert_eq!(max_deposits_per_status, 500);
+    }
+
+    /// The signer must list at least one deposit request per status from
+    /// Emily, so zero is not a valid cap.
+    #[test]
+    fn error_on_zero_emily_max_deposits_per_status() {
+        clear_env();
+        set_var("SIGNER_EMILY__MAX_DEPOSITS_PER_STATUS", "0");
+        let err = Settings::new_from_default_config().unwrap_err();
+        assert!(err.to_string().contains("expected a nonzero u32"), "{err}");
     }
 
     #[test]
@@ -1397,6 +1427,7 @@ mod tests {
 
         remove_parameter("emily", "pagination_timeout");
         remove_parameter("emily", "timeout");
+        remove_parameter("emily", "max_deposits_per_status");
 
         let new_config = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
 
@@ -1421,6 +1452,10 @@ mod tests {
 
         assert_eq!(settings.bitcoin.timeout.as_secs(), 10);
         assert_eq!(settings.emily.timeout, Duration::from_secs(10));
+        assert_eq!(
+            settings.emily.max_deposits_per_status,
+            DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS
+        );
     }
 
     #[test]
