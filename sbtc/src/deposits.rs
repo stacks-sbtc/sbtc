@@ -289,10 +289,7 @@ impl CreateDepositRequest {
             return Err(Error::RecipientNetworkMismatch(deposit.recipient));
         }
 
-        // Stacks 4.1 nodes reject contract calls with longer names.
-        if let PrincipalData::Contract(contract) = &deposit.recipient
-            && contract.name.as_str().len() > CONTRACT_MAX_NAME_LENGTH
-        {
+        if !is_mintable_recipient(&deposit.recipient) {
             return Err(Error::RecipientContractNameTooLong(deposit.recipient));
         }
 
@@ -306,6 +303,16 @@ impl CreateDepositRequest {
             amount: tx_out.value.to_sat(),
             outpoint: self.outpoint,
         })
+    }
+}
+
+/// Return whether the recipient's contract name, if any, is at most 40 bytes.
+pub fn is_mintable_recipient(recipient: &PrincipalData) -> bool {
+    match recipient {
+        PrincipalData::Contract(contract) => {
+            contract.name.as_str().len() <= CONTRACT_MAX_NAME_LENGTH
+        }
+        PrincipalData::Standard(_) => true,
     }
 }
 

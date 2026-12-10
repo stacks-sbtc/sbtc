@@ -2379,6 +2379,12 @@ where
         // Iterate through each deposit request and fetch its votes from storage
         // for the public keys in the active signer set.
         for model::DepositRequestWithKeySet { request, key_set } in pending_deposit_requests {
+            // Deposits stored before this check was added can't be minted.
+            if !sbtc::deposits::is_mintable_recipient(&request.recipient) {
+                let outpoint = request.outpoint();
+                tracing::warn!(%outpoint, "skipping deposit with an unsupported recipient");
+                continue;
+            }
             let votes = storage
                 .get_deposit_request_signer_votes(&request.txid, request.output_index, signer_set)
                 .await?;
