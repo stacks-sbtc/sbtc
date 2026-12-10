@@ -1302,6 +1302,40 @@ mod tests {
         assert_eq!(message.data, signed_message.encode_to_vec());
     }
 
+    /// Check that near-maximum-size `Signed<SignerMessage>`s are received
+    /// when other RPCs follow them closely on the same stream.
+    #[tokio::test]
+    async fn large_signer_messages_followed_by_others_are_received() {
+        let mut rng = get_rng();
+
+        let max_transmit_size = GOSSIPSUB_MAX_TRANSMIT_SIZE;
+        let mut connected_swarm =
+            ConnectedSwarm::new(max_transmit_size, max_transmit_size, &mut rng).await;
+
+        let large = construct_large_signer_message(&mut rng).encode_to_vec();
+        let mut expected = Vec::new();
+        for i in 0..10u8 {
+            let mut large = large.clone();
+            *large.last_mut().unwrap() = i;
+            let mut next = vec![0u8; 4096];
+            rng.fill_bytes(&mut next);
+            connected_swarm.publish(large.clone()).await.unwrap();
+            connected_swarm.publish(next.clone()).await.unwrap();
+            expected.push(large);
+            expected.push(next);
+        }
+
+        let mut received = 0;
+        while let Ok(message) = connected_swarm
+            .subscriber_receive(Duration::from_secs(3))
+            .await
+        {
+            assert!(expected.contains(&message.data));
+            received += 1;
+        }
+        assert_eq!(received, expected.len());
+    }
+
     /// A copy of the parts of libp2p-gossipsub's `RPC` protobuf message
     /// that carry IHAVE and IWANT lists, with the same field numbers.
     ///
