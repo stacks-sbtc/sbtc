@@ -224,9 +224,9 @@ pub const MIN_BITCOIN_INPUT_VSIZE: u64 = 58;
 
 /// The `max_transmit_size` configured on our libp2p-gossipsub behaviour.
 /// This is the value passed to
-/// [`gossipsub::ConfigBuilder::max_transmit_size`], and it controls the
-/// maximum size of a published message, as well as the maximum size of a
-/// received message.
+/// [`libp2p::gossipsub::ConfigBuilder::max_transmit_size`], and it
+/// controls the maximum size of a published message, as well as the
+/// maximum size of a received message.
 ///
 /// ## Publish side
 ///
@@ -235,25 +235,98 @@ pub const MIN_BITCOIN_INPUT_VSIZE: u64 = 58;
 /// not the final wire frame. So our encoded `Signed<SignerMessage>` bytes
 /// must stay within this limit.
 ///
-/// Source (libp2p-gossipsub 0.49.3):
-/// <https://github.com/libp2p/rust-libp2p/blob/84153a559bdbcb92a48413dd2a31035800cb882d/protocols/gossipsub/src/behaviour.rs#L574-L595>
+/// Source (libp2p-gossipsub 0.50.1):
+/// <https://github.com/libp2p/rust-libp2p/blob/f2244686b3ad217d6cb62e5703e6d7fa90e20d99/protocols/gossipsub/src/behaviour.rs#L636-L645>
 ///
 /// ## Receive side
 ///
-/// Inbound gossipsub frames are decoded by `quick-protobuf-codec`, whose
-/// `max_len` is also set from `max_transmit_size`. This acts as a
-/// frame-level limit: any single RPC frame (which carries one published
-/// message) exceeding `max_len` is rejected by the codec before gossipsub
-/// ever sees it. This check is against the full libp2p wire message size,
-/// not just the part of the message that we've encoded. So our messages
-/// need to stay well below the limit because libp2p adds in some
-/// additional data.
+/// Inbound gossipsub RPCs go through two checks against
+/// `max_transmit_size`, and both include the bytes that libp2p adds
+/// around our payload, so our messages need to stay below the limit:
 ///
-/// Source (quick-protobuf-codec 0.3.1, decode rejects oversized frames):
-/// <https://github.com/libp2p/rust-libp2p/blob/84153a559bdbcb92a48413dd2a31035800cb882d/protocols/gossipsub/src/protocol.rs#L134-L146>
-/// <https://github.com/libp2p/rust-libp2p/blob/84153a559bdbcb92a48413dd2a31035800cb882d/protocols/gossipsub/src/protocol.rs#L184-L195>
-/// <https://github.com/libp2p/rust-libp2p/blob/84153a559bdbcb92a48413dd2a31035800cb882d/misc/quick-protobuf-codec/src/lib.rs#L74-L89>
+/// 1. `validate_rpc_limits` compares the length of the whole read buffer
+///    with `max_transmit_size`. The buffer can also hold part of the next
+///    RPC; see [`GOSSIPSUB_READ_BUFFER_SLACK`].
+/// 2. `prost-codec` rejects any RPC frame whose length prefix is over
+///    `max_transmit_size`.
+///
+/// Source (libp2p-gossipsub 0.50.1 and prost-codec 0.4.0):
+/// <https://github.com/libp2p/rust-libp2p/blob/f2244686b3ad217d6cb62e5703e6d7fa90e20d99/protocols/gossipsub/src/protocol.rs#L295-L307>
+/// <https://github.com/libp2p/rust-libp2p/blob/f2244686b3ad217d6cb62e5703e6d7fa90e20d99/protocols/gossipsub/src/protocol.rs#L353-L365>
+/// <https://github.com/libp2p/rust-libp2p/blob/7171dce2f90c05ba7892d4ba926abb1881db27c7/misc/prost-codec/src/lib.rs#L66-L81>
 pub const GOSSIPSUB_MAX_TRANSMIT_SIZE: usize = 65536;
+
+/// The number of bytes of the next RPC that can sit in a gossipsub
+/// receiver's read buffer while it checks the current RPC.
+///
+/// libp2p-gossipsub 0.50.1 compares the length of the whole read buffer
+/// with `max_transmit_size`, not just the length of the RPC being
+/// decoded. The stream reader reads up to 8 KiB at a time, so the buffer
+/// can hold the start of the next RPC too, and an RPC within 8 KiB of
+/// [`GOSSIPSUB_MAX_TRANSMIT_SIZE`] can be rejected. We keep everything
+/// that we send at least this many bytes below the limit.
+///
+/// This is fixed upstream in
+/// <https://github.com/libp2p/rust-libp2p/pull/6695>, but the fix is not
+/// in a release yet.
+///
+/// Source (libp2p-gossipsub 0.50.1 read-buffer size check, and
+/// asynchronous-codec 0.7.0 read size):
+/// <https://github.com/libp2p/rust-libp2p/blob/f2244686b3ad217d6cb62e5703e6d7fa90e20d99/protocols/gossipsub/src/protocol.rs#L301-L307>
+/// <https://github.com/mxinden/asynchronous-codec/blob/c818a83906891caf8aadcae8f899727c2c8393a8/src/framed_read.rs#L161>
+pub const GOSSIPSUB_READ_BUFFER_SLACK: usize = 8 * 1024;
+
+/// The `max_control_message_size` configured on our libp2p-gossipsub
+/// behaviour. This is the value passed to
+/// [`libp2p::gossipsub::ConfigBuilder::max_control_message_size`], and it
+/// is the maximum number of bytes of control and subscription data that
+/// we accept in one received RPC.
+///
+/// An RPC over the limit is rejected and the receiver closes its inbound
+/// stream. The sender does not notice and keeps writing to its side of
+/// the stream, so the receiver gets nothing more from that sender until
+/// they reconnect. The library default is 16 KiB,
+/// but senders do not respect that limit when they build IHAVE and IWANT
+/// messages; they include up to 5,000 message IDs. Our message IDs take
+/// about 22 bytes each on the wire, so with the default, an IHAVE listing
+/// more than about 740 messages from the last three heartbeats would be
+/// rejected. A large sweep signed by many signers can produce that many.
+///
+/// We set it to [`GOSSIPSUB_MAX_TRANSMIT_SIZE`], so control data is only
+/// bounded by the size of the whole RPC frame. This is how
+/// libp2p-gossipsub behaved before version 0.50.
+///
+/// Source (libp2p-gossipsub 0.50.1, receive-side check and default):
+/// <https://github.com/libp2p/rust-libp2p/blob/f2244686b3ad217d6cb62e5703e6d7fa90e20d99/protocols/gossipsub/src/protocol.rs#L295-L345>
+/// <https://github.com/libp2p/rust-libp2p/blob/f2244686b3ad217d6cb62e5703e6d7fa90e20d99/protocols/gossipsub/src/config.rs#L557>
+///
+/// Upstream issue: <https://github.com/libp2p/rust-libp2p/issues/6667>
+pub const GOSSIPSUB_MAX_CONTROL_MESSAGE_SIZE: usize = GOSSIPSUB_MAX_TRANSMIT_SIZE;
+
+/// The maximum number of message IDs that our libp2p-gossipsub behaviour
+/// puts in one IHAVE message, and asks for in IWANT messages to one peer
+/// per heartbeat. This is the value passed to
+/// [`libp2p::gossipsub::ConfigBuilder::max_control_messages_sent`].
+///
+/// libp2p-gossipsub bounds these lists by the number of IDs, not by their
+/// encoded size, so with the default of 5,000 IDs it can build an RPC
+/// that receivers reject for exceeding
+/// [`GOSSIPSUB_MAX_CONTROL_MESSAGE_SIZE`]. One rejection is enough for
+/// the receiver to stop getting messages from us until we reconnect. With
+/// a smaller count, the sender sends a random subset of the IDs instead.
+///
+/// Our message IDs are the decimal string of a `u64` hash, so they are at
+/// most 20 bytes long, and each one takes at most 22 bytes on the wire
+/// once the protobuf tag and length are added. We set aside 1 KiB for the
+/// rest of the RPC, which holds the topic and the length prefixes and
+/// needs less than 30 bytes today, plus [`GOSSIPSUB_READ_BUFFER_SLACK`],
+/// and fit as many IDs as we can in the remaining bytes.
+///
+/// Source (libp2p-gossipsub 0.50.1, IHAVE and IWANT truncation):
+/// <https://github.com/libp2p/rust-libp2p/blob/f2244686b3ad217d6cb62e5703e6d7fa90e20d99/protocols/gossipsub/src/behaviour.rs#L2849-L2855>
+/// <https://github.com/libp2p/rust-libp2p/blob/f2244686b3ad217d6cb62e5703e6d7fa90e20d99/protocols/gossipsub/src/behaviour.rs#L1413-L1420>
+pub const GOSSIPSUB_MAX_GOSSIP_MESSAGE_IDS: usize =
+    (GOSSIPSUB_MAX_CONTROL_MESSAGE_SIZE - 1024 - GOSSIPSUB_READ_BUFFER_SLACK) / 22;
 
 /// The maximum request body size for the event observer endpoint.
 ///
