@@ -885,6 +885,12 @@ where
 
             let outpoint = req.deposit_outpoint();
 
+            // Stacks 4.1 rejects mints to these recipients.
+            if !sbtc::deposits::has_supported_contract_name(&req.recipient) {
+                tracing::warn!(%outpoint, "skipping mint to an unsupported recipient");
+                continue;
+            }
+
             let is_completed = stacks.is_deposit_completed(&deployer, &outpoint).await;
             match is_completed {
                 Err(error) => {
