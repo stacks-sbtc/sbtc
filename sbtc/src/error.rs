@@ -83,6 +83,9 @@ pub enum Error {
     /// network.
     #[error("incorrect network of the recipient address: {0}")]
     RecipientNetworkMismatch(clarity::vm::types::PrincipalData),
+    /// The recipient's contract name is too long for Stacks 4.1.
+    #[error("the recipient's contract name is longer than 40 bytes: {0}")]
+    RecipientContractNameTooLong(clarity::vm::types::PrincipalData),
     /// This happens when the lock-time is given in time units instead of
     /// block units.
     #[error("lock-time given in time units, but only block units are supported: {0}")]
