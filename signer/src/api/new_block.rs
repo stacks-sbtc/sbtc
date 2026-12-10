@@ -154,7 +154,7 @@ pub async fn new_block_handler(state: State<ApiState<impl Context>>, body: Strin
         // issue that will resolve itself if we try again in a few moments.
         // So we return a non success status code so that the node retries
         // in a second.
-        if let Err(Error::SqlxQuery(error)) = res {
+        if let Err(Error::SqlxQuery(error) | Error::SqlxAcquireConnection(error)) = res {
             tracing::error!(%error, "could not write an event to the database");
             return StatusCode::INTERNAL_SERVER_ERROR;
         // If we got an error processing the event, we log the error and
@@ -364,6 +364,24 @@ mod tests {
         assert_eq!(res, StatusCode::OK);
         // Now there should be something here
         assert!(!table_is_empty(db.lock().await));
+    }
+
+    /// An unreachable database makes the handler ask the node to resend.
+    #[tokio::test]
+    async fn unreachable_database_returns_retryable_status() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(1))
+            .connect_lazy("postgres://user:pass@db.invalid:5432/signer")
+            .unwrap();
+        let ctx = TestContext::builder()
+            .with_storage(crate::storage::postgres::PgStore::from(pool))
+            .with_mocked_clients()
+            .build();
+
+        let body = WITHDRAWAL_CREATE_WEBHOOK.to_string();
+        let res = new_block_handler(State(ApiState { ctx }), body).await;
+
+        assert_eq!(res, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test_case(COMPLETED_DEPOSIT_WEBHOOK, |db| !db.completed_deposit_events.contains_key(&OutPoint::null()); "completed-deposit")]
