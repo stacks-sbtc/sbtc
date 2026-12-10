@@ -289,7 +289,7 @@ impl CreateDepositRequest {
             return Err(Error::RecipientNetworkMismatch(deposit.recipient));
         }
 
-        if !is_mintable_recipient(&deposit.recipient) {
+        if !has_supported_contract_name(&deposit.recipient) {
             return Err(Error::RecipientContractNameTooLong(deposit.recipient));
         }
 
@@ -307,7 +307,7 @@ impl CreateDepositRequest {
 }
 
 /// Return whether the recipient's contract name, if any, is at most 40 bytes.
-pub fn is_mintable_recipient(recipient: &PrincipalData) -> bool {
+pub fn has_supported_contract_name(recipient: &PrincipalData) -> bool {
     match recipient {
         PrincipalData::Contract(contract) => {
             contract.name.as_str().len() <= CONTRACT_MAX_NAME_LENGTH
