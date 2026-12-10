@@ -618,16 +618,7 @@ impl<C: Context, B> BlockObserver<C, B> {
     /// from the registry, may have no record of a signers' UTXO locked by
     /// the registry signer set until a sweep spends it. This means that we
     /// need to write this key set before processing new bitcoin blocks.
-    ///
-    /// We only need one successful write per process start. After the
-    /// first write, the block observer learns new key sets from the
-    /// witnesses of sweeps that spend the signers' UTXO.
     async fn write_registry_signer_key_set(&self) -> Result<(), Error> {
-        let state = self.context.state();
-        if state.registry_key_set_written() {
-            return Ok(());
-        }
-
         let Some(info) = get_signer_set_info(&self.context).await? else {
             return Ok(());
         };
@@ -637,13 +628,11 @@ impl<C: Context, B> BlockObserver<C, B> {
         let key_set_id = key_set.id();
 
         tracing::debug!(%key_set_id, "writing the registry signer key set");
+
         self.context
             .get_storage_mut()
             .write_signer_key_set(&SignerKeySet::from(key_set))
-            .await?;
-
-        state.set_registry_key_set_written();
-        Ok(())
+            .await
     }
 
     /// Update the cached exclusive upper bound for final withdrawal-request
