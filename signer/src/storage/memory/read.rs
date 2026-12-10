@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use sha2::{Digest as _, Sha256};
+
 use crate::{
     DEPOSIT_LOCKTIME_BLOCK_BUFFER, WITHDRAWAL_FINALITY_MIN_STACKS_BLOCKS,
     bitcoin::{
@@ -89,10 +91,10 @@ impl DbRead for SharedStore {
         chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
         signer_public_key: &PublicKey,
+        limit: u16,
     ) -> Result<Vec<model::DepositRequest>, Error> {
         let store = self.lock().await;
 
-        let deposits_requests = store.get_deposit_requests(chain_tip, context_window);
         let voted: HashSet<(model::BitcoinTxId, u32)> = store
             .signer_to_deposit_request
             .get(signer_public_key)
@@ -101,12 +103,23 @@ impl DbRead for SharedStore {
             .into_iter()
             .collect();
 
-        let result = deposits_requests
+        let mut pending: Vec<_> = store
+            .get_deposit_requests(chain_tip, context_window)
             .into_iter()
-            .filter(|x| !voted.contains(&(x.txid, x.output_index)))
+            .filter(|req| !voted.contains(&(req.txid, req.output_index)))
+            .filter(|req| store.signer_key_sets.contains_key(&req.key_set_id))
             .collect();
+        // Mirrors the postgres `sha256(txid || int4send(output_index) || chain_tip)`.
+        pending.sort_by_cached_key(|req| {
+            Sha256::new()
+                .chain_update(req.txid.into_bytes())
+                .chain_update(req.output_index.to_be_bytes())
+                .chain_update(chain_tip.as_ref())
+                .finalize()
+        });
+        pending.truncate(usize::from(limit));
 
-        Ok(result)
+        Ok(pending)
     }
 
     async fn get_pending_accepted_deposit_requests(
@@ -957,9 +970,10 @@ impl DbRead for InMemoryTransaction {
         chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
         signer_public_key: &PublicKey,
+        limit: u16,
     ) -> Result<Vec<model::DepositRequest>, Error> {
         self.store
-            .get_pending_deposit_requests(chain_tip, context_window, signer_public_key)
+            .get_pending_deposit_requests(chain_tip, context_window, signer_public_key, limit)
             .await
     }
 
