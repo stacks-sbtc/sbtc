@@ -178,7 +178,7 @@ async fn handle_pending_deposit_request_address_script_pub_key() {
 
     let signer_public_key = setup.aggregated_signer.keypair.public_key().into();
     let mut requests = db
-        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key)
+        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key, u16::MAX)
         .await
         .unwrap();
     // There should only be the one deposit request that we just fetched.
@@ -265,7 +265,7 @@ async fn handle_pending_deposit_request_not_in_signing_set() {
 
     let signer_public_key = setup.aggregated_signer.keypair.public_key().into();
     let mut requests = db
-        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key)
+        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key, u16::MAX)
         .await
         .unwrap();
     // There should only be the one deposit request that we just fetched.
@@ -495,7 +495,7 @@ async fn blocklist_client_retry(num_failures: u8, failing_iters: u8) {
 
     let signer_public_key = setup.aggregated_signer.keypair.public_key().into();
     let mut requests = db
-        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key)
+        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key, u16::MAX)
         .await
         .unwrap();
     // There should only be the one deposit request that we just fetched.
@@ -646,7 +646,7 @@ async fn do_not_procceed_with_blocked_addresses(is_withdrawal: bool, is_blocked:
     let signer_public_key = setup.aggregated_signer.keypair.public_key().into();
 
     let deposit_requests = db
-        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key)
+        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key, u16::MAX)
         .await
         .unwrap();
     let withdrawal_requests = db
