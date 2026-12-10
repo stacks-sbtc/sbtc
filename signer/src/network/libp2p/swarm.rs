@@ -14,8 +14,6 @@ use libp2p::{
     Multiaddr, PeerId, Swarm, Transport as _, autonat, connection_limits, gossipsub, identify, kad,
     mdns, noise, ping, quic, tcp, yamux,
 };
-use rand::SeedableRng as _;
-use rand::rngs::StdRng;
 use tokio::sync::Mutex;
 
 use super::errors::SignerSwarmError;
@@ -69,8 +67,8 @@ pub struct SignerBehavior {
     pub kademlia: Toggle<kad::Behaviour<MemoryStore>>,
     ping: ping::Behaviour,
     pub identify: identify::Behaviour,
-    pub autonat_client: Toggle<autonat::v2::client::Behaviour<StdRng>>,
-    pub autonat_server: Toggle<autonat::v2::server::Behaviour<StdRng>>,
+    pub autonat_client: Toggle<autonat::v2::client::Behaviour>,
+    pub autonat_server: Toggle<autonat::v2::server::Behaviour>,
     pub bootstrap: bootstrap::Behavior,
 }
 
@@ -109,11 +107,8 @@ impl SignerBehavior {
         .into();
 
         let (autonat_client, autonat_server) = if config.enable_autonat {
-            let client = autonat::v2::client::Behaviour::new(
-                rand::rngs::StdRng::from_entropy(),
-                autonat::v2::client::Config::default(),
-            );
-            let server = autonat::v2::server::Behaviour::new(rand::rngs::StdRng::from_entropy());
+            let client = autonat::v2::client::Behaviour::default();
+            let server = autonat::v2::server::Behaviour::default();
             (Some(client).into(), Some(server).into())
         } else {
             (None.into(), None.into())
