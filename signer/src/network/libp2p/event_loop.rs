@@ -3,11 +3,13 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use libp2p::core::ConnectedPoint;
+use libp2p::gossipsub::MessageAcceptance;
 use libp2p::kad::RoutingUpdate;
 use libp2p::swarm::SwarmEvent;
-use libp2p::{Swarm, gossipsub, identify, kad, mdns};
+use libp2p::{PeerId, Swarm, gossipsub, identify, kad, mdns};
 use tokio::sync::Mutex;
 
+use crate::GOSSIPSUB_MAX_RELAY_DATA_SIZE;
 use crate::codec::Encode as _;
 use crate::context::{Context, P2PEvent, SignerCommand, SignerSignal};
 use crate::error::Error;
@@ -397,66 +399,10 @@ fn handle_gossipsub_event(
 
     match event {
         Event::Message {
-            propagation_source: peer_id,
+            propagation_source,
+            message_id,
             message,
-            ..
-        } => {
-            let current_signer_set = ctx.state().current_signer_set();
-            // The following check should be unnecessary. In order to
-            // receive a message the peer needs to establish a connection,
-            // and in order to do that the peer needs to be in the current
-            // signer set. When we implement the signing set changing code,
-            // we should re-evaluate whether we should remove this check.
-            if !current_signer_set.is_allowed_peer(&peer_id) {
-                tracing::warn!(%peer_id, "ignoring message from unknown peer");
-                return;
-            }
-
-            // The message may have originated from someone else, let's
-            // check that peer ID too. If we haven't been told the source
-            // then we distrust the message and ignore it.
-            let Some(origin_peer_id) = message.source else {
-                tracing::warn!(%peer_id, "origin peer id unknown, ignoring message");
-                return;
-            };
-
-            if !current_signer_set.is_allowed_peer(&origin_peer_id) {
-                tracing::warn!(%origin_peer_id, "ignoring message from unknown origin peer");
-                return;
-            }
-
-            Msg::decode_with_digest(&message.data)
-                .and_then(|(msg, digest)| {
-                    tracing::trace!(
-                        local_peer_id = %swarm.local_peer_id(),
-                        %peer_id,
-                        message_id = hex::encode(msg.id()),
-                        %msg,
-                        "received message",
-                    );
-
-                    if origin_peer_id != msg.signer_public_key.into() {
-                        tracing::error!(%origin_peer_id, "connected peer sent an invalid message");
-                        return Err(Error::InvalidSignature)
-                    }
-
-                    if let Err(error) = msg.verify_digest(digest) {
-                        tracing::error!(%origin_peer_id, "connected peer sent an invalid signature");
-                        return Err(error)
-                    }
-
-                    let _ = ctx.get_signal_sender()
-                        .send(P2PEvent::MessageReceived(Box::new(msg)).into())
-                        .inspect_err(|error| {
-                            tracing::debug!(%error, "Failed to send message to application; we are likely shutting down.");
-                        });
-
-                    Ok(())
-                })
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%peer_id, %error, "Failed to decode message");
-                });
-        }
+        } => handle_gossipsub_message(swarm, ctx, propagation_source, &message_id, &message),
         Event::Subscribed { peer_id, topic } => {
             tracing::debug!(%peer_id, %topic, "subscribed to topic");
         }
@@ -471,8 +417,113 @@ fn handle_gossipsub_event(
                 %peer_id,
                 failed_priority = %failed_messages.priority,
                 failed_non_priority = %failed_messages.non_priority,
-                "peer has been flagged as slow"
+                "peer has been flagged as slow, disconnecting"
             );
+            // Only a new connection revives its stream. Relax after rust-libp2p#6695 ships.
+            let _ = swarm.disconnect_peer_id(peer_id).inspect_err(|_| {
+                tracing::debug!(%peer_id, "slow peer was already disconnected");
+            });
         }
     }
+}
+
+/// Reports the relay decision, then delivers the message if it verifies.
+fn handle_gossipsub_message(
+    swarm: &mut Swarm<SignerBehavior>,
+    ctx: &impl Context,
+    propagation_source: PeerId,
+    message_id: &gossipsub::MessageId,
+    message: &gossipsub::Message,
+) {
+    let msg = verify_gossipsub_message(swarm, ctx, propagation_source, message);
+
+    // Larger frames can fail the receiver's read buffer check and kill the link.
+    let fits_relay = message.data.len() <= GOSSIPSUB_MAX_RELAY_DATA_SIZE;
+    let acceptance = match msg {
+        Some(_) if fits_relay => MessageAcceptance::Accept,
+        Some(_) => {
+            tracing::warn!(
+                %propagation_source,
+                origin_peer_id = ?message.source,
+                data_len = message.data.len(),
+                "not relaying a message that is too large"
+            );
+            MessageAcceptance::Ignore
+        }
+        None => MessageAcceptance::Ignore,
+    };
+
+    let cached = swarm
+        .behaviour_mut()
+        .gossipsub
+        .report_message_validation_result(message_id, &propagation_source, acceptance);
+    if !cached {
+        tracing::debug!(%message_id, "message left the gossipsub cache before validation");
+    }
+
+    if let Some(msg) = msg {
+        let _ = ctx.get_signal_sender()
+            .send(P2PEvent::MessageReceived(Box::new(msg)).into())
+            .inspect_err(|error| {
+                tracing::debug!(%error, "Failed to send message to application; we are likely shutting down.");
+            });
+    }
+}
+
+fn verify_gossipsub_message(
+    swarm: &Swarm<SignerBehavior>,
+    ctx: &impl Context,
+    peer_id: PeerId,
+    message: &gossipsub::Message,
+) -> Option<Msg> {
+    let current_signer_set = ctx.state().current_signer_set();
+    // The following check should be unnecessary. In order to
+    // receive a message the peer needs to establish a connection,
+    // and in order to do that the peer needs to be in the current
+    // signer set. When we implement the signing set changing code,
+    // we should re-evaluate whether we should remove this check.
+    if !current_signer_set.is_allowed_peer(&peer_id) {
+        tracing::warn!(%peer_id, "ignoring message from unknown peer");
+        return None;
+    }
+
+    // The message may have originated from someone else, let's
+    // check that peer ID too. If we haven't been told the source
+    // then we distrust the message and ignore it.
+    let Some(origin_peer_id) = message.source else {
+        tracing::warn!(%peer_id, "origin peer id unknown, ignoring message");
+        return None;
+    };
+
+    if !current_signer_set.is_allowed_peer(&origin_peer_id) {
+        tracing::warn!(%origin_peer_id, "ignoring message from unknown origin peer");
+        return None;
+    }
+
+    Msg::decode_with_digest(&message.data)
+        .and_then(|(msg, digest)| {
+            tracing::trace!(
+                local_peer_id = %swarm.local_peer_id(),
+                %peer_id,
+                message_id = hex::encode(msg.id()),
+                %msg,
+                "received message",
+            );
+
+            if origin_peer_id != msg.signer_public_key.into() {
+                tracing::error!(%origin_peer_id, "connected peer sent an invalid message");
+                return Err(Error::InvalidSignature);
+            }
+
+            if let Err(error) = msg.verify_digest(digest) {
+                tracing::error!(%origin_peer_id, "connected peer sent an invalid signature");
+                return Err(error);
+            }
+
+            Ok(msg)
+        })
+        .inspect_err(|error| {
+            tracing::warn!(%peer_id, %error, "Failed to decode message");
+        })
+        .ok()
 }

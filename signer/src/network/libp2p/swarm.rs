@@ -64,7 +64,7 @@ pub struct SignerBehavior {
     pub gatekeeper: gatekeeper::Behavior,
     /// The connection limits behavior that enforces numeric slot limits.
     pub connection_limits: connection_limits::Behaviour,
-    pub gossipsub: gossipsub::Behaviour,
+    pub gossipsub: gossipsub::Behaviour<InlineKeyOnly>,
     mdns: Toggle<mdns::tokio::Behaviour>,
     pub kademlia: Toggle<kad::Behaviour<MemoryStore>>,
     ping: ping::Behaviour,
@@ -189,16 +189,18 @@ impl SignerBehavior {
     fn gossipsub(
         keypair: &Keypair,
         max_transmit_size: usize,
-    ) -> Result<gossipsub::Behaviour, SignerSwarmError> {
+    ) -> Result<gossipsub::Behaviour<InlineKeyOnly>, SignerSwarmError> {
         let message_id_fn = |message: &gossipsub::Message| {
             let mut hasher = DefaultHasher::new();
             message.data.hash(&mut hasher);
             gossipsub::MessageId::from(hasher.finish().to_string())
         };
 
+        // Relay only messages the event loop accepts.
         let gossipsub_config = gossipsub::ConfigBuilder::default()
             .heartbeat_interval(Duration::from_secs(1)) // Default is 1 second
             .validation_mode(gossipsub::ValidationMode::Strict)
+            .validate_messages()
             .max_transmit_size(max_transmit_size)
             .max_control_message_size(GOSSIPSUB_MAX_CONTROL_MESSAGE_SIZE)
             .max_control_messages_sent(GOSSIPSUB_MAX_GOSSIP_MESSAGE_IDS)
@@ -206,9 +208,10 @@ impl SignerBehavior {
             .build()
             .map_err(|e| SignerSwarmError::LibP2P(Box::new(e)))?;
 
-        gossipsub::Behaviour::new(
+        gossipsub::Behaviour::new_with_transform(
             gossipsub::MessageAuthenticity::Signed(keypair.clone()),
             gossipsub_config,
+            InlineKeyOnly,
         )
         .map_err(SignerSwarmError::LibP2PMessage)
     }
@@ -222,6 +225,40 @@ impl SignerBehavior {
         let mut kademlia = kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), config);
         kademlia.set_mode(Some(kad::Mode::Server));
         kademlia
+    }
+}
+
+/// Drops messages with a `key` field. Signers never set it, and a peer could
+/// pad it to bloat relayed frames.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct InlineKeyOnly;
+
+impl gossipsub::DataTransform for InlineKeyOnly {
+    fn inbound_transform(
+        &self,
+        raw_message: gossipsub::RawMessage,
+    ) -> Result<gossipsub::Message, std::io::Error> {
+        if raw_message.key.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "gossipsub message has a key field",
+            ));
+        }
+
+        Ok(gossipsub::Message {
+            source: raw_message.source,
+            data: raw_message.data,
+            sequence_number: raw_message.sequence_number,
+            topic: raw_message.topic,
+        })
+    }
+
+    fn outbound_transform(
+        &self,
+        _topic: &gossipsub::TopicHash,
+        data: Vec<u8>,
+    ) -> Result<Vec<u8>, std::io::Error> {
+        Ok(data)
     }
 }
 
@@ -586,27 +623,34 @@ impl SignerSwarm {
 mod tests {
     use fake::Fake as _;
     use futures::StreamExt as _;
+    use libp2p::gossipsub::DataTransform as _;
     use libp2p::gossipsub::Message as GossipsubMessage;
     use libp2p::swarm::SwarmEvent;
     use prost::Message as _;
+    use rand::Rng as _;
     use rand::RngCore as _;
     use test_case::test_case;
     use tokio::time::error::Elapsed;
 
+    use crate::GOSSIPSUB_MAX_RELAY_DATA_SIZE;
     use crate::GOSSIPSUB_READ_BUFFER_SLACK;
+    use crate::GOSSIPSUB_RELAY_FRAME_OVERHEAD;
     use crate::bitcoin::packaging::MAX_PRESIGN_REQUEST_SIZE;
     use crate::bitcoin::packaging::compute_optimal_packages;
     use crate::bitcoin::utxo::InputSigners;
     use crate::bitcoin::utxo::WithdrawalRequest;
     use crate::bitcoin::validation::TxRequestIds;
+    use crate::context::{P2PEvent, SignerEvent, SignerSignal};
     use crate::ecdsa::SignEcdsa as _;
     use crate::keys::PrivateKey;
     use crate::keys::PublicKey;
     use crate::message::{BitcoinPreSignRequest, Payload, SignerMessage};
     use crate::network::libp2p::TOPIC;
+    use crate::network::{MessageTransfer as _, Msg, P2PNetwork};
     use crate::proto;
     use crate::storage::DbRead as _;
     use crate::storage::model::BitcoinBlockHash;
+    use crate::storage::model::QualifiedRequestId;
     use crate::storage::model::ScriptPubKey;
     use crate::testing::{context::*, get_rng, network::MultiaddrExt as _};
 
@@ -1438,5 +1482,406 @@ mod tests {
         let fits = control_size <= GOSSIPSUB_MAX_CONTROL_MESSAGE_SIZE
             && read_buffer_size <= GOSSIPSUB_MAX_TRANSMIT_SIZE;
         assert_eq!(fits, expected_to_fit);
+    }
+
+    fn random_withdrawal_id<R: rand::Rng>(rng: &mut R) -> QualifiedRequestId {
+        QualifiedRequestId {
+            request_id: 1,
+            txid: fake::Faker.fake_with_rng(rng),
+            block_hash: fake::Faker.fake_with_rng(rng),
+        }
+    }
+
+    fn signed_presign(private_key: &PrivateKey, withdrawals: &[QualifiedRequestId]) -> Msg {
+        let presign = BitcoinPreSignRequest {
+            request_package: vec![TxRequestIds {
+                deposits: Vec::new(),
+                withdrawals: withdrawals.to_vec(),
+            }],
+            fee_rate: 1.0,
+            last_fees: None,
+        };
+        SignerMessage {
+            bitcoin_chain_tip: BitcoinBlockHash::from([1; 32]),
+            payload: Payload::BitcoinPreSignRequest(presign),
+        }
+        .sign_ecdsa(private_key)
+    }
+
+    /// A distinct signed message of about 200 bytes.
+    fn small_message<R: rand::Rng>(rng: &mut R, private_key: &PrivateKey) -> Msg {
+        signed_presign(private_key, &[random_withdrawal_id(rng)])
+    }
+
+    /// A signed presign request that encodes to exactly `data_len` bytes.
+    fn signed_message_with_len<R>(rng: &mut R, private_key: &PrivateKey, data_len: usize) -> Msg
+    where
+        R: rand::Rng,
+    {
+        let withdrawal = random_withdrawal_id(rng);
+        let sign = |withdrawals: &[QualifiedRequestId]| {
+            let msg = signed_presign(private_key, withdrawals);
+            let len = proto::Signed::from(msg.clone()).encoded_len();
+            (msg, len)
+        };
+
+        // Each withdrawal adds at least one byte.
+        let mut withdrawals = Vec::new();
+        for _ in 0..data_len {
+            withdrawals.push(withdrawal.clone());
+            if sign(&withdrawals).1 > data_len {
+                withdrawals.pop();
+                break;
+            }
+        }
+
+        // A request ID of 1 << (7 * k) encodes in k more bytes than 1.
+        for index in 0..withdrawals.len() {
+            let missing = data_len - sign(&withdrawals).1;
+            if missing == 0 {
+                break;
+            }
+            withdrawals[index].request_id = 1 << (7 * missing.min(9));
+        }
+
+        let (msg, len) = sign(&withdrawals);
+        assert_eq!(len, data_len);
+        msg
+    }
+
+    /// A swarm admitting only `allowed`, for the test to drive by hand.
+    fn manual_swarm(
+        private_key: &PrivateKey,
+        allowed: &[PublicKey],
+        max_transmit_size: usize,
+    ) -> Swarm<SignerBehavior> {
+        let state = Arc::new(SignerState::default());
+        for public_key in allowed {
+            state.current_signer_set().add_signer(*public_key);
+        }
+        let swarm = SignerSwarmBuilder::new(private_key)
+            .enable_mdns(false)
+            .enable_kademlia(false)
+            .enable_autonat(false)
+            .enable_memory_transport(true)
+            .with_initial_bootstrap_delay(Duration::MAX)
+            .with_max_transmit_size(max_transmit_size)
+            .with_signer_state(state)
+            .build()
+            .unwrap();
+        let mut swarm = Arc::into_inner(swarm.swarm).unwrap().into_inner();
+        swarm.behaviour_mut().gossipsub.subscribe(&TOPIC).unwrap();
+        swarm
+    }
+
+    /// A signer on `addr` that runs the production event loop and admits only `allowed`.
+    fn start_signer(
+        private_key: PrivateKey,
+        allowed: &[PublicKey],
+        addr: Multiaddr,
+    ) -> (
+        impl Context + 'static,
+        tokio::task::JoinHandle<Result<(), SignerSwarmError>>,
+    ) {
+        let ctx = TestContext::builder()
+            .with_in_memory_storage()
+            .with_mocked_clients()
+            .with_private_key(private_key)
+            .build();
+        for public_key in allowed {
+            ctx.state().current_signer_set().add_signer(*public_key);
+        }
+        let mut swarm = SignerSwarmBuilder::new(&private_key)
+            .enable_mdns(false)
+            .enable_kademlia(false)
+            .enable_autonat(false)
+            .enable_memory_transport(true)
+            .with_initial_bootstrap_delay(Duration::MAX)
+            .add_listen_endpoint(addr)
+            .with_signer_state(ctx.state().clone())
+            .build()
+            .unwrap();
+        let task_ctx = ctx.clone();
+        let task = tokio::spawn(async move { swarm.start(&task_ctx).await });
+        (ctx, task)
+    }
+
+    async fn stop_signer(
+        ctx: &impl Context,
+        task: tokio::task::JoinHandle<Result<(), SignerSwarmError>>,
+    ) {
+        ctx.get_termination_handle().signal_shutdown();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("swarm did not stop")
+            .expect("swarm task panicked")
+            .expect("swarm failed");
+    }
+
+    /// Polls `swarm` until `stop` matches an event or `timeout` passes.
+    async fn poll_until<F>(
+        swarm: &mut Swarm<SignerBehavior>,
+        timeout: Duration,
+        mut stop: F,
+    ) -> Option<SwarmEvent<SignerBehaviorEvent>>
+    where
+        F: FnMut(&SwarmEvent<SignerBehaviorEvent>) -> bool,
+    {
+        let poll = async {
+            loop {
+                let event = swarm.select_next_some().await;
+                if stop(&event) {
+                    return event;
+                }
+            }
+        };
+        tokio::time::timeout(timeout, poll).await.ok()
+    }
+
+    /// Polls both swarms until `receiver` gets `want` or `timeout` passes, returning
+    /// what it got.
+    async fn receive_until(
+        sender: &mut Swarm<SignerBehavior>,
+        receiver: &mut Swarm<SignerBehavior>,
+        want: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Vec<Vec<u8>> {
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => return received,
+                _ = sender.select_next_some() => {}
+                event = receiver.select_next_some() => {
+                    let SwarmEvent::Behaviour(SignerBehaviorEvent::Gossipsub(
+                        gossipsub::Event::Message { message, .. },
+                    )) = event else {
+                        continue;
+                    };
+                    let done = want == Some(message.data.as_slice());
+                    received.push(message.data);
+                    if done {
+                        return received;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The relay constants cover real frames, and `InlineKeyOnly` drops only keyed messages.
+    #[test]
+    fn relayed_frames_stay_within_the_relay_overhead() {
+        let mut rng = get_rng();
+
+        let largest_presign = construct_large_signer_message(&mut rng).encoded_len();
+        more_asserts::assert_le!(largest_presign, GOSSIPSUB_MAX_RELAY_DATA_SIZE);
+
+        // Strict DER signatures are at most 72 bytes.
+        for signature_len in 0..=72 {
+            let source: PeerId = PublicKey::from_private_key(&PrivateKey::new(&mut rng)).into();
+            // Length varints are 3 bytes from 16 KiB up.
+            let mut data = vec![0; rng.gen_range(16_384..=GOSSIPSUB_MAX_TRANSMIT_SIZE)];
+            rng.fill_bytes(&mut data);
+            let mut signature = vec![0; signature_len];
+            rng.fill_bytes(&mut signature);
+            let raw = gossipsub::RawMessage {
+                source: Some(source),
+                data,
+                sequence_number: Some(rng.next_u64()),
+                topic: TOPIC.hash(),
+                signature: Some(signature),
+                key: None,
+                validated: false,
+            };
+
+            // A relayed message is one `Rpc { publish: [message] }` frame with a length prefix.
+            let message_len = raw.raw_protobuf_len();
+            let rpc_len = 1 + prost::encoding::encoded_len_varint(message_len as u64) + message_len;
+            let frame_len = prost::encoding::encoded_len_varint(rpc_len as u64) + rpc_len;
+            more_asserts::assert_le!(frame_len, raw.data.len() + GOSSIPSUB_RELAY_FRAME_OVERHEAD);
+
+            assert!(InlineKeyOnly.inbound_transform(raw.clone()).is_ok());
+            let mut key = vec![0; rng.gen_range(1..=60 * 1024)];
+            rng.fill_bytes(&mut key);
+            let padded = gossipsub::RawMessage { key: Some(key), ..raw };
+            assert!(InlineKeyOnly.inbound_transform(padded).is_err());
+        }
+    }
+
+    /// A signer relays verified messages up to the relay limit and only processes longer ones.
+    #[test_log::test(tokio::test)]
+    async fn signers_relay_only_messages_within_the_relay_limit() {
+        let mut rng = get_rng();
+        let origin_key = PrivateKey::new(&mut rng);
+        let relay_key = PrivateKey::new(&mut rng);
+        let receiver_key = PrivateKey::new(&mut rng);
+        let origin_public_key = PublicKey::from_private_key(&origin_key);
+        let relay_public_key = PublicKey::from_private_key(&relay_key);
+        let receiver_public_key = PublicKey::from_private_key(&receiver_key);
+
+        // The origin and the receiver connect only through the relay.
+        let relay_addr = Multiaddr::random_memory(&mut rng);
+        let allowed = [origin_public_key, receiver_public_key];
+        let (ctx, task) = start_signer(relay_key, &allowed, relay_addr.clone());
+        let mut origin = manual_swarm(
+            &origin_key,
+            &[relay_public_key],
+            GOSSIPSUB_MAX_TRANSMIT_SIZE,
+        );
+        let mut receiver = manual_swarm(
+            &receiver_key,
+            &[relay_public_key],
+            GOSSIPSUB_MAX_TRANSMIT_SIZE,
+        );
+        for swarm in [&mut origin, &mut receiver] {
+            let dial = DialOpts::unknown_peer_id().address(relay_addr.clone());
+            swarm.dial(dial.build()).unwrap();
+        }
+        // The relay grafts both peers into its mesh on a heartbeat.
+        receive_until(&mut origin, &mut receiver, None, Duration::from_secs(3)).await;
+
+        let mut signals = ctx.get_signal_receiver();
+        let at_limit =
+            signed_message_with_len(&mut rng, &origin_key, GOSSIPSUB_MAX_RELAY_DATA_SIZE);
+        let over_limit =
+            signed_message_with_len(&mut rng, &origin_key, GOSSIPSUB_MAX_RELAY_DATA_SIZE + 1);
+        let small = small_message(&mut rng, &origin_key);
+        let [at_limit_data, over_limit_data, small_data] = [&at_limit, &over_limit, &small]
+            .map(|msg| proto::Signed::from(msg.clone()).encode_to_vec());
+
+        let gossipsub = &mut origin.behaviour_mut().gossipsub;
+        gossipsub
+            .publish(TOPIC.hash(), at_limit_data.clone())
+            .unwrap();
+        let timeout = Duration::from_secs(5);
+        let want = Some(at_limit_data.as_slice());
+        let received = receive_until(&mut origin, &mut receiver, want, timeout).await;
+        assert_eq!(received, vec![at_limit_data]);
+
+        // Messages are handled in order, so a relayed `over_limit` would arrive before `small`.
+        let gossipsub = &mut origin.behaviour_mut().gossipsub;
+        gossipsub.publish(TOPIC.hash(), over_limit_data).unwrap();
+        gossipsub.publish(TOPIC.hash(), small_data.clone()).unwrap();
+        let want = Some(small_data.as_slice());
+        let received = receive_until(&mut origin, &mut receiver, want, timeout).await;
+        assert_eq!(received, vec![small_data]);
+
+        let mut processed = Vec::new();
+        while let Ok(signal) = signals.try_recv() {
+            if let SignerSignal::Event(SignerEvent::P2P(P2PEvent::MessageReceived(msg))) = signal {
+                processed.push(*msg);
+            }
+        }
+        assert_eq!(processed, vec![at_limit, over_limit, small]);
+
+        stop_signer(&ctx, task).await;
+    }
+
+    /// A signer disconnects a peer that stopped reading, and a new connection delivers again.
+    #[test_log::test(tokio::test)]
+    async fn signers_disconnect_peers_that_stop_reading() {
+        let mut rng = get_rng();
+        let sender_key = PrivateKey::new(&mut rng);
+        let receiver_key = PrivateKey::new(&mut rng);
+        let sender_public_key = PublicKey::from_private_key(&sender_key);
+        let receiver_public_key = PublicKey::from_private_key(&receiver_key);
+        let sender_peer_id: PeerId = sender_public_key.into();
+
+        let sender_addr = Multiaddr::random_memory(&mut rng);
+        let (ctx, task) = start_signer(sender_key, &[receiver_public_key], sender_addr.clone());
+        let mut network = P2PNetwork::new(&ctx);
+
+        // A frame over this limit makes the receiver drop its inbound stream.
+        let receiver_max_transmit_size = 16 * 1024;
+        let mut receiver = manual_swarm(
+            &receiver_key,
+            &[sender_public_key],
+            receiver_max_transmit_size,
+        );
+        let is_sender_subscribed = |event: &SwarmEvent<SignerBehaviorEvent>| {
+            matches!(
+                event,
+                SwarmEvent::Behaviour(SignerBehaviorEvent::Gossipsub(
+                    gossipsub::Event::Subscribed { peer_id, .. }
+                )) if *peer_id == sender_peer_id
+            )
+        };
+        let is_sender_closed = |event: &SwarmEvent<SignerBehaviorEvent>| {
+            matches!(
+                event,
+                SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. }
+                    if *peer_id == sender_peer_id
+            )
+        };
+        let dial = || {
+            DialOpts::unknown_peer_id()
+                .address(sender_addr.clone())
+                .build()
+        };
+
+        receiver.dial(dial()).unwrap();
+        let timeout = Duration::from_secs(5);
+        poll_until(&mut receiver, timeout, is_sender_subscribed)
+            .await
+            .expect("sender never subscribed");
+        // Let the sender see our subscription too.
+        poll_until(&mut receiver, Duration::from_secs(1), |_| false).await;
+
+        let too_large =
+            signed_message_with_len(&mut rng, &sender_key, 2 * receiver_max_transmit_size);
+        network.broadcast(too_large).await.unwrap();
+
+        // Each publish adds two signals and the bus holds 1024.
+        let max_published = 20_000;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut published = 0;
+        let mut published_bytes = 0;
+        let mut closed = false;
+        while !closed && published < max_published && tokio::time::Instant::now() < deadline {
+            for _ in 0..200 {
+                let msg = small_message(&mut rng, &sender_key);
+                published_bytes += proto::Signed::from(msg.clone()).encoded_len();
+                network.broadcast(msg).await.unwrap();
+                published += 1;
+            }
+            let poll = Duration::from_millis(50);
+            closed = poll_until(&mut receiver, poll, is_sender_closed)
+                .await
+                .is_some();
+        }
+        assert!(
+            closed,
+            "the sender kept the link after {published} messages of {published_bytes} bytes"
+        );
+        tracing::info!(
+            published,
+            published_bytes,
+            "the sender disconnected the receiver"
+        );
+
+        // Redial after the next heartbeat, which reports the old connection's failures.
+        poll_until(&mut receiver, Duration::from_millis(1500), |_| false).await;
+        receiver.dial(dial()).unwrap();
+        poll_until(&mut receiver, timeout, is_sender_subscribed)
+            .await
+            .expect("sender never subscribed again");
+        poll_until(&mut receiver, Duration::from_secs(1), |_| false).await;
+
+        let after = small_message(&mut rng, &sender_key);
+        let after_data = proto::Signed::from(after.clone()).encode_to_vec();
+        network.broadcast(after).await.unwrap();
+        let is_after = |event: &SwarmEvent<SignerBehaviorEvent>| {
+            matches!(
+                event,
+                SwarmEvent::Behaviour(SignerBehaviorEvent::Gossipsub(
+                    gossipsub::Event::Message { message, .. }
+                )) if message.data == after_data
+            )
+        };
+        poll_until(&mut receiver, timeout, is_after)
+            .await
+            .expect("the new connection did not deliver");
+
+        stop_signer(&ctx, task).await;
     }
 }

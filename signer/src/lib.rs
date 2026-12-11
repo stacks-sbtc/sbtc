@@ -264,7 +264,7 @@ pub const GOSSIPSUB_MAX_TRANSMIT_SIZE: usize = 65536;
 /// decoded. The stream reader reads up to 8 KiB at a time, so the buffer
 /// can hold the start of the next RPC too, and an RPC within 8 KiB of
 /// [`GOSSIPSUB_MAX_TRANSMIT_SIZE`] can be rejected. We keep everything
-/// that we send at least this many bytes below the limit.
+/// that we send or relay at least this many bytes below the limit.
 ///
 /// This is fixed upstream in
 /// <https://github.com/libp2p/rust-libp2p/pull/6695>, but the fix is not
@@ -275,6 +275,17 @@ pub const GOSSIPSUB_MAX_TRANSMIT_SIZE: usize = 65536;
 /// <https://github.com/libp2p/rust-libp2p/blob/f2244686b3ad217d6cb62e5703e6d7fa90e20d99/protocols/gossipsub/src/protocol.rs#L301-L307>
 /// <https://github.com/mxinden/asynchronous-codec/blob/c818a83906891caf8aadcae8f899727c2c8393a8/src/framed_read.rs#L161>
 pub const GOSSIPSUB_READ_BUFFER_SLACK: usize = 8 * 1024;
+
+/// Upper bound on the bytes gossipsub adds around relayed data. We measure 149.
+pub const GOSSIPSUB_RELAY_FRAME_OVERHEAD: usize = 256;
+
+pub const GOSSIPSUB_MAX_RELAY_DATA_SIZE: usize =
+    GOSSIPSUB_MAX_TRANSMIT_SIZE - GOSSIPSUB_READ_BUFFER_SLACK - GOSSIPSUB_RELAY_FRAME_OVERHEAD;
+
+const _: () = assert!(
+    GOSSIPSUB_READ_BUFFER_SLACK + GOSSIPSUB_RELAY_FRAME_OVERHEAD < GOSSIPSUB_MAX_TRANSMIT_SIZE,
+    "no relayed message would fit in a frame that receivers accept"
+);
 
 /// The `max_control_message_size` configured on our libp2p-gossipsub
 /// behaviour. This is the value passed to
