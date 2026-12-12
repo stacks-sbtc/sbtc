@@ -244,6 +244,19 @@ impl BitcoinInteract for TestHarness {
         }))
     }
 
+    async fn find_confirmed_utxos(
+        &self,
+        outpoints: &[OutPoint],
+    ) -> Result<std::collections::BTreeSet<OutPoint>, Error> {
+        let mut confirmed = std::collections::BTreeSet::new();
+        for outpoint in outpoints {
+            if self.get_utxo_info(outpoint).await?.is_some() {
+                confirmed.insert(*outpoint);
+            }
+        }
+        Ok(confirmed)
+    }
+
     async fn get_tx(&self, txid: &bitcoin::Txid) -> Result<Option<GetTxResponse>, Error> {
         Ok(self.deposits.get(txid).cloned().map(|(resp, _)| resp))
     }
