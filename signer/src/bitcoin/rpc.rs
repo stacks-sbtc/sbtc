@@ -1,6 +1,6 @@
 //! Contains client wrappers for bitcoin core and electrum.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -650,14 +650,15 @@ impl BitcoinCoreClient {
         }
     }
 
-    /// Return the given outpoints that are confirmed and unspent, with one
-    /// batched `gettxout` call per [`GETTXOUT_BATCH_SIZE`] outpoints.
+    /// Return the given outpoints that are confirmed and unspent, with their
+    /// confirmations, using one batched `gettxout` call per
+    /// [`GETTXOUT_BATCH_SIZE`] outpoints.
     pub fn find_confirmed_utxos(
         &self,
         outpoints: &[OutPoint],
-    ) -> Result<BTreeSet<OutPoint>, Error> {
+    ) -> Result<BTreeMap<OutPoint, u32>, Error> {
         let client = self.inner.get_jsonrpc_client();
-        let mut confirmed = BTreeSet::new();
+        let mut confirmed = BTreeMap::new();
 
         for chunk in outpoints.chunks(GETTXOUT_BATCH_SIZE) {
             let params = chunk
@@ -682,8 +683,8 @@ impl BitcoinCoreClient {
                     return Err(Error::BitcoinCoreGetTxOut(error, *outpoint, false));
                 };
                 match response.result::<Option<GetTxOutResult>>() {
-                    Ok(Some(_)) => {
-                        confirmed.insert(*outpoint);
+                    Ok(Some(txout)) => {
+                        confirmed.insert(*outpoint, txout.confirmations);
                     }
                     Ok(None) | Err(JsonRpcError::Rpc(RpcError { code: -5, .. })) => {}
                     Err(error) => {
@@ -776,7 +777,7 @@ impl BitcoinInteract for BitcoinCoreClient {
     async fn find_confirmed_utxos(
         &self,
         outpoints: &[OutPoint],
-    ) -> Result<BTreeSet<OutPoint>, Error> {
+    ) -> Result<BTreeMap<OutPoint, u32>, Error> {
         self.find_confirmed_utxos(outpoints)
     }
 

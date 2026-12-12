@@ -14,7 +14,7 @@
 //! - Example when trying to get a block that doesn't exist:
 //!   JsonRpc(Rpc(RpcError { code: -5, message: "Block not found", data: None }))
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use bitcoin::BlockHash;
 use bitcoin::OutPoint;
@@ -78,7 +78,7 @@ impl BitcoinInteract for ApiFallbackClient<BitcoinCoreClient> {
     async fn find_confirmed_utxos(
         &self,
         outpoints: &[OutPoint],
-    ) -> Result<BTreeSet<OutPoint>, Error> {
+    ) -> Result<BTreeMap<OutPoint, u32>, Error> {
         self.exec(|client, _| BitcoinInteract::find_confirmed_utxos(client, outpoints))
             .await
     }
