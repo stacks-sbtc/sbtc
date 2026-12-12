@@ -252,8 +252,9 @@ impl<C: Context, B> BlockObserver<C, B> {
     /// Fetch deposit requests from Emily and store the ones that pass
     /// validation into the database.
     ///
-    /// Requests already stored within the context window are skipped. Of
-    /// the rest, we validate the [`MAX_DEPOSIT_VALIDATIONS_PER_BLOCK`]
+    /// Requests already stored within the context window are skipped, and
+    /// so are requests without a confirmed unspent output in that window.
+    /// Of the rest, we validate the [`MAX_DEPOSIT_VALIDATIONS_PER_BLOCK`]
     /// with the lowest [`deposit_request_rank`] at the given chain tip.
     #[tracing::instrument(skip_all)]
     async fn load_latest_deposit_requests(&self, chain_tip: &BitcoinBlockRef) -> Result<(), Error> {
@@ -270,6 +271,22 @@ impl<C: Context, B> BlockObserver<C, B> {
             .into_iter()
             .filter(|request| !known.contains(&request.outpoint))
             .collect();
+
+        // Fake requests are free to register, and outputs older than the
+        // context window can't be swept, so neither may take a slot. A
+        // batched lookup drops both cheaply.
+        let outpoints: Vec<OutPoint> = selected.iter().map(|request| request.outpoint).collect();
+        let confirmed = self
+            .context
+            .get_bitcoin_client()
+            .find_confirmed_utxos(&outpoints)
+            .await?;
+        let max_confirmations = u32::from(context_window);
+        selected.retain(|request| {
+            confirmed
+                .get(&request.outpoint)
+                .is_some_and(|confirmations| *confirmations <= max_confirmations)
+        });
 
         // Sort the deposit requests pseudorandomly.
         selected.sort_by_cached_key(|request| {
@@ -981,6 +998,10 @@ mod tests {
     use fake::Fake as _;
     use model::BitcoinTxId;
     use model::ScriptPubKey;
+    use rand::Rng as _;
+    use rand::rngs::StdRng;
+    use rand::seq::SliceRandom as _;
+    use stacks_common::types::chainstate::StacksAddress;
 
     use crate::bitcoin::rpc::GetTxResponse;
     use crate::context::SignerSignal;
@@ -1558,62 +1579,284 @@ mod tests {
         assert_eq!(stored_outpoints(&storage).await, all);
     }
 
-    /// A deposit listed behind more never-confirming requests than one
-    /// block validates is still validated within a few blocks.
-    #[tokio::test]
-    async fn deposits_behind_unconfirmed_requests_get_validated() {
-        let mut rng = get_rng();
-        let mut test_harness = TestHarness::generate(&mut rng, 20, 0..5);
-        let deposit_block = test_harness.bitcoin_blocks()[5].block_hash;
+    /// A real deposit transaction in the simulation below.
+    struct SimDeposit {
+        tx: Transaction,
+        requests: Vec<CreateDepositRequest>,
+        listed_at: usize,
+        confirmed_at: usize,
+        block_hash: BlockHash,
+    }
 
-        let setup = sbtc::testing::deposits::tx_setup(150, 32_000, &[500_000]);
-        let deposit = CreateDepositRequest {
-            outpoint: OutPoint::new(setup.tx.compute_txid(), 0),
-            deposit_script: setup.deposits[0].deposit_script(),
-            reclaim_script: setup.reclaims[0].reclaim_script(),
-            recipient: None,
-            max_fee: None,
+    /// A deposit transaction with `outputs` outputs, built from `rng` so
+    /// that a seed replays it.
+    fn seeded_deposit_tx(
+        rng: &mut impl rand::Rng,
+        outputs: u32,
+    ) -> (Transaction, Vec<CreateDepositRequest>) {
+        let key: PublicKey = fake::Faker.fake_with_rng(rng);
+        let deposit = sbtc::deposits::DepositScriptInputs {
+            signers_public_key: (&key).into(),
+            recipient: StacksAddress::burn_address(false).into(),
+            max_fee: 32_000,
         };
-        let response = GetTxResponse {
-            tx: setup.tx.clone(),
-            block_hash: Some(deposit_block),
-            confirmations: None,
-            block_time: None,
+        let reclaim = sbtc::deposits::ReclaimScriptInputs::try_new(150, ScriptBuf::new()).unwrap();
+        let script_pubkey =
+            sbtc::deposits::to_script_pubkey(deposit.deposit_script(), reclaim.reclaim_script());
+        let output = TxOut {
+            value: Amount::from_sat(500_000),
+            script_pubkey,
         };
-        test_harness.add_deposit(deposit.outpoint.txid, response);
+        let tx = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: Vec::new(),
+            output: vec![output; outputs as usize],
+        };
+        let txid = tx.compute_txid();
+        let requests = (0..outputs)
+            .map(|vout| CreateDepositRequest {
+                outpoint: OutPoint::new(txid, vout),
+                deposit_script: deposit.deposit_script(),
+                reclaim_script: reclaim.reclaim_script(),
+                recipient: None,
+                max_fee: None,
+            })
+            .collect();
+        (tx, requests)
+    }
 
-        // bitcoin-core knows none of these transactions.
-        let mut requests: Vec<_> = std::iter::repeat_with(|| {
-            let txid: BitcoinTxId = fake::Faker.fake_with_rng(&mut rng);
-            CreateDepositRequest {
-                outpoint: OutPoint::new(txid.into(), 0),
-                ..deposit.clone()
+    /// A request for a transaction that bitcoin-core has never seen.
+    fn fake_request(
+        rng: &mut impl rand::Rng,
+        template: &CreateDepositRequest,
+    ) -> CreateDepositRequest {
+        let txid: BitcoinTxId = fake::Faker.fake_with_rng(rng);
+        CreateDepositRequest {
+            outpoint: OutPoint::new(txid.into(), 0),
+            ..template.clone()
+        }
+    }
+
+    /// Up to `count` fake requests that rank ahead of every request in
+    /// `real` at `chain_tip`, ground from at most 100,000 tries.
+    fn ground_fakes(
+        rng: &mut impl rand::Rng,
+        template: &CreateDepositRequest,
+        real: &[CreateDepositRequest],
+        chain_tip: &BitcoinBlockHash,
+        count: usize,
+    ) -> Vec<CreateDepositRequest> {
+        let first_real = real
+            .iter()
+            .map(|request| deposit_request_rank(&request.outpoint, chain_tip))
+            .min();
+        std::iter::repeat_with(|| fake_request(rng, template))
+            .take(100_000)
+            .filter(|fake| {
+                first_real
+                    .is_none_or(|first| deposit_request_rank(&fake.outpoint, chain_tip) < first)
+            })
+            .take(count)
+            .collect()
+    }
+
+    /// The real requests Emily lists at `step`.
+    fn listed_requests(deposits: &[SimDeposit], step: usize) -> Vec<CreateDepositRequest> {
+        deposits
+            .iter()
+            .filter(|deposit| deposit.listed_at <= step)
+            .flat_map(|deposit| deposit.requests.iter().cloned())
+            .collect()
+    }
+
+    /// The harness chain with each deposit transaction confirmed or in the
+    /// mempool at `step`, and Emily listing `emily`.
+    fn harness_at(
+        base: &TestHarness,
+        deposits: &[SimDeposit],
+        step: usize,
+        emily: &[CreateDepositRequest],
+    ) -> TestHarness {
+        let mut harness = base.clone();
+        for deposit in deposits {
+            let response = GetTxResponse {
+                tx: deposit.tx.clone(),
+                block_hash: (deposit.confirmed_at <= step).then_some(deposit.block_hash),
+                confirmations: None,
+                block_time: None,
+            };
+            harness.add_deposit(deposit.tx.compute_txid(), response);
+        }
+        harness.add_pending_deposits(emily);
+        harness
+    }
+
+    /// Fresh fakes the attacker grinds for each new chain tip.
+    const GROUND_FAKES: usize = MAX_DEPOSIT_VALIDATIONS_PER_BLOCK * 3 / 2;
+
+    /// An observer run with fake Emily requests next to a reference run
+    /// without them, over the same chain tips.
+    struct Simulation {
+        rng: StdRng,
+        base: TestHarness,
+        deposits: Vec<SimDeposit>,
+        template: CreateDepositRequest,
+        fakes: Vec<CreateDepositRequest>,
+        attacked: storage::memory::SharedStore,
+        reference: storage::memory::SharedStore,
+    }
+
+    impl Simulation {
+        /// Emily's list for the attacked run, newest first, after the
+        /// attacker grinds fakes for `chain_tip`.
+        fn attacked_list(
+            &mut self,
+            step: usize,
+            chain_tip: &BitcoinBlockHash,
+        ) -> Vec<CreateDepositRequest> {
+            let real = listed_requests(&self.deposits, step);
+            let template = &self.template;
+            let ground = ground_fakes(&mut self.rng, template, &real, chain_tip, GROUND_FAKES);
+            self.fakes.extend(ground);
+            self.fakes.iter().rev().chain(&real).cloned().collect()
+        }
+
+        /// One block in both runs, which must then store the same
+        /// confirmed deposits and nothing else.
+        async fn block(&mut self, step: usize) {
+            let chain_tip: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut self.rng);
+            let attacked_list = self.attacked_list(step, &chain_tip.block_hash);
+            let real = listed_requests(&self.deposits, step);
+            for (list, store) in [(&attacked_list, &self.attacked), (&real, &self.reference)] {
+                let harness = harness_at(&self.base, &self.deposits, step, list);
+                let block_observer = observer_on_harness_chain(&harness, store).await;
+                block_observer
+                    .load_latest_deposit_requests(&chain_tip)
+                    .await
+                    .unwrap();
             }
-        })
-        .take(2 * MAX_DEPOSIT_VALIDATIONS_PER_BLOCK)
-        .collect();
-        requests.push(deposit.clone());
-        test_harness.add_pending_deposits(&requests);
 
-        let storage = storage::memory::Store::new_shared();
-        let block_observer = observer_on_harness_chain(&test_harness, &storage).await;
-
-        // Each new chain tip ranks the deposit among the first 100 of
-        // 201 with probability 100/201, so 40 blocks miss it with
-        // probability below 1e-11.
-        let mut blocks = 0;
-        while !stored_outpoints(&storage).await.contains(&deposit.outpoint) {
-            assert!(
-                blocks < 40,
-                "the deposit was not validated in {blocks} blocks"
+            let stored = stored_outpoints(&self.attacked).await;
+            assert_eq!(
+                stored,
+                stored_outpoints(&self.reference).await,
+                "step {step}"
             );
-            let chain_tip: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut rng);
+            for outpoint in &stored {
+                let txid = outpoint.txid;
+                let deposit = self.deposits.iter().find(|d| d.tx.compute_txid() == txid);
+                assert!(
+                    deposit.is_some_and(|d| d.confirmed_at <= step),
+                    "step {step}"
+                );
+            }
+        }
+
+        /// One block of the attacked run with bitcoin-core down, which must
+        /// cost one failed batched lookup and surface as an error.
+        async fn outage_block(&mut self, step: usize) {
+            let chain_tip: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut self.rng);
+            let list = self.attacked_list(step, &chain_tip.block_hash);
+            let harness = harness_at(&self.base, &self.deposits, step, &list);
+            let ctx = TestContext::builder()
+                .with_storage(self.attacked.clone())
+                .with_stacks_client(harness.clone())
+                .with_emily_client(harness)
+                .with_mocked_bitcoin_client()
+                .build();
+            ctx.with_bitcoin_client(|client| {
+                client
+                    .expect_find_confirmed_utxos()
+                    .times(1)
+                    .returning(|_| {
+                        let error = bitcoincore_rpc::Error::ReturnedError("down".into());
+                        Box::pin(std::future::ready(Err(Error::BitcoinCoreRpc(error))))
+                    });
+            })
+            .await;
+
+            let before = stored_outpoints(&self.attacked).await;
+            let block_observer = BlockObserver {
+                context: ctx,
+                bitcoin_block_source: (),
+            };
             block_observer
                 .load_latest_deposit_requests(&chain_tip)
                 .await
-                .unwrap();
-            blocks += 1;
+                .unwrap_err();
+            assert_eq!(
+                stored_outpoints(&self.attacked).await,
+                before,
+                "step {step}"
+            );
         }
+    }
+
+    /// Seeded simulation of free fake Emily requests, a standing pool plus
+    /// fakes ground to rank first at each chain tip. They must not change
+    /// which deposits get stored, and every deposit is stored once a
+    /// bitcoin-core outage ends.
+    #[tokio::test]
+    async fn fake_requests_do_not_delay_confirmed_deposits() {
+        const STEPS: usize = 8;
+        const OUTAGE_STEPS: usize = 2;
+        const POOL_FAKES: usize = 2_000;
+
+        let mut rng = get_rng();
+        let base = TestHarness::generate(&mut rng, 20, 0..5);
+        let blocks = base.bitcoin_blocks().to_vec();
+
+        // 240 real requests, so the cap binds among them. A transaction
+        // can confirm before Emily lists it, or wait in the mempool.
+        let deposits: Vec<SimDeposit> = (0..6)
+            .map(|_| {
+                let (tx, requests) = seeded_deposit_tx(&mut rng, 40);
+                SimDeposit {
+                    tx,
+                    requests,
+                    listed_at: rng.gen_range(0..STEPS),
+                    confirmed_at: rng.gen_range(0..STEPS),
+                    block_hash: blocks.choose(&mut rng).unwrap().block_hash,
+                }
+            })
+            .collect();
+        let all_real: BTreeSet<OutPoint> = listed_requests(&deposits, STEPS)
+            .iter()
+            .map(|request| request.outpoint)
+            .collect();
+
+        let template = deposits[0].requests[0].clone();
+        let fakes = std::iter::repeat_with(|| fake_request(&mut rng, &template))
+            .take(POOL_FAKES)
+            .collect();
+        let mut sim = Simulation {
+            rng,
+            base,
+            deposits,
+            template,
+            fakes,
+            attacked: storage::memory::Store::new_shared(),
+            reference: storage::memory::Store::new_shared(),
+        };
+
+        for step in 0..STEPS {
+            sim.block(step).await;
+        }
+        for step in STEPS..STEPS + OUTAGE_STEPS {
+            sim.outage_block(step).await;
+        }
+
+        // Every deposit is listed and confirmed by now, so each block
+        // stores up to the cap of the rest.
+        let stored = stored_outpoints(&sim.attacked).await;
+        let heal_steps =
+            (all_real.len() - stored.len()).div_ceil(MAX_DEPOSIT_VALIDATIONS_PER_BLOCK);
+        let start = STEPS + OUTAGE_STEPS;
+        for step in start..start + heal_steps {
+            sim.block(step).await;
+        }
+        assert_eq!(stored_outpoints(&sim.attacked).await, all_real);
     }
 
     /// Signers at the same chain tip validate the same Emily requests,
@@ -1677,6 +1920,64 @@ mod tests {
         assert_eq!(selections[0].len(), MAX_DEPOSIT_VALIDATIONS_PER_BLOCK);
         assert_eq!(selections[0], selections[1]);
         assert_ne!(selections[0], selections[2]);
+    }
+
+    /// Deposits confirmed before the context window, which signers can't
+    /// sweep, take no slot, while one in the window's oldest block does.
+    #[tokio::test]
+    async fn deposits_older_than_the_context_window_take_no_slot() {
+        const CONTEXT_WINDOW: u16 = 5;
+        let mut rng = get_rng();
+        let mut test_harness = TestHarness::generate(&mut rng, 20, 0..5);
+        let blocks = test_harness.bitcoin_blocks().to_vec();
+        // The harness chain is linear, so this block has `depth` confirmations.
+        let block_at_depth = |depth: u16| blocks[blocks.len() - usize::from(depth)].block_hash;
+
+        let (old_tx, old) = seeded_deposit_tx(&mut rng, 150);
+        let (edge_tx, edge) = seeded_deposit_tx(&mut rng, 1);
+        for (tx, depth) in [(old_tx, CONTEXT_WINDOW + 1), (edge_tx, CONTEXT_WINDOW)] {
+            let response = GetTxResponse {
+                tx: tx.clone(),
+                block_hash: Some(block_at_depth(depth)),
+                confirmations: None,
+                block_time: None,
+            };
+            test_harness.add_deposit(tx.compute_txid(), response);
+        }
+        test_harness.add_pending_deposits(&old);
+        test_harness.add_pending_deposits(&edge);
+
+        let storage = storage::memory::Store::new_shared();
+        let ctx = TestContext::builder()
+            .with_storage(storage.clone())
+            .with_stacks_client(test_harness.clone())
+            .with_emily_client(test_harness.clone())
+            .with_bitcoin_client(test_harness.clone())
+            .modify_settings(|settings| {
+                settings.signer.sbtc_bitcoin_start_height = test_harness.min_block_height();
+                settings.signer.context_window = CONTEXT_WINDOW;
+            })
+            .build();
+        let block_observer = BlockObserver {
+            context: ctx,
+            bitcoin_block_source: (),
+        };
+        let chain_tip = blocks.last().unwrap();
+        block_observer
+            .process_bitcoin_chain_tip(chain_tip.block_hash)
+            .await
+            .unwrap();
+        let chain_tip = BitcoinBlockRef {
+            block_hash: chain_tip.block_hash.into(),
+            block_height: chain_tip.height,
+        };
+        block_observer
+            .load_latest_deposit_requests(&chain_tip)
+            .await
+            .unwrap();
+
+        let expected = BTreeSet::from([edge[0].outpoint]);
+        assert_eq!(stored_outpoints(&storage).await, expected);
     }
 
     /// An observer over the bitcoin chain of `test_harness`, which it

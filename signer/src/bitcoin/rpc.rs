@@ -1,5 +1,6 @@
 //! Contains client wrappers for bitcoin core and electrum.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +32,9 @@ use crate::error::Error;
 use crate::storage::model::BitcoinBlockHeight;
 
 use super::GetTransactionFeeResult;
+
+/// The most `gettxout` calls in one JSON-RPC batch, about 130 KB of request.
+const GETTXOUT_BATCH_SIZE: usize = 1_000;
 
 /// A slimmed down type representing a response from bitcoin-core's
 /// getrawtransaction RPC.
@@ -646,6 +650,54 @@ impl BitcoinCoreClient {
         }
     }
 
+    /// Return the given outpoints that are confirmed and unspent, with their
+    /// confirmations, using one batched `gettxout` call per
+    /// [`GETTXOUT_BATCH_SIZE`] outpoints.
+    pub fn find_confirmed_utxos(
+        &self,
+        outpoints: &[OutPoint],
+    ) -> Result<BTreeMap<OutPoint, u32>, Error> {
+        let client = self.inner.get_jsonrpc_client();
+        let mut confirmed = BTreeMap::new();
+
+        for chunk in outpoints.chunks(GETTXOUT_BATCH_SIZE) {
+            let params = chunk
+                .iter()
+                .map(|outpoint| {
+                    serde_json::value::to_raw_value(&(outpoint.txid, outpoint.vout, false))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| Error::BitcoinCoreRpc(BtcRpcError::Json(error)))?;
+            let requests: Vec<_> = params
+                .iter()
+                .map(|params| client.build_request("gettxout", Some(params)))
+                .collect();
+            // Responses come back in request order, matched by id.
+            let responses = client
+                .send_batch(&requests)
+                .map_err(|error| Error::BitcoinCoreRpc(BtcRpcError::JsonRpc(error)))?;
+
+            for (outpoint, response) in chunk.iter().zip(responses) {
+                let Some(response) = response else {
+                    let error = BtcRpcError::ReturnedError("missing batch response".to_string());
+                    return Err(Error::BitcoinCoreGetTxOut(error, *outpoint, false));
+                };
+                match response.result::<Option<GetTxOutResult>>() {
+                    Ok(Some(txout)) => {
+                        confirmed.insert(*outpoint, txout.confirmations);
+                    }
+                    Ok(None) | Err(JsonRpcError::Rpc(RpcError { code: -5, .. })) => {}
+                    Err(error) => {
+                        let error = BtcRpcError::JsonRpc(error);
+                        return Err(Error::BitcoinCoreGetTxOut(error, *outpoint, false));
+                    }
+                }
+            }
+        }
+
+        Ok(confirmed)
+    }
+
     /// Estimates the approximate fee in sats per vbyte needed for a
     /// transaction to be confirmed within `num_blocks`.
     ///
@@ -720,6 +772,13 @@ impl BitcoinCoreClient {
 impl BitcoinInteract for BitcoinCoreClient {
     async fn get_utxo_info(&self, outpoint: &OutPoint) -> Result<Option<OutPointSummary>, Error> {
         self.get_utxo_info(outpoint)
+    }
+
+    async fn find_confirmed_utxos(
+        &self,
+        outpoints: &[OutPoint],
+    ) -> Result<BTreeMap<OutPoint, u32>, Error> {
+        self.find_confirmed_utxos(outpoints)
     }
 
     async fn broadcast_transaction(&self, tx: &Transaction) -> Result<(), Error> {

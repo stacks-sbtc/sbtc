@@ -677,3 +677,60 @@ async fn get_utxo_info_confirmed_unspent_mempool_only_and_spent() {
     assert_eq!(coinbase_utxo.block_hash, block_hash);
     assert!(coinbase_utxo.is_coinbase);
 }
+
+/// [`BitcoinCoreClient::find_confirmed_utxos`] finds exactly the outputs
+/// that [`BitcoinCoreClient::get_utxo_info`] finds, with the confirmations
+/// `gettxout` reports for each, across batches.
+#[tokio::test]
+async fn find_confirmed_utxos_matches_get_utxo_info() {
+    use fake::Fake as _;
+
+    let stack = TestContainersBuilder::start_bitcoin().await;
+    let bitcoin = stack.bitcoin().await;
+    let faucet = &bitcoin.get_faucet();
+    let client = bitcoin.get_client();
+    let mut rng = get_rng();
+
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = [SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        is_deposit: true,
+    }];
+    let mut setup = TestSweepSetup2::new_setup(signers, client.clone(), faucet, &amounts);
+    let spent = setup.deposits[0].0.outpoint;
+    let confirmed = faucet.send_to(20_000, &Recipient::new(AddressType::P2wpkh).address);
+    faucet.generate_block();
+    setup.broadcast_sweep_tx();
+    let swept_to = bitcoin::OutPoint::new(setup.broadcast_info.as_ref().unwrap().txid, 0);
+    faucet.generate_blocks(3);
+    let mempool_only = faucet.send_to(20_000, &Recipient::new(AddressType::P2tr).address);
+
+    // Unknown outpoints around the real ones, which land in three batches.
+    let mut outpoints: Vec<bitcoin::OutPoint> = std::iter::repeat_with(|| {
+        let txid: signer::storage::model::BitcoinTxId = fake::Faker.fake_with_rng(&mut rng);
+        bitcoin::OutPoint::new(txid.into(), 0)
+    })
+    .take(2_500)
+    .collect();
+    outpoints.insert(10, spent);
+    outpoints.insert(999, mempool_only);
+    outpoints.insert(1_200, bitcoin::OutPoint::new(confirmed.txid, 99));
+    outpoints.insert(1_500, swept_to);
+    outpoints.insert(2_200, confirmed);
+
+    let expected: std::collections::BTreeMap<_, _> = outpoints
+        .iter()
+        .filter(|outpoint| client.get_utxo_info(outpoint).unwrap().is_some())
+        .map(|outpoint| {
+            let txout = client.get_tx_out(outpoint, false).unwrap().unwrap();
+            (*outpoint, txout.confirmations)
+        })
+        .collect();
+    let found = client.find_confirmed_utxos(&outpoints).unwrap();
+
+    assert_eq!(found, expected);
+    assert_eq!(found.get(&swept_to), Some(&3));
+    assert_eq!(found.get(&confirmed), Some(&4));
+    assert_eq!(found.len(), 2);
+}

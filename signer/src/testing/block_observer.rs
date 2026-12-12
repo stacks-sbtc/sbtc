@@ -244,6 +244,30 @@ impl BitcoinInteract for TestHarness {
         }))
     }
 
+    async fn find_confirmed_utxos(
+        &self,
+        outpoints: &[OutPoint],
+    ) -> Result<std::collections::BTreeMap<OutPoint, u32>, Error> {
+        // Confirmations count from the highest block, as bitcoin-core does.
+        let tip_height = self.bitcoin_blocks.iter().map(|block| block.height).max();
+        let mut confirmed = std::collections::BTreeMap::new();
+        for outpoint in outpoints {
+            let Some(summary) = self.get_utxo_info(outpoint).await? else {
+                continue;
+            };
+            let block = self
+                .bitcoin_blocks
+                .iter()
+                .find(|b| b.block_hash == summary.block_hash);
+            let depth = block
+                .zip(tip_height)
+                .and_then(|(block, tip)| tip.checked_sub(*block.height))
+                .ok_or(Error::BitcoinCoreUnknownBlockHeader(summary.block_hash))?;
+            confirmed.insert(*outpoint, u32::try_from(depth + 1).unwrap());
+        }
+        Ok(confirmed)
+    }
+
     async fn get_tx(&self, txid: &bitcoin::Txid) -> Result<Option<GetTxResponse>, Error> {
         Ok(self.deposits.get(txid).cloned().map(|(resp, _)| resp))
     }

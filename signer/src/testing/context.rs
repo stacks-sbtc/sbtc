@@ -367,6 +367,17 @@ impl BitcoinInteract for WrappedMockBitcoinInteract {
         self.inner.lock().await.get_utxo_info(outpoint).await
     }
 
+    async fn find_confirmed_utxos(
+        &self,
+        outpoints: &[OutPoint],
+    ) -> Result<std::collections::BTreeMap<OutPoint, u32>, Error> {
+        self.inner
+            .lock()
+            .await
+            .find_confirmed_utxos(outpoints)
+            .await
+    }
+
     async fn get_tx_info(
         &self,
         txid: &bitcoin::Txid,

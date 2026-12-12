@@ -1,5 +1,6 @@
 //! Contains functionality for interacting with the Bitcoin blockchain
 
+use std::collections::BTreeMap;
 use std::future::Future;
 
 use bitcoin::BlockHash;
@@ -72,6 +73,14 @@ pub trait BitcoinInteract: Sync + Send {
         &self,
         outpoint: &OutPoint,
     ) -> impl Future<Output = Result<Option<OutPointSummary>, Error>> + Send;
+
+    /// Return the given outpoints that [`Self::get_utxo_info`] would find,
+    /// with their confirmations, using a few batched calls instead of one
+    /// call per outpoint.
+    fn find_confirmed_utxos(
+        &self,
+        outpoints: &[OutPoint],
+    ) -> impl Future<Output = Result<BTreeMap<OutPoint, u32>, Error>> + Send;
 
     /// Get a transaction with additional information about it.
     fn get_tx_info(
