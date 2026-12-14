@@ -215,6 +215,20 @@ impl BitcoinPreSignRequest {
             return Err(Error::NoStacksChainTip);
         };
 
+        // Withdrawal reports walk the chain back to the request, so reject
+        // unknown and expired withdrawals before building any report.
+        let withdrawal_ids = self.request_package.iter().flat_map(|r| &r.withdrawals);
+        for qualified_id in withdrawal_ids {
+            let height_fut = db.get_withdrawal_request_bitcoin_height(qualified_id);
+            let Some(height) = height_fut.await? else {
+                return Err(WithdrawalValidationResult::Unknown.into_error(btc_ctx));
+            };
+            let request_age = *btc_ctx.chain_tip_height.saturating_sub(height);
+            if request_age > WITHDRAWAL_BLOCKS_EXPIRY {
+                return Err(WithdrawalValidationResult::RequestExpired.into_error(btc_ctx));
+            }
+        }
+
         for requests in &self.request_package {
             // Fetch all deposit reports and votes
             for outpoint in &requests.deposits {
