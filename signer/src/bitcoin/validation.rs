@@ -8,6 +8,7 @@ use bitcoin::OutPoint;
 use bitcoin::ScriptBuf;
 use bitcoin::XOnlyPublicKey;
 use bitcoin::relative::LockTime;
+use bitvec::array::BitArray;
 
 use crate::BITCOIN_FEE_RATE_RANGE;
 use crate::DEPOSIT_DUST_LIMIT;
@@ -40,6 +41,7 @@ use crate::storage::model::TaprootScriptHash;
 use sbtc::SignerKeySet;
 
 use super::utxo::DepositRequest;
+use super::utxo::InputSigners;
 use super::utxo::RequestRef;
 use super::utxo::Requests;
 use super::utxo::SignatureHash;
@@ -333,11 +335,16 @@ impl BitcoinPreSignRequest {
             assess_mempool_sweep_transaction_fees(&bitcoin_client, &signer_utxo).await?;
 
         let output_key_set = btc_ctx.signer_set.output_key_set();
+        let op_return_version = ctx
+            .config()
+            .signer
+            .op_return_version(btc_ctx.chain_tip_height);
         let mut signer_state = SignerBtcState {
             fee_rate: self.fee_rate,
             utxo: signer_utxo,
             output_key_set,
             last_fees,
+            op_return_version,
             magic_bytes: *b"T3",
         };
         let mut outputs = Vec::new();
@@ -682,6 +689,8 @@ pub enum InputValidationResult {
     NoVote,
     /// The signer has rejected the deposit request.
     RejectedRequest,
+    /// The recipient's contract name is too long for Stacks 4.1.
+    RecipientContractNameTooLong,
     /// The signer does not have a record of the deposit request in their
     /// database.
     Unknown,
@@ -870,6 +879,8 @@ pub enum DepositRequestSigningData {
         signers_public_key: XOnlyPublicKey,
         /// The status of the DKG shares associated with the aggregate key.
         dkg_shares_status: Option<DkgSharesStatus>,
+        /// The Stacks principal in the deposit script.
+        recipient: StacksPrincipal,
     },
     /// A deposit locked by independent signatures over a `multi_a` script.
     V2 {
@@ -878,6 +889,15 @@ pub enum DepositRequestSigningData {
         /// The Stacks principal committed to by the deposit script.
         recipient: StacksPrincipal,
     },
+}
+
+impl DepositRequestSigningData {
+    /// The Stacks principal that receives the minted sBTC.
+    fn recipient(&self) -> &StacksPrincipal {
+        match self {
+            Self::V1 { recipient, .. } | Self::V2 { recipient, .. } => recipient,
+        }
+    }
 }
 
 impl DepositRequestReport {
@@ -938,7 +958,7 @@ impl DepositRequestReport {
             }
         }
 
-        let Some(assessed_fee) = tx.assess_input_fee(&self.outpoint, tx_fee) else {
+        let Ok(assessed_fee) = tx.assess_input_fee(&self.outpoint, tx_fee) else {
             return InputValidationResult::Unknown;
         };
 
@@ -948,6 +968,10 @@ impl DepositRequestReport {
 
         if self.amount.saturating_sub(assessed_fee.to_sat()) < DEPOSIT_DUST_LIMIT {
             return InputValidationResult::MintAmountBelowDustLimit;
+        }
+
+        if !sbtc::deposits::has_supported_contract_name(self.signing_data.recipient()) {
+            return InputValidationResult::RecipientContractNameTooLong;
         }
 
         // Let's check whether we rejected this deposit.
@@ -1009,6 +1033,12 @@ impl DepositRequestReport {
             reclaim_script_hash: self.reclaim_script_hash.clone(),
             signers_public_key,
             signer_bitmap: votes.into(),
+            // Unused, since the transaction signer doesn't package
+            // requests. Saying that no one can sign fails closed.
+            input_signers: InputSigners {
+                signer_bitmap: BitArray::ZERO,
+                signatures_required: 1,
+            },
         }
     }
 }
@@ -1111,7 +1141,7 @@ impl WithdrawalRequestReport {
             return WithdrawalValidationResult::RequestExpired;
         }
 
-        let Some(assessed_fee) = tx.assess_output_fee(output_index, tx_fee) else {
+        let Ok(assessed_fee) = tx.assess_output_fee(output_index, tx_fee) else {
             // If we hit this, then there is a programming error somewhere
             return WithdrawalValidationResult::Unknown;
         };
@@ -1155,6 +1185,7 @@ mod tests {
 
     use crate::MAX_BITCOIN_FEE_RATE;
     use crate::MIN_BITCOIN_FEE_RATE;
+    use crate::bitcoin::op_return::OpReturnVersion;
     use crate::context::RollingWithdrawalLimits;
     use crate::context::SbtcLimits;
     use crate::storage::model::BitcoinBlockHeight;
@@ -1174,11 +1205,21 @@ mod tests {
 
     const TX_FEE: Amount = Amount::from_sat(10000);
 
+    /// A contract recipient with a name of the given length.
+    fn contract_recipient(name_length: usize) -> StacksPrincipal {
+        let issuer = StacksAddress::burn_address(false);
+        let name = "a".repeat(name_length);
+        PrincipalData::parse(&format!("{issuer}.{name}"))
+            .unwrap()
+            .into()
+    }
+
     /// Construct legacy signing data for deposit-report validation tests.
     fn v1_signing_data(dkg_shares_status: Option<DkgSharesStatus>) -> DepositRequestSigningData {
         DepositRequestSigningData::V1 {
             signers_public_key: *sbtc::UNSPENDABLE_TAPROOT_KEY,
             dkg_shares_status,
+            recipient: PrincipalData::from(StacksAddress::burn_address(false)).into(),
         }
     }
 
@@ -1355,6 +1396,46 @@ mod tests {
         chain_tip_height: 2u64.into(),
         limits: SbtcLimits::new_per_deposit(0, u64::MAX),
     } ; "v2-does-not-require-dkg-shares")]
+    #[test_case(DepositReportErrorMapping {
+        report: DepositRequestReport {
+            status: DepositConfirmationStatus::Confirmed(0u64.into(), BitcoinBlockHash::from([0; 32])),
+            can_sign: Some(true),
+            can_accept: Some(true),
+            amount: 100_000_000,
+            max_fee: u64::MAX,
+            lock_time: LockTime::from_height(DEPOSIT_LOCKTIME_BLOCK_BUFFER + 3),
+            outpoint: OutPoint::null(),
+            deposit_script: ScriptBuf::new(),
+            reclaim_script_hash: TaprootScriptHash::zeros(),
+            signing_data: DepositRequestSigningData::V2 {
+                key_set: SignerKeySet::new([*sbtc::UNSPENDABLE_TAPROOT_KEY], 1).unwrap(),
+                recipient: contract_recipient(41),
+            },
+        },
+        status: InputValidationResult::RecipientContractNameTooLong,
+        chain_tip_height: 2u64.into(),
+        limits: SbtcLimits::new_per_deposit(0, u64::MAX),
+    } ; "contract-name-too-long")]
+    #[test_case(DepositReportErrorMapping {
+        report: DepositRequestReport {
+            status: DepositConfirmationStatus::Confirmed(0u64.into(), BitcoinBlockHash::from([0; 32])),
+            can_sign: Some(true),
+            can_accept: Some(true),
+            amount: 100_000_000,
+            max_fee: u64::MAX,
+            lock_time: LockTime::from_height(DEPOSIT_LOCKTIME_BLOCK_BUFFER + 3),
+            outpoint: OutPoint::null(),
+            deposit_script: ScriptBuf::new(),
+            reclaim_script_hash: TaprootScriptHash::zeros(),
+            signing_data: DepositRequestSigningData::V2 {
+                key_set: SignerKeySet::new([*sbtc::UNSPENDABLE_TAPROOT_KEY], 1).unwrap(),
+                recipient: contract_recipient(40),
+            },
+        },
+        status: InputValidationResult::Ok,
+        chain_tip_height: 2u64.into(),
+        limits: SbtcLimits::new_per_deposit(0, u64::MAX),
+    } ; "contract-name-at-the-limit")]
     #[test_case(DepositReportErrorMapping {
         report: DepositRequestReport {
             status: DepositConfirmationStatus::Confirmed(0u64.into(), BitcoinBlockHash::from([0; 32])),
@@ -1557,6 +1638,63 @@ mod tests {
                 .validate(mapping.chain_tip_height, &tx, TX_FEE, &mapping.limits);
 
         assert_eq!(status, mapping.status);
+    }
+
+    /// The even fee rule rejects a deposit whose proportional assessment
+    /// would have remained below its maximum fee.
+    #[test]
+    fn even_fee_assessment_enforces_deposit_max_fee() {
+        let deposit_outpoint = OutPoint::null();
+        let mut tx = crate::testing::btc::base_signer_transaction();
+        tx.input.push(TxIn {
+            previous_output: deposit_outpoint,
+            ..Default::default()
+        });
+        tx.input.push(TxIn {
+            previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([1; 32]), 0),
+            witness: Witness::from_slice(&[vec![0; 200]]),
+            ..Default::default()
+        });
+
+        let proportional_fee = tx
+            .assess_input_fee(&deposit_outpoint, TX_FEE)
+            .unwrap()
+            .to_sat();
+        let mut even_tx = tx.clone();
+        even_tx.output[1].script_pubkey =
+            ScriptBuf::new_op_return([b'T', b'3', OpReturnVersion::V2.to_byte()]);
+        let even_fee = even_tx
+            .assess_input_fee(&deposit_outpoint, TX_FEE)
+            .unwrap()
+            .to_sat();
+        assert!(even_fee > proportional_fee);
+
+        let report = DepositRequestReport {
+            status: DepositConfirmationStatus::Confirmed(
+                0_u64.into(),
+                BitcoinBlockHash::from([0; 32]),
+            ),
+            can_sign: Some(true),
+            can_accept: Some(true),
+            amount: 100_000_000,
+            max_fee: even_fee - 1,
+            lock_time: LockTime::from_height(DEPOSIT_LOCKTIME_BLOCK_BUFFER + 3),
+            outpoint: deposit_outpoint,
+            deposit_script: ScriptBuf::new(),
+            reclaim_script_hash: TaprootScriptHash::zeros(),
+            signing_data: v1_signing_data(Some(DkgSharesStatus::Verified)),
+        };
+        let chain_tip_height = 2_u64.into();
+        let limits = SbtcLimits::new_per_deposit(0, u64::MAX);
+
+        assert_eq!(
+            report.validate(chain_tip_height, &tx, TX_FEE, &limits),
+            InputValidationResult::Ok
+        );
+        assert_eq!(
+            report.validate(chain_tip_height, &even_tx, TX_FEE, &limits),
+            InputValidationResult::FeeTooHigh
+        );
     }
 
     /// A helper struct to aid in testing of deposit validation.
@@ -1878,6 +2016,74 @@ mod tests {
         );
 
         assert_eq!(status, WithdrawalValidationResult::Unknown);
+    }
+
+    /// The even fee rule rejects a withdrawal whose proportional assessment
+    /// would have remained below its maximum fee.
+    #[test]
+    fn even_fee_assessment_enforces_withdrawal_max_fee() {
+        let mut tx = crate::testing::btc::base_signer_transaction();
+        tx.input.push(TxIn {
+            previous_output: OutPoint::null(),
+            witness: Witness::from_slice(&[vec![0; 200]]),
+            ..Default::default()
+        });
+        tx.output.push(TxOut {
+            value: Amount::ONE_BTC,
+            script_pubkey: TEST_RECIPIENT.clone(),
+        });
+
+        let output_index = 2;
+        let proportional_fee = tx.assess_output_fee(output_index, TX_FEE).unwrap();
+
+        let mut even_tx = tx.clone();
+        even_tx.output[1].script_pubkey =
+            ScriptBuf::new_op_return([b'T', b'3', OpReturnVersion::V2.to_byte()]);
+        let even_fee = even_tx.assess_output_fee(output_index, TX_FEE).unwrap();
+
+        more_asserts::assert_gt!(even_fee, proportional_fee);
+
+        let report = WithdrawalRequestReport {
+            status: WithdrawalRequestStatus::Confirmed,
+            id: QualifiedRequestId {
+                request_id: 0,
+                txid: StacksTxId::from([0; 32]),
+                block_hash: StacksBlockHash::from([0; 32]),
+            },
+            amount: Amount::ONE_BTC.to_sat(),
+            max_fee: even_fee.to_sat() - 1,
+            recipient: TEST_RECIPIENT.clone(),
+            is_accepted: Some(true),
+            bitcoin_block_height: 0_u64.into(),
+        };
+        let chain_tip_height = WITHDRAWAL_MIN_CONFIRMATIONS.into();
+        // The request was made at height 0, so any finality height above
+        // that makes the request final.
+        let finality_height = Some(1u64.into());
+        let limits = SbtcLimits::new_per_withdrawal(Amount::ONE_BTC.to_sat());
+
+        assert_eq!(
+            report.validate(
+                chain_tip_height,
+                finality_height,
+                output_index,
+                &tx,
+                TX_FEE,
+                &limits
+            ),
+            WithdrawalValidationResult::Ok
+        );
+        assert_eq!(
+            report.validate(
+                chain_tip_height,
+                finality_height,
+                output_index,
+                &even_tx,
+                TX_FEE,
+                &limits
+            ),
+            WithdrawalValidationResult::FeeTooHigh
+        );
     }
 
     #[test_case(

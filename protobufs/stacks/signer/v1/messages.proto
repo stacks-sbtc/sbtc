@@ -34,6 +34,8 @@ message SignerMessage {
     BitcoinSignatureRequest bitcoin_signature_request = 12;
     // A signer's independent BIP340 signature.
     BitcoinSignatureResponse bitcoin_signature_response = 13;
+    // A signer's readiness to rotate to a key set.
+    RotationReadiness rotation_readiness = 14;
   }
 }
 
@@ -125,6 +127,15 @@ message BitcoinSignatureResponse {
   crypto.Uint256 sighash = 1;
   // The BIP340 signature over the sighash.
   SchnorrSignature signature = 2;
+}
+
+// A signer's signed readiness to rotate to a key set at the enclosing
+// Bitcoin tip.
+message RotationReadiness {
+  // The configured v2 signer set and threshold identifier.
+  crypto.Uint256 key_set_id = 1;
+  // The height of the enclosing message's Bitcoin chain tip.
+  uint64 chain_tip_height = 2;
 }
 
 // This type is a container for all deposits and withdrawals that are part

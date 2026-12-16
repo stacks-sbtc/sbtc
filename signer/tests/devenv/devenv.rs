@@ -37,6 +37,7 @@ use serde::de::DeserializeOwned;
 use serde_json::to_value;
 use signer::bitcoin::poller::BitcoinChainTipPoller;
 use signer::bitcoin::utxo::DepositRequest;
+use signer::bitcoin::utxo::InputSigners;
 use signer::error::Error;
 use signer::stacks::api::ClarityName;
 use signer::stacks::contracts::SmartContract;
@@ -63,6 +64,7 @@ use sbtc::testing::regtest::Recipient;
 use signer::context::SbtcLimits;
 
 use signer::block_observer::BlockObserver;
+use signer::config::DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS;
 use signer::context::Context as _;
 use signer::context::SignerEvent;
 use signer::context::SignerSignal;
@@ -250,6 +252,7 @@ where
         outpoint: dep.outpoint,
         max_fee: dep.max_fee,
         signer_bitmap: BitArray::ZERO,
+        input_signers: InputSigners::unconstrained(),
         amount: dep.amount,
         deposit_script: dep.deposit_script.clone(),
         reclaim_script_hash,
@@ -360,6 +363,7 @@ async fn orphaned_deposit() {
         Duration::from_secs(1),
         Duration::from_secs(1),
         None,
+        DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS,
     )
     .unwrap();
 

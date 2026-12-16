@@ -72,12 +72,18 @@ cannot find the signer database either:
 If you have used the [configuration](./stacks/Config.toml) from this repository,
 you are all set.
 
+Please ensure your Stacks-node version is up-to-date and using the latest
+release. The event observer configuration below requires Stacks node
+version 4.0.2 or later.
+
 ```toml
 [[events_observer]]
 endpoint = "<your_signer_hostname>:8801"
 events_keys = [
     "SNGWPN3XDAQE673MXYXF81016M50NHF5X5PWWM70.sbtc-registry::print",
 ]
+timeout_ms = 10_000
+disable_contract_interface = true
 ```
 
 Note that the Stacks address above MUST be the one specified in the `deployer`
@@ -98,6 +104,8 @@ endpoint = "<your_signer_hostname>:8801"
 events_keys = [
     "SNGWPN3XDAQE673MXYXF81016M50NHF5X5PWWM70.sbtc-registry::print",
 ]
+timeout_ms = 10_000
+disable_contract_interface = true
 ```
 
 ## Environment Configuration
