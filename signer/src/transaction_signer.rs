@@ -2785,7 +2785,7 @@ mod tests {
             .with_in_memory_storage()
             .with_mocked_clients()
             .build();
-        let network = ctx.config().signer.network;
+        let chain_id = ctx.node_network().await.unwrap().stacks_chain_id;
         let mut random_keys = |count| -> BTreeSet<PublicKey> {
             std::iter::repeat_with(|| Faker.fake_with_rng(&mut rng))
                 .take(count)
@@ -2800,7 +2800,7 @@ mod tests {
         let current = SignerWallet::load(&ctx).await.unwrap();
 
         let origin_signer_set = random_keys(3);
-        let origin = SignerWallet::new(&origin_signer_set, 2, network, 0).unwrap();
+        let origin = SignerWallet::new(&origin_signer_set, 2, chain_id).unwrap();
         let rotation = model::KeyRotationEvent {
             address: PrincipalData::from(origin.address().clone()).into(),
             signer_set: origin_signer_set.into_iter().collect(),

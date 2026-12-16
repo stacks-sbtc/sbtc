@@ -33,7 +33,6 @@ use crate::bitcoin::utxo::SignatureCollector;
 use crate::bitcoin::utxo::SignerUtxoKeySet;
 use crate::bitcoin::utxo::UnsignedMockTransaction;
 use crate::bitcoin::utxo::V2Input;
-use crate::config::NetworkKind;
 use crate::context::Context;
 use crate::context::P2PEvent;
 use crate::context::RequestDeciderEvent;
@@ -63,6 +62,7 @@ use crate::network;
 use crate::rotation_readiness::num_ready_signers;
 use crate::signature::TaprootSignature;
 use crate::stacks::api::FeePriority;
+use crate::stacks::api::StacksChainId;
 use crate::stacks::api::StacksEpochStatus;
 use crate::stacks::api::StacksInteract as _;
 use crate::stacks::api::SubmitTxResponse;
@@ -1328,7 +1328,7 @@ where
         let candidates = stx_recovery_candidates(
             signer_sets,
             wallet.address(),
-            self.context.config().signer.network,
+            self.context.node_network().await?.stacks_chain_id,
             |key| wallet.public_keys().contains(key) && state.current_signer_set().is_signer(key),
         );
 
@@ -2844,14 +2844,14 @@ where
 fn stx_recovery_candidates(
     signer_sets: impl IntoIterator<Item = (BTreeSet<PublicKey>, u16)>,
     recipient: &StacksAddress,
-    network: NetworkKind,
+    chain_id: StacksChainId,
     is_reachable: impl Fn(&PublicKey) -> bool,
 ) -> Vec<SignerWallet> {
     let mut seen = HashSet::new();
     signer_sets
         .into_iter()
         .filter_map(|(signer_set, signatures_required)| {
-            let wallet = SignerWallet::new(&signer_set, signatures_required, network, 0).ok()?;
+            let wallet = SignerWallet::new(&signer_set, signatures_required, chain_id).ok()?;
             let reachable = signer_set.iter().filter(|key| is_reachable(key)).count();
             let is_candidate = wallet.address() != recipient
                 && reachable >= usize::from(signatures_required)
@@ -3498,7 +3498,9 @@ mod tests {
             .await
             .unwrap();
         let chain_tip = model::BitcoinBlockRef::from(&chain_tip_block);
-        let wallet = SignerWallet::load_boostrap_wallet(&ctx.config().signer).unwrap();
+        let wallet =
+            SignerWallet::load_boostrap_wallet(&ctx.config().signer, StacksChainId::TESTNET)
+                .unwrap();
         let state = ctx.state();
         let key_set_id = state.configured_key_set_id().unwrap();
         for sender in peers.iter().copied().take(num_peer_votes) {
@@ -3747,7 +3749,7 @@ mod tests {
     #[tokio::test]
     async fn recover_stx_collects_old_principal_signatures() {
         let mut rng = get_rng();
-        let network = NetworkKind::Regtest;
+        let chain_id = StacksChainId::TESTNET;
         let chain_tip: BitcoinBlockRef = Faker.fake_with_rng(&mut rng);
         let stacks_tip: model::StacksBlockRef = Faker.fake_with_rng(&mut rng);
 
@@ -3773,7 +3775,7 @@ mod tests {
             .copied()
             .collect();
         let old_set: BTreeSet<PublicKey> = old_keys.iter().map(public_key).collect();
-        let origin = SignerWallet::new(&old_set, 3, network, 0).unwrap();
+        let origin = SignerWallet::new(&old_set, 3, chain_id).unwrap();
         let rotation = model::KeyRotationEvent {
             address: PrincipalData::from(origin.address().clone()).into(),
             signer_set: old_set.iter().copied().collect(),
@@ -3794,7 +3796,6 @@ mod tests {
                 .with_mocked_clients()
                 .modify_settings(|settings| {
                     settings.signer.private_key = *key;
-                    settings.signer.network = network;
                     settings.signer.bootstrap_signing_set = current_set.clone();
                     settings.signer.bootstrap_signatures_required = 3;
                     settings.signer.dkg_disable_block_height = Some(0u64.into());
@@ -3900,7 +3901,7 @@ mod tests {
     #[test]
     fn stx_recovery_candidates_are_reachable_old_principals() {
         let mut rng = get_rng();
-        let network = NetworkKind::Regtest;
+        let chain_id = StacksChainId::TESTNET;
         let mut keys = |count| -> Vec<PublicKey> {
             std::iter::repeat_with(|| Faker.fake_with_rng(&mut rng))
                 .take(count)
@@ -3916,7 +3917,7 @@ mod tests {
         let current = keys(3);
         let reachable_old = keys(3);
         let unreachable_old = keys(3);
-        let recipient = SignerWallet::new(&current, 2, network, 0).unwrap();
+        let recipient = SignerWallet::new(&current, 2, chain_id).unwrap();
         let reachable: HashSet<PublicKey> = current
             .iter()
             .chain(&reachable_old)
@@ -3934,11 +3935,11 @@ mod tests {
             signer_set(keys(2), 3),
         ];
         let candidates =
-            stx_recovery_candidates(signer_sets, recipient.address(), network, |key| {
+            stx_recovery_candidates(signer_sets, recipient.address(), chain_id, |key| {
                 reachable.contains(key)
             });
 
-        let origin = SignerWallet::new(&reachable_old, 2, network, 0).unwrap();
+        let origin = SignerWallet::new(&reachable_old, 2, chain_id).unwrap();
         let addresses: Vec<_> = candidates.iter().map(|w| w.address()).collect();
         assert_eq!(addresses, vec![origin.address()]);
     }

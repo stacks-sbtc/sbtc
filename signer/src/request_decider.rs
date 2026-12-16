@@ -396,7 +396,7 @@ where
             return Ok(true);
         };
 
-        let network = bitcoin::Network::from(self.context.config().signer.network);
+        let network = self.context.node_network().await?.bitcoin_network;
         let receiver_address = bitcoin::Address::from_script(&req.recipient, network.params())
             .map_err(|err| {
                 Error::WithdrawalBitcoinAddressFromScript(err, req.request_id, req.block_hash)
@@ -420,7 +420,7 @@ where
         // We turn all the input scriptPubKeys into addresses and check
         // those with the blocklist client, skipping any without an
         // address (e.g. P2PK).
-        let bitcoin_network = bitcoin::Network::from(self.context.config().signer.network);
+        let bitcoin_network = self.context.node_network().await?.bitcoin_network;
         let params = bitcoin_network.params();
         let outpoint = req.outpoint();
         let addresses: Vec<bitcoin::Address> = req
@@ -715,7 +715,12 @@ mod tests {
             ..Default::default()
         };
         let decider = request_decider(checker.clone());
-        let network = bitcoin::Network::from(decider.context.config().signer.network);
+        let network = decider
+            .context
+            .node_network()
+            .await
+            .unwrap()
+            .bitcoin_network;
 
         let (p2wpkh, address) = p2wpkh_script(&mut rng, network);
 
@@ -752,7 +757,12 @@ mod tests {
             ..Default::default()
         };
         let decider = request_decider(checker.clone());
-        let network = bitcoin::Network::from(decider.context.config().signer.network);
+        let network = decider
+            .context
+            .node_network()
+            .await
+            .unwrap()
+            .bitcoin_network;
 
         let mut deposit: model::DepositRequest = Faker.fake_with_rng(&mut rng);
         let (p2wpkh, _) = p2wpkh_script(&mut rng, network);

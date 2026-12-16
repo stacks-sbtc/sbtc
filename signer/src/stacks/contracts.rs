@@ -273,8 +273,6 @@ impl StxTransferV1 {
         C: Context + Send + Sync,
     {
         let error = |msg| Error::StxTransferValidation(msg, self.origin.clone());
-        let config = &ctx.config().signer;
-
         let origin = PrincipalData::from(self.origin.clone()).into();
         let rotation = ctx
             .get_storage()
@@ -282,9 +280,9 @@ impl StxTransferV1 {
             .await?
             .ok_or_else(|| error(StxTransferErrorMsg::UnknownOrigin))?;
         let signer_set = rotation.signer_set.into_iter().collect::<BTreeSet<_>>();
+        let chain_id = ctx.node_network().await?.stacks_chain_id;
 
-        let wallet =
-            SignerWallet::new(&signer_set, rotation.signatures_required, config.network, 0)?;
+        let wallet = SignerWallet::new(&signer_set, rotation.signatures_required, chain_id)?;
         if wallet.address() != &self.origin {
             return Err(error(StxTransferErrorMsg::OriginAddressMismatch));
         }
@@ -1838,7 +1836,7 @@ mod tests {
     use secp256k1::SECP256K1;
     use secp256k1::SecretKey;
 
-    use crate::config::NetworkKind;
+    use crate::stacks::api::StacksChainId;
     use crate::stacks::wallet::MultisigTx;
     use crate::storage::DbWrite as _;
     use crate::storage::model::KeyRotationEvent;
@@ -1945,7 +1943,7 @@ mod tests {
             SecretKey::new(&mut rng),
         ];
         let public_keys = secret_keys.map(|sk| sk.public_key(SECP256K1).into());
-        let wallet = SignerWallet::new(&public_keys, 2, NetworkKind::Testnet, 0).unwrap();
+        let wallet = SignerWallet::new(&public_keys, 2, StacksChainId::TESTNET).unwrap();
         let deployer = StacksAddress::burn_address(false);
         let aggregate_key: PublicKey = fake::Faker.fake_with_rng(&mut rng);
 
@@ -2147,8 +2145,7 @@ mod tests {
 
     #[test]
     fn stx_transfer_is_sent_from_the_origin_wallet() {
-        let network = NetworkKind::Testnet;
-        let origin_wallet = SignerWallet::new(&random_keys(3), 2, network, 0).unwrap();
+        let origin_wallet = SignerWallet::new(&random_keys(3), 2, StacksChainId::TESTNET).unwrap();
         let transfer = StxTransferV1 {
             origin: origin_wallet.address().clone(),
             recipient: StacksAddress::burn_address(false),
@@ -2211,7 +2208,7 @@ mod tests {
             .with_in_memory_storage()
             .with_mocked_clients()
             .build();
-        let network = ctx.config().signer.network;
+        let chain_id = ctx.node_network().await.unwrap().stacks_chain_id;
 
         let mut with_signer = random_keys(2);
         with_signer.insert(ctx.config().signer.public_key());
@@ -2225,7 +2222,7 @@ mod tests {
             }
             OriginKeys::Mismatched => (with_signer, random_keys(3)),
         };
-        let origin = SignerWallet::new(&origin_keys, 2, network, 0)
+        let origin = SignerWallet::new(&origin_keys, 2, chain_id)
             .unwrap()
             .address()
             .clone();
