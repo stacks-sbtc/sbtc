@@ -1242,13 +1242,13 @@ impl TryFrom<proto::TxRequestIds> for TxRequestIds {
 impl TryFrom<proto::Fees> for Fees {
     type Error = Error;
     fn try_from(proto::Fees { total, rate }: proto::Fees) -> Result<Self, Self::Error> {
-        let vsize = (total as f64 / rate).round();
+        let weight = (total as f64 * bitcoin::Weight::WITNESS_SCALE_FACTOR as f64 / rate).round();
 
-        if vsize <= 0.0 || vsize > crate::MAX_BITCOIN_BLOCK_VSIZE as f64 || vsize.is_nan() {
+        if weight <= 0.0 || weight > bitcoin::Weight::MAX_BLOCK.to_wu() as f64 || weight.is_nan() {
             return Err(Error::InvalidProtobufLastFee { total, rate });
         }
 
-        Fees::new(total, vsize as u64)
+        Fees::new(total, weight as u64)
     }
 }
 

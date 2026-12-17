@@ -9,6 +9,7 @@ use bitcoin::Amount;
 use bitcoin::OutPoint;
 use bitcoin::ScriptBuf;
 use bitcoin::TapSighash;
+use bitcoin::Weight;
 use bitcoin::XOnlyPublicKey;
 use bitcoin::hashes::Hash as _;
 use bitvec::array::BitArray;
@@ -49,7 +50,6 @@ use wsts::net::SignatureType;
 use wsts::traits::PartyState;
 use wsts::traits::SignerState;
 
-use crate::MAX_BITCOIN_BLOCK_VSIZE;
 use crate::bitcoin::op_return::OpReturnVersion;
 use crate::bitcoin::rpc::BitcoinBlockInfo;
 use crate::bitcoin::rpc::BitcoinTxInfo;
@@ -814,8 +814,8 @@ impl fake::Dummy<fake::Faker> for TxRequestIds {
 impl fake::Dummy<fake::Faker> for Fees {
     fn dummy_with_rng<R: rand::RngCore + ?Sized>(_: &fake::Faker, rng: &mut R) -> Self {
         let total: u64 = (0..=Amount::MAX_MONEY.to_sat()).fake_with_rng(rng);
-        let vsize: u64 = (1..MAX_BITCOIN_BLOCK_VSIZE).fake_with_rng(rng);
-        Fees::new_unchecked(total, vsize)
+        let weight: u64 = (1..Weight::MAX_BLOCK.to_wu()).fake_with_rng(rng);
+        Fees::new_unchecked(total, weight)
     }
 }
 

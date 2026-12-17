@@ -249,7 +249,7 @@ mod serial {
                 requests.construct_transactions().unwrap();
 
             let mut last_fee: u64 = 0;
-            let mut last_size: usize = 0;
+            let mut last_weight: u64 = 0;
 
             // Add the signature and/or other required information to the witness data.
             transactions.iter_mut().for_each(|unsigned| {
@@ -257,7 +257,7 @@ mod serial {
                 rpc.send_raw_transaction(&unsigned.tx).unwrap();
 
                 last_fee += unsigned.input_amounts() - unsigned.output_amounts();
-                last_size += unsigned.tx.vsize();
+                last_weight += unsigned.tx.weight().to_wu();
             });
 
             // ** Step 2 **
@@ -283,7 +283,7 @@ mod serial {
                 _ => panic!("Unexpected response when sending bad replacement transaction"),
             }
 
-            Fees::new_unchecked(last_fee, last_size as u64)
+            Fees::new_unchecked(last_fee, last_weight)
         };
 
         // Step 3. Construct an RBF transaction
@@ -360,6 +360,176 @@ mod serial {
             } else {
                 assert_eq!(balance.to_sat(), 0);
             }
+        }
+    }
+}
+
+mod policy {
+    use bitcoin::AddressType;
+    use bitcoin::OutPoint;
+    use bitcoin::Txid;
+    use bitcoincore_rpc::RpcApi as _;
+    use clarity::vm::ContractName;
+    use clarity::vm::types::PrincipalData;
+    use clarity::vm::types::QualifiedContractIdentifier;
+    use clarity::vm::types::StandardPrincipalData;
+    use rand::Rng as _;
+    use sbtc::testing::containers::TestContainersBuilder;
+    use sbtc::testing::regtest::Recipient;
+    use signer::DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX;
+    use signer::bitcoin::op_return::OpReturnVersion;
+    use signer::bitcoin::rpc::assess_mempool_sweep_transaction_fees;
+    use signer::bitcoin::utxo::DepositRequest;
+    use signer::bitcoin::utxo::InputSigners;
+    use signer::bitcoin::utxo::SbtcRequests;
+    use signer::bitcoin::utxo::SignerBtcState;
+    use signer::bitcoin::utxo::SignerUtxo;
+    use signer::bitcoin::utxo::SignerUtxoKeySet;
+    use signer::bitcoin::utxo::WithdrawalRequest;
+    use signer::context::SbtcLimits;
+    use signer::testing::get_rng;
+    use signer::testing::set_witness_data;
+    use stacks_common::types::chainstate::StacksAddress;
+
+    use crate::containers::BitcoinContainerExt as _;
+    use crate::utxo_construction::make_deposit_request_to;
+    use crate::utxo_construction::make_withdrawal;
+
+    const ROUNDS: usize = 6;
+    const MAX_REPLACEMENTS: usize = 3;
+
+    /// A deposit to a principal of seeded length, so deposit witness sizes vary.
+    fn make_deposit<R: rand::Rng>(
+        rng: &mut R,
+        rpc: &bitcoincore_rpc::Client,
+        depositor: &Recipient,
+        signer: &Recipient,
+    ) -> DepositRequest {
+        let [utxo] = depositor.get_utxos(rpc, None).try_into().unwrap();
+        let issuer = StandardPrincipalData::from(StacksAddress::burn_address(false));
+        let recipient = match rng.gen_range(0..=40) {
+            0 => PrincipalData::Standard(issuer),
+            len => {
+                let name = ContractName::try_from("a".repeat(len)).unwrap();
+                PrincipalData::Contract(QualifiedContractIdentifier::new(issuer, name))
+            }
+        };
+        let amount = rng.gen_range(100_000..500_000);
+        let signers_public_key = signer.keypair.x_only_public_key().0;
+        let (deposit_tx, request, _) = make_deposit_request_to(
+            depositor,
+            amount,
+            utxo,
+            amount / 2,
+            signers_public_key,
+            recipient,
+        );
+        rpc.send_raw_transaction(&deposit_tx).unwrap();
+        request
+    }
+
+    /// Sweep replacements are accepted when the market fee rate has not
+    /// risen since the sweep they replace.
+    #[test_case::test_case("25.2"; "core 25")]
+    #[test_case::test_case("31.3"; "core 31")]
+    #[test_case::test_case("32.1"; "core 32")]
+    #[tokio::test]
+    async fn replacements_without_a_fee_rate_rise_are_accepted(core_version: &'static str) {
+        let mut rng = get_rng();
+        let stack = TestContainersBuilder::start_bitcoin_core(core_version).await;
+        let bitcoin = stack.bitcoin().await;
+        let rpc = bitcoin.rpc();
+        let faucet = &bitcoin.get_faucet();
+        let client = bitcoin.get_client();
+
+        let signer = Recipient::new_with_rng(AddressType::P2tr, &mut rng);
+        let key_set = SignerUtxoKeySet::V1(signer.keypair.x_only_public_key().0);
+        faucet.send_to(100_000_000, &signer.address);
+        faucet.generate_blocks(1);
+
+        for round in 0..ROUNDS {
+            let replacements = rng.gen_range(1..=MAX_REPLACEMENTS);
+            let depositors: Vec<Recipient> = (0..=replacements + 1)
+                .map(|_| Recipient::new_with_rng(AddressType::P2tr, &mut rng))
+                .collect();
+            for depositor in depositors.iter() {
+                faucet.send_to(1_000_000, &depositor.address);
+            }
+            faucet.generate_blocks(1);
+            let deposits: Vec<DepositRequest> = depositors
+                .iter()
+                .map(|depositor| make_deposit(&mut rng, rpc, depositor, &signer))
+                .collect();
+            let withdrawals: Vec<WithdrawalRequest> = (0..=replacements + 1)
+                .map(|_| make_withdrawal(rng.gen_range(100_000..500_000), 50_000).0)
+                .collect();
+            faucet.generate_blocks(1);
+
+            let [utxo] = signer.get_utxos(rpc, None).try_into().unwrap();
+            let signer_utxo = SignerUtxo {
+                outpoint: OutPoint::new(utxo.txid, utxo.vout),
+                amount: utxo.amount.to_sat(),
+                key_set: key_set.clone(),
+            };
+
+            let mut fee_rate = rng.gen_range(1.0..50.0);
+            let mut num_deposits = rng.gen_range(0..=1);
+            let mut num_withdrawals = 1 - num_deposits;
+            let mut replaced: Option<Txid> = None;
+
+            for step in 0..=replacements {
+                let last_fees = assess_mempool_sweep_transaction_fees(&client, &signer_utxo)
+                    .await
+                    .unwrap();
+                assert_eq!(last_fees.is_some(), replaced.is_some());
+
+                let requests = SbtcRequests {
+                    deposits: deposits[..num_deposits].to_vec(),
+                    withdrawals: withdrawals[..num_withdrawals].to_vec(),
+                    signer_state: SignerBtcState {
+                        utxo: signer_utxo.clone(),
+                        fee_rate,
+                        output_key_set: key_set.clone(),
+                        last_fees,
+                        op_return_version: OpReturnVersion::V1,
+                        magic_bytes: *b"T3",
+                    },
+                    accept_threshold: 7,
+                    num_signers: 10,
+                    signer_utxo_signers: InputSigners::unconstrained(),
+                    sbtc_limits: SbtcLimits::unlimited(),
+                    max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
+                };
+                let mut transactions = requests.construct_transactions().unwrap();
+                let [unsigned] = transactions.as_mut_slice() else {
+                    panic!("expected a single sweep, got {}", transactions.len());
+                };
+                set_witness_data(unsigned, signer.keypair);
+
+                let txid = rpc
+                    .send_raw_transaction(&unsigned.tx)
+                    .unwrap_or_else(|error| panic!("round {round} step {step}: {error}"));
+
+                let mempool = rpc.get_raw_mempool().unwrap();
+                assert!(mempool.contains(&txid));
+                assert!(replaced.is_none_or(|old| !mempool.contains(&old)));
+                replaced = Some(txid);
+
+                // Grow the sweep, and lower or keep the market fee rate.
+                match rng.gen_range(0..3) {
+                    0 => num_deposits += 1,
+                    1 => num_withdrawals += 1,
+                    _ => {
+                        num_deposits += 1;
+                        num_withdrawals += 1;
+                    }
+                }
+                fee_rate *= rng.gen_range(0.5..=1.0);
+            }
+
+            faucet.generate_blocks(1);
+            let [utxo] = signer.get_utxos(rpc, None).try_into().unwrap();
+            assert_eq!(Some(utxo.txid), replaced);
         }
     }
 }

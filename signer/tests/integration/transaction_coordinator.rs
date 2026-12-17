@@ -4325,7 +4325,7 @@ mod serial {
             .await
             .unwrap();
 
-        let expected_fees = Fees::new_unchecked(1_000, tx1.vsize() as u64);
+        let expected_fees = Fees::new_unchecked(1_000, tx1.weight().to_wu());
 
         // Assert that everything's as expected.
         assert_eq!(btc_state.utxo.outpoint.txid, signer_utxo_txid);
@@ -4366,7 +4366,7 @@ mod serial {
             .await
             .unwrap();
 
-        let expected_fees = Fees::new_unchecked(2_000, tx2.vsize() as u64);
+        let expected_fees = Fees::new_unchecked(2_000, tx2.weight().to_wu());
 
         // Assert that everything's as expected.
         assert_eq!(btc_state.utxo.outpoint.txid, signer_utxo_txid);

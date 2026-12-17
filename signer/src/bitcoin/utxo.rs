@@ -45,7 +45,6 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::DEPOSIT_DUST_LIMIT;
-use crate::MAX_BITCOIN_BLOCK_VSIZE;
 use crate::MAX_DEPOSITS_PER_BITCOIN_PACKAGE;
 use crate::MAX_MEMPOOL_PACKAGE_TX_COUNT;
 use crate::bitcoin::op_return::FeeAssessmentMethod;
@@ -152,43 +151,44 @@ static V2_DUMMY_SIGNATURE: LazyLock<Signature> = LazyLock::new(|| Signature {
 pub struct Fees {
     /// The total fee paid in sats for the transaction package.
     pub total: u64,
-    /// The size of the transaction package in virtual bytes.
-    vsize: NonZeroU64,
+    /// The weight of the transaction package. Bitcoin Core v31 compares
+    /// replacement fee rates by weight, not by rounded-up vsize.
+    weight: NonZeroU64,
 }
 
 impl Fees {
     /// Create a new [`Fees`] instance.
     ///
     /// This function will return an error if the total fees are greater
-    /// than the maximum amount of bitcoin, or if the vsize is greater than
-    /// the maximum bitcoin block vsize. We strongly suspect that something
+    /// than the maximum amount of bitcoin, or if the weight is greater than
+    /// the maximum bitcoin block weight. We strongly suspect that something
     /// has gone wrong if these limits are exceeded.
-    pub fn new(total: u64, vsize: u64) -> Result<Self, Error> {
+    pub fn new(total: u64, weight: u64) -> Result<Self, Error> {
         if total > Amount::MAX_MONEY.to_sat() {
-            return Err(Error::InvalidLastFee { total, vsize });
+            return Err(Error::InvalidLastFee { total, weight });
         }
 
-        let Some(vsize) = NonZeroU64::new(vsize) else {
-            return Err(Error::InvalidLastFee { total, vsize });
+        let Some(weight) = NonZeroU64::new(weight) else {
+            return Err(Error::InvalidLastFee { total, weight });
         };
 
-        if vsize.get() > MAX_BITCOIN_BLOCK_VSIZE {
-            return Err(Error::InvalidLastFee { total, vsize: vsize.get() });
+        if weight.get() > Weight::MAX_BLOCK.to_wu() {
+            return Err(Error::InvalidLastFee { total, weight: weight.get() });
         }
 
-        Ok(Self { total, vsize })
+        Ok(Self { total, weight })
     }
 
     /// Create a new [`Fees`] instance.
     #[cfg(any(test, feature = "testing"))]
-    pub fn new_unchecked(total: u64, vsize: u64) -> Self {
-        let vsize = NonZeroU64::new(vsize).unwrap();
-        Self { total, vsize }
+    pub fn new_unchecked(total: u64, weight: u64) -> Self {
+        let weight = NonZeroU64::new(weight).unwrap();
+        Self { total, weight }
     }
 
     /// Compute the fee rate, in sats per vbyte.
     pub fn rate(&self) -> f64 {
-        self.total as f64 / self.vsize.get() as f64
+        self.total as f64 * Weight::WITNESS_SCALE_FACTOR as f64 / self.weight.get() as f64
     }
 }
 
@@ -3514,7 +3514,7 @@ mod tests {
                 .map(|(index, spec)| spec.to_request(index as u64))
                 .collect();
 
-            for last_fees in [None, Some(Fees::new_unchecked(10_000, 500))] {
+            for last_fees in [None, Some(Fees::new_unchecked(10_000, 2_000))] {
                 let signer_state = SignerBtcState {
                     utxo: SignerUtxo {
                         outpoint: generate_outpoint(1_000_000_000, 0),
@@ -4670,7 +4670,7 @@ mod tests {
         // In the below code, we need to make sure that we take the _first_
         // transaction in each package as that is the one that will be RBF'd.
 
-        let (old_fee_total, old_vsize) = {
+        let (old_fee_total, old_weight) = {
             let transactions = requests.construct_transactions().unwrap();
             let utx = transactions.first().unwrap();
 
@@ -4679,10 +4679,10 @@ mod tests {
 
             more_asserts::assert_gt!(input_amounts, output_amounts);
             let fee_total = input_amounts - output_amounts;
-            (fee_total, utx.tx.vsize() as u64)
+            (fee_total, utx.tx.weight().to_wu())
         };
 
-        requests.signer_state.last_fees = Some(Fees::new(old_fee_total, old_vsize).unwrap());
+        requests.signer_state.last_fees = Some(Fees::new(old_fee_total, old_weight).unwrap());
 
         let transactions = requests.construct_transactions().unwrap();
         let utx = transactions.first().unwrap();
@@ -5457,11 +5457,11 @@ mod tests {
     #[test_case(Amount::MAX_MONEY.to_sat() + 1, 1, false; "total is over max money")]
     #[test_case(Amount::MAX_MONEY.to_sat(), 1, true; "total is max money")]
     #[test_case(Amount::MAX_MONEY.to_sat() - 1, 1, true; "total is just below max money")]
-    #[test_case(100, MAX_BITCOIN_BLOCK_VSIZE, true; "max bitcoin block vsize")]
-    #[test_case(100, 0, false; "vsize is zero")]
-    #[test_case(100, MAX_BITCOIN_BLOCK_VSIZE + 1, false; "vsize is over max bitcoin block vsize")]
-    fn test_fees_creation(total: u64, vsize: u64, is_ok: bool) {
-        let fees = Fees::new(total, vsize);
+    #[test_case(100, Weight::MAX_BLOCK.to_wu(), true; "max bitcoin block weight")]
+    #[test_case(100, 0, false; "weight is zero")]
+    #[test_case(100, Weight::MAX_BLOCK.to_wu() + 1, false; "weight is over max bitcoin block weight")]
+    fn test_fees_creation(total: u64, weight: u64, is_ok: bool) {
+        let fees = Fees::new(total, weight);
         assert_eq!(fees.is_ok(), is_ok);
     }
 

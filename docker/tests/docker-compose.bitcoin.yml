@@ -1,6 +1,9 @@
 services:
   bitcoin:
     image: bitcoin/bitcoin:${BITCOIN_CORE_VERSION:-25.2}
+    # Newer images set HOME=/home/bitcoin and would skip this config.
+    environment:
+      - HOME=/root
     volumes:
       - ../bitcoin/bitcoin.conf:/root/.bitcoin/bitcoin.conf:ro
     entrypoint:

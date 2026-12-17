@@ -313,12 +313,12 @@ pub enum Error {
 
     /// Getting this error means a programming error or an error in
     /// bitcoin-core.
-    #[error("the Fees object was invalid: total: {total}, vsize: {vsize}")]
+    #[error("the Fees object was invalid: total: {total}, weight: {weight}")]
     InvalidLastFee {
         /// The total fees passed into Fees::new.
         total: u64,
-        /// The vsize passed into Fees::new.
-        vsize: u64,
+        /// The weight passed into Fees::new.
+        weight: u64,
     },
 
     /// No good fee estimate
