@@ -32,8 +32,8 @@ pub struct GetTransactionFeeResult {
     pub fee: u64,
     /// The fee rate of the transaction in satoshi per vbyte.
     pub fee_rate: f64,
-    /// The virtual size of the transaction.
-    pub vsize: u64,
+    /// The weight of the transaction.
+    pub weight: u64,
 }
 
 /// Represents the ability to interact with the bitcoin blockchain

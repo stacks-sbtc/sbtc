@@ -281,6 +281,26 @@ pub struct TxSpendingPrevOut {
     pub spending_txid: Option<Txid>,
 }
 
+/// The `getmempoolentry` fields that fee assessment reads. Bitcoin Core
+/// v32 dropped `bip125-replaceable`, which [`GetMempoolEntryResult`] requires.
+#[derive(Debug, Deserialize)]
+struct MempoolEntryFees {
+    /// Sigops-adjusted virtual size.
+    vsize: u64,
+    /// Weight as defined in BIP 141.
+    weight: u64,
+    /// The transaction's fees.
+    fees: MempoolEntryBaseFee,
+}
+
+/// The fees of a `getmempoolentry` response.
+#[derive(Debug, Deserialize)]
+struct MempoolEntryBaseFee {
+    /// The fee paid by the transaction, without fee deltas.
+    #[serde(with = "bitcoin::amount::serde::as_btc")]
+    base: Amount,
+}
+
 /// A struct representing an output of a transaction. This is necessary as
 /// the [`bitcoin::OutPoint`] type does not serialize to the format that the
 /// bitcoin-core RPC expects.
@@ -778,9 +798,15 @@ impl BitcoinInteract for BitcoinCoreClient {
     }
 
     async fn get_transaction_fee(&self, txid: &Txid) -> Result<GetTransactionFeeResult, Error> {
-        let mempool_entry = self
-            .get_mempool_entry(txid)?
-            .ok_or(Error::BitcoinTxMissing(*txid, None))?;
+        let args = [serde_json::to_value(txid).map_err(Error::JsonSerialize)?];
+        let response = self.inner.call("getmempoolentry", &args);
+        let mempool_entry: MempoolEntryFees = match response {
+            Ok(entry) => entry,
+            Err(BtcRpcError::JsonRpc(JsonRpcError::Rpc(RpcError { code: -5, .. }))) => {
+                return Err(Error::BitcoinTxMissing(*txid, None));
+            }
+            Err(err) => return Err(Error::BitcoinCoreRpc(err)),
+        };
         let vsize = mempool_entry.vsize;
         let fee = mempool_entry.fees.base.to_sat();
 
@@ -794,7 +820,11 @@ impl BitcoinInteract for BitcoinCoreClient {
         let fee_rate = fee as f64 / vsize as f64;
 
         // Return the fee information.
-        Ok(GetTransactionFeeResult { fee, fee_rate, vsize })
+        Ok(GetTransactionFeeResult {
+            fee,
+            fee_rate,
+            weight: mempool_entry.weight,
+        })
     }
 
     async fn get_mempool_entry(&self, txid: &Txid) -> Result<Option<GetMempoolEntryResult>, Error> {
@@ -895,20 +925,20 @@ where
     .await?;
 
     // Sum the fees of the best sweep root and its descendants, while also
-    // summing the vsize of the transactions for fee-rate calculation later.
-    // If there were no descendants then this will just be the fee and size
+    // summing the weight of the transactions for fee-rate calculation later.
+    // If there were no descendants then this will just be the fee and weight
     // from the best root sweep transaction.
-    let (total_fees, total_vsize) =
+    let (total_fees, total_weight) =
         descendant_fees
             .into_iter()
-            .fold((fees.fee, fees.vsize), |acc, fees| {
+            .fold((fees.fee, fees.weight), |acc, fees| {
                 (
                     acc.0.saturating_add(fees.fee),
-                    acc.1.saturating_add(fees.vsize),
+                    acc.1.saturating_add(fees.weight),
                 )
             });
 
-    Fees::new(total_fees, total_vsize).map(Some)
+    Fees::new(total_fees, total_weight).map(Some)
 }
 
 #[cfg(test)]

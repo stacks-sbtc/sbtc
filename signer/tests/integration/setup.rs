@@ -925,7 +925,7 @@ impl TestSweepSetup2 {
             .filter_map(|txid| self.client.get_mempool_entry(txid).unwrap())
             .map(|entry| {
                 let total = entry.fees.base.to_sat();
-                Fees::new_unchecked(total, entry.vsize)
+                Fees::new_unchecked(total, entry.weight.unwrap())
             })
             .max_by_key(|fees| fees.total);
 

@@ -42,12 +42,17 @@ fn compose_path(file_name: &str) -> String {
 pub struct TestContainersBuilder {
     /// Compose files to use
     compose_files: Vec<String>,
+    /// Bitcoin Core image tag, or the compose file's default when `None`
+    bitcoin_core_version: Option<&'static str>,
 }
 
 impl TestContainersBuilder {
     /// Create a new `TestContainersBuilder`
     pub fn new() -> Self {
-        Self { compose_files: vec![] }
+        Self {
+            compose_files: vec![],
+            bitcoin_core_version: None,
+        }
     }
     /// Add compose file
     fn with_compose(mut self, filename: &str) -> Self {
@@ -71,6 +76,14 @@ impl TestContainersBuilder {
     /// Start the test stack with only Bitcoin, panic if fails
     pub async fn start_bitcoin() -> TestContainers {
         Self::new().with_bitcoin().start().await
+    }
+    /// Start the test stack with only Bitcoin Core at the given image tag, panic if fails
+    pub async fn start_bitcoin_core(version: &'static str) -> TestContainers {
+        let builder = Self {
+            bitcoin_core_version: Some(version),
+            ..Self::new()
+        };
+        builder.with_bitcoin().start().await
     }
     /// Add Stacks compose stack
     fn with_stacks(self) -> Self {
@@ -102,7 +115,10 @@ pub struct TestContainers {
 impl TestContainers {
     /// Create a new `TestContainers`
     pub fn new(config: TestContainersBuilder) -> Self {
-        let compose = DockerCompose::with_local_client(&config.compose_files);
+        let mut compose = DockerCompose::with_local_client(&config.compose_files);
+        if let Some(version) = config.bitcoin_core_version {
+            compose = compose.with_env("BITCOIN_CORE_VERSION", version);
+        }
         Self {
             compose: ManuallyDrop::new(compose),
             down_on_drop: true,
@@ -261,7 +277,11 @@ impl BitcoinContainer {
                 // the miner script.
                 panic!("the chainstates snapshot didn't fund the faucet");
             } else {
-                faucet.generate_blocks(MIN_BLOCKCHAIN_HEIGHT);
+                // One block per call: on Bitcoin Core 31+ a single call
+                // for all of them can outlast the RPC client's timeout.
+                for _ in 0..MIN_BLOCKCHAIN_HEIGHT {
+                    faucet.generate_blocks(1);
+                }
             }
         }
 
