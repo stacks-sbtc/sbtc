@@ -1728,10 +1728,11 @@ mod tests {
             &[relay_public_key],
             GOSSIPSUB_MAX_TRANSMIT_SIZE,
         );
+        // A receiver's effective limit when its read buffer holds the next RPC.
         let mut receiver = manual_swarm(
             &receiver_key,
             &[relay_public_key],
-            GOSSIPSUB_MAX_TRANSMIT_SIZE,
+            GOSSIPSUB_MAX_TRANSMIT_SIZE - GOSSIPSUB_READ_BUFFER_SLACK,
         );
         for swarm in [&mut origin, &mut receiver] {
             let dial = DialOpts::unknown_peer_id().address(relay_addr.clone());

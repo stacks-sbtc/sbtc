@@ -279,6 +279,7 @@ pub const GOSSIPSUB_READ_BUFFER_SLACK: usize = 8 * 1024;
 /// Upper bound on the bytes gossipsub adds around relayed data. We measure 149.
 pub const GOSSIPSUB_RELAY_FRAME_OVERHEAD: usize = 256;
 
+/// Largest message data that we relay, leaving room for the frame and the read buffer slack.
 pub const GOSSIPSUB_MAX_RELAY_DATA_SIZE: usize =
     GOSSIPSUB_MAX_TRANSMIT_SIZE - GOSSIPSUB_READ_BUFFER_SLACK - GOSSIPSUB_RELAY_FRAME_OVERHEAD;
 
