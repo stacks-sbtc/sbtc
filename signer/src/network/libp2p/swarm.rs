@@ -52,6 +52,9 @@ const MAX_SUBSTREAMS_PER_CONNECTION: usize = 20;
 /// timeout is applied to both inbound and outbound connections.
 const NEGOTIATION_TIMEOUT_SECS: u64 = 10;
 
+/// Queue deadline for our publishes and relays. One dropped relay disconnects the peer.
+const GOSSIPSUB_QUEUE_DURATION_SECS: u64 = 5;
+
 /// Define the behaviors of the [`SignerSwarm`] libp2p network.
 ///
 /// The derive macro composes each behavior's `handle_established_*` call
@@ -201,6 +204,8 @@ impl SignerBehavior {
             .heartbeat_interval(Duration::from_secs(1)) // Default is 1 second
             .validation_mode(gossipsub::ValidationMode::Strict)
             .validate_messages()
+            .publish_queue_duration(Duration::from_secs(GOSSIPSUB_QUEUE_DURATION_SECS))
+            .forward_queue_duration(Duration::from_secs(GOSSIPSUB_QUEUE_DURATION_SECS))
             .max_transmit_size(max_transmit_size)
             .max_control_message_size(GOSSIPSUB_MAX_CONTROL_MESSAGE_SIZE)
             .max_control_messages_sent(GOSSIPSUB_MAX_GOSSIP_MESSAGE_IDS)
@@ -1882,6 +1887,80 @@ mod tests {
         poll_until(&mut receiver, timeout, is_after)
             .await
             .expect("the new connection did not deliver");
+
+        stop_signer(&ctx, task).await;
+    }
+
+    /// A peer that stops reading for a few seconds keeps its link and every relayed message.
+    #[test_log::test(tokio::test)]
+    async fn signers_keep_peers_that_pause_briefly() {
+        let mut rng = get_rng();
+        let origin_key = PrivateKey::new(&mut rng);
+        let relay_key = PrivateKey::new(&mut rng);
+        let receiver_key = PrivateKey::new(&mut rng);
+        let origin_public_key = PublicKey::from_private_key(&origin_key);
+        let relay_public_key = PublicKey::from_private_key(&relay_key);
+        let receiver_public_key = PublicKey::from_private_key(&receiver_key);
+        let relay_peer_id: PeerId = relay_public_key.into();
+
+        // The origin and the receiver connect only through the relay.
+        let relay_addr = Multiaddr::random_memory(&mut rng);
+        let allowed = [origin_public_key, receiver_public_key];
+        let (ctx, task) = start_signer(relay_key, &allowed, relay_addr.clone());
+        let mut origin = manual_swarm(
+            &origin_key,
+            &[relay_public_key],
+            GOSSIPSUB_MAX_TRANSMIT_SIZE,
+        );
+        let mut receiver = manual_swarm(
+            &receiver_key,
+            &[relay_public_key],
+            GOSSIPSUB_MAX_TRANSMIT_SIZE,
+        );
+        for swarm in [&mut origin, &mut receiver] {
+            let dial = DialOpts::unknown_peer_id().address(relay_addr.clone());
+            swarm.dial(dial.build()).unwrap();
+        }
+        receive_until(&mut origin, &mut receiver, None, Duration::from_secs(3)).await;
+
+        // About 850 KB, more than the yamux window, so relays queue while the receiver pauses.
+        let published: Vec<Vec<u8>> = (0..40)
+            .map(|_| {
+                let withdrawals: Vec<_> =
+                    (0..250).map(|_| random_withdrawal_id(&mut rng)).collect();
+                proto::Signed::from(signed_presign(&origin_key, &withdrawals)).encode_to_vec()
+            })
+            .collect();
+        for data in &published {
+            let gossipsub = &mut origin.behaviour_mut().gossipsub;
+            gossipsub.publish(TOPIC.hash(), data.clone()).unwrap();
+        }
+        // Longer than gossipsub's 1 s default forward deadline.
+        poll_until(&mut origin, Duration::from_millis(2500), |_| false).await;
+
+        let mut received = Vec::new();
+        let stopped_by = poll_until(&mut receiver, Duration::from_secs(5), |event| match event {
+            SwarmEvent::Behaviour(SignerBehaviorEvent::Gossipsub(gossipsub::Event::Message {
+                message,
+                ..
+            })) => {
+                received.push(message.data.clone());
+                received.len() == published.len()
+            }
+            SwarmEvent::ConnectionClosed { peer_id, .. } => *peer_id == relay_peer_id,
+            _ => false,
+        })
+        .await;
+        assert!(
+            !matches!(stopped_by, Some(SwarmEvent::ConnectionClosed { .. })),
+            "the relay disconnected the receiver after {} messages",
+            received.len()
+        );
+        assert_eq!(received.len(), published.len());
+        assert!(
+            received == published,
+            "relayed messages changed or reordered"
+        );
 
         stop_signer(&ctx, task).await;
     }
