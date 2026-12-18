@@ -1299,6 +1299,7 @@ pub async fn new_emily_setup() -> (EmilyClient, EmilyTables) {
         ("chainstate", &tables.chainstate),
         ("limit", &tables.limit),
         ("throttle", &tables.throttle),
+        ("withdrawn", &tables.withdrawn),
     ] {
         headers.insert(
             reqwest::header::HeaderName::from_str(&format!("x-context-{shortname}")).unwrap(),

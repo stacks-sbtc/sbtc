@@ -87,6 +87,15 @@ export class EmilyStack extends cdk.Stack {
             pointInTimeRecovery,
         );
 
+        const withdrawnTableId: string = 'WithdrawnTable';
+        const withdrawnTableName: string = EmilyStackUtils.getResourceName(withdrawnTableId, props);
+        const withdrawnTable: dynamodb.Table = this.createOrUpdateWithdrawnTable(
+            withdrawnTableId,
+            withdrawnTableName,
+            persistentResourceRemovalPolicy,
+            pointInTimeRecovery,
+        );
+
         if (!EmilyStackUtils.isTablesOnly()) {
             const operationLambda: lambda.Function = this.createOrUpdateOperationLambda(
                 depositTableName,
@@ -94,6 +103,7 @@ export class EmilyStack extends cdk.Stack {
                 chainstateTableName,
                 limitTableName,
                 throttleTableName,
+                withdrawnTableName,
                 persistentResourceRemovalPolicy,
                 props
             );
@@ -110,6 +120,7 @@ export class EmilyStack extends cdk.Stack {
             chainstateTable.grantReadWriteData(operationLambda);
             limitTable.grantReadWriteData(operationLambda);
             throttleTable.grantReadWriteData(operationLambda);
+            withdrawnTable.grantReadWriteData(operationLambda);
 
             const sanctionsBucket: s3.Bucket = this.createSanctionsBucket(
                 persistentResourceRemovalPolicy,
@@ -479,6 +490,35 @@ export class EmilyStack extends cdk.Stack {
     }
 
     /**
+     * Creates or updates a DynamoDB table for the accepted withdrawal amounts.
+     * @param {string} tableId The id of the table AWS resource.
+     * @param {string} tableName The name of the DynamoDB table.
+     * @returns {dynamodb.Table} The created or updated DynamoDB table.
+     * @post A DynamoDB table is returned without additional configuration.
+     */
+    createOrUpdateWithdrawnTable(
+        tableId: string,
+        tableName: string,
+        removalPolicy: cdk.RemovalPolicy,
+        pointInTimeRecovery: undefined | boolean,
+    ): dynamodb.Table {
+        return new dynamodb.Table(this, tableId, {
+            tableName: tableName,
+            partitionKey: {
+                name: 'Kind',
+                type: dynamodb.AttributeType.STRING,
+            },
+            sortKey: {
+                name: 'Id',
+                type: dynamodb.AttributeType.NUMBER,
+            },
+            removalPolicy: removalPolicy,
+            billingMode: dynamodb.BillingMode.PAY_PER_REQUEST, // On-demand provisioning
+            pointInTimeRecovery: pointInTimeRecovery,
+        });
+    }
+
+    /**
      * Creates or updates a DynamoDB table for limits.
      * @param {string} tableId The id of the table AWS resource.
      * @param {string} tableName The name of the DynamoDB table.
@@ -523,6 +563,7 @@ export class EmilyStack extends cdk.Stack {
         chainstateTableName: string,
         limitTableName: string,
         throttleTableName: string,
+        withdrawnTableName: string,
         removalPolicy: cdk.RemovalPolicy,
         props: EmilyStackProps,
     ): lambda.Function {
@@ -547,6 +588,7 @@ export class EmilyStack extends cdk.Stack {
                 CHAINSTATE_TABLE_NAME: chainstateTableName,
                 LIMIT_TABLE_NAME: limitTableName,
                 THROTTLEDOWN_TABLE_NAME: throttleTableName,
+                WITHDRAWN_TABLE_NAME: withdrawnTableName,
                 // Declare an environment variable that will be overwritten in local SAM
                 // deployments the AWS stack. SAM can only set environment variables that are
                 // already expected to be present in the lambda.

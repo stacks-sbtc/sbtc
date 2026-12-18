@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use clarity::vm::Value;
+use clarity::vm::types::TupleData;
 use test_case::test_case;
 
 use testing_emily_client::apis;
@@ -12,6 +14,9 @@ use testing_emily_client::models::{CreateWithdrawalRequestBody, WithdrawalParame
 use crate::common::StandardError;
 use crate::common::clean_test_setup;
 use crate::common::{batch_set_chainstates, new_test_chainstate, new_test_setup};
+
+const WITHDRAWAL_ACCEPT_WEBHOOK: &str =
+    include_str!("../../../../signer/tests/fixtures/withdrawal-accept-event.json");
 
 #[tokio::test]
 async fn empty_default_is_as_expected() {
@@ -335,7 +340,8 @@ async fn test_updating_account_limits_via_global_limit_works() {
     .map(|(account_name, limits)| (account_name.to_string(), limits.clone()))
     .collect();
     let expected_global_limits = Limits {
-        available_to_withdraw: Some(Some(112)),
+        // Nothing is counted until a new block starts the counting.
+        available_to_withdraw: Some(None),
         peg_cap: Some(Some(123)),
         per_deposit_minimum: Some(Some(654)),
         per_deposit_cap: Some(Some(456)),
@@ -440,7 +446,7 @@ async fn test_complete_rolling_withdrawal_limit_config_works(
     let (configuration, tables) = new_test_setup().await;
 
     let limits = Limits {
-        available_to_withdraw: Some(rolling_withdrawal_cap),
+        available_to_withdraw: Some(None),
         peg_cap: Some(None),
         per_deposit_minimum: Some(None),
         per_deposit_cap: Some(None),
@@ -468,72 +474,70 @@ async fn test_complete_rolling_withdrawal_limit_config_works(
     clean_test_setup(tables).await;
 }
 
-// Tests correctness of available_to_withdraw calculation in case, where there is no chainstate
-// on height (tip - window size).
-#[tokio::test]
-async fn test_available_to_withdraw_no_chainstate_in_db_at_target_height() {
-    let (configuration, tables) = new_test_setup().await;
-
-    // Set limits
-    let limits = Limits {
-        available_to_withdraw: Some(None),
-        peg_cap: Some(None),
-        per_deposit_minimum: Some(None),
-        per_deposit_cap: Some(None),
-        per_withdrawal_cap: Some(None),
-        rolling_withdrawal_blocks: Some(Some(100)),
-        rolling_withdrawal_cap: Some(Some(10_000)),
-        throttle_mode_initiator: Some(None),
-        account_caps: HashMap::new(),
-    };
-    // Set some chainstates to make set_limits work
-    let chainstates: Vec<Chainstate> = (0..110)
-        .map(|height| new_test_chainstate(height, height, 0))
+/// Builds a new block webhook with one withdrawal-accept event for each
+/// (request id, sweep height) pair.
+fn new_block_body(stacks_height: u64, burn_height: u64, accepts: &[(u64, u64)]) -> String {
+    let mut body: serde_json::Value = serde_json::from_str(WITHDRAWAL_ACCEPT_WEBHOOK).unwrap();
+    let template = body["events"][0].clone();
+    let events: Vec<serde_json::Value> = accepts
+        .iter()
+        .map(|&(request_id, sweep_height)| {
+            let tuple = TupleData::from_data(vec![
+                (
+                    "topic".into(),
+                    Value::string_ascii_from_bytes(b"withdrawal-accept".to_vec()).unwrap(),
+                ),
+                ("request-id".into(), Value::UInt(request_id.into())),
+                ("signer-bitmap".into(), Value::UInt(0)),
+                ("fee".into(), Value::UInt(0)),
+                (
+                    "bitcoin-txid".into(),
+                    Value::buff_from(vec![1; 32]).unwrap(),
+                ),
+                ("output-index".into(), Value::UInt(0)),
+                ("burn-hash".into(), Value::buff_from(vec![2; 32]).unwrap()),
+                ("burn-height".into(), Value::UInt(sweep_height.into())),
+                ("sweep-txid".into(), Value::buff_from(vec![3; 32]).unwrap()),
+            ])
+            .unwrap();
+            let raw_value = Value::Tuple(tuple).serialize_to_hex().unwrap();
+            let mut event = template.clone();
+            event["contract_event"]["raw_value"] = format!("0x{raw_value}").into();
+            event
+        })
         .collect();
-    let _ = batch_set_chainstates(&configuration, chainstates).await;
-
-    let result = apis::limits_api::set_limits(&configuration, limits.clone()).await;
-    assert!(result.is_ok());
-
-    // Create chainstates
-    let min_height = 1000;
-    let max_height = 1010;
-    let expected_chainstates: Vec<Chainstate> = (min_height..max_height + 1)
-        .map(|height| new_test_chainstate(height, height, 0))
-        .collect();
-    let _ = batch_set_chainstates(&configuration, expected_chainstates.clone()).await;
-
-    // Create withdrawal
-    // Setup test withdrawal transaction.
-    let request = CreateWithdrawalRequestBody {
-        amount: 1000,
-        parameters: Box::new(WithdrawalParameters { max_fee: 100 }),
-        recipient: "test_recepient".into(),
-        sender: "test_sender".into(),
-        request_id: 1,
-        stacks_block_hash: "test_hash".into(),
-        stacks_block_height: 1005,
-        txid: "test_txid".into(),
-    };
-
-    apis::withdrawal_api::create_withdrawal(&configuration, request.clone())
-        .await
-        .expect("Received an error after making a valid create withdrawal request api call.");
-
-    // Get limits and perform assertions
-    let limits = apis::limits_api::get_limits(&configuration).await;
-
-    assert!(limits.is_ok());
-    assert_eq!(limits.unwrap().available_to_withdraw, Some(Some(9000)));
-
-    clean_test_setup(tables).await;
+    body["events"] = events.into();
+    body["block_height"] = stacks_height.into();
+    body["burn_block_height"] = burn_height.into();
+    body["index_block_hash"] = format!("0x{stacks_height:064x}").into();
+    body.to_string()
 }
 
 #[tokio::test]
-async fn test_available_to_withdraw_success() {
+async fn test_available_to_withdraw_counts_accepted_withdrawals_in_window() {
     let (configuration, tables) = new_test_setup().await;
 
-    // Set limits
+    for (request_id, amount) in [(1, 1_000), (2, 999), (3, 1_000)] {
+        let request = CreateWithdrawalRequestBody {
+            amount,
+            parameters: Box::new(WithdrawalParameters { max_fee: 100 }),
+            recipient: "test_recipient".into(),
+            sender: "test_sender".into(),
+            request_id,
+            stacks_block_hash: "test_hash".into(),
+            stacks_block_height: 1,
+            txid: "test_txid".into(),
+        };
+        apis::withdrawal_api::create_withdrawal(&configuration, request)
+            .await
+            .expect("failed to create withdrawal");
+    }
+
+    // Counting starts at bitcoin height 100.
+    apis::new_block_api::new_block(&configuration, &new_block_body(1, 100, &[]))
+        .await
+        .expect("failed to send new block");
+
     let limits = Limits {
         available_to_withdraw: Some(None),
         peg_cap: Some(None),
@@ -545,65 +549,33 @@ async fn test_available_to_withdraw_success() {
         throttle_mode_initiator: Some(None),
         account_caps: HashMap::new(),
     };
-    // Set some chainstates to make set_limits work
-    let chainstates: Vec<Chainstate> = (0..12)
-        .map(|height| new_test_chainstate(height, height, 0))
-        .collect();
-    let _ = batch_set_chainstates(&configuration, chainstates).await;
-    let result = apis::limits_api::set_limits(&configuration, limits.clone()).await;
-    assert!(result.is_ok());
-
-    // Create chainstates
-    let min_bitcoin_height = 1_000_000;
-    let max_bitcoin_height = 1_000_020;
-    let stacks_block_per_bitcoin_block = 5;
-    let mut stacks_height = 2_000_000;
-    let mut chainstates: Vec<_> = Default::default();
-
-    for bitcoin_height in min_bitcoin_height..max_bitcoin_height {
-        for _ in 0..stacks_block_per_bitcoin_block {
-            let chainstate = new_test_chainstate(bitcoin_height, stacks_height, 0);
-            chainstates.push(chainstate);
-            stacks_height += 1;
-        }
-    }
-
-    let _ = batch_set_chainstates(&configuration, chainstates).await;
-
-    // Create withdrawals
-
-    // bitcoin heights in window: [1_000_010;1_000_019] (both sides including)
-    // stacks heights in window: [2_000_050;2_000_099] (both sides including)
-
-    // Here we put different amount to withdrawals that should be included in window and to ones that shouldn't.
-    // Thus, if total sum is correct, then only correct withdrawals was counted
-    for (stacks_height, amount) in [
-        (2_000_050, 1000),
-        (2_000_049, 999),
-        (2_000_099, 1000),
-        (2_000_070, 1000),
-    ] {
-        let request = CreateWithdrawalRequestBody {
-            amount,
-            parameters: Box::new(WithdrawalParameters { max_fee: 100 }),
-            recipient: "test_recepient".into(),
-            sender: "test_sender".into(),
-            request_id: stacks_height,
-            stacks_block_hash: "test_hash".into(),
-            stacks_block_height: stacks_height,
-            txid: "test_txid".into(),
-        };
-
-        apis::withdrawal_api::create_withdrawal(&configuration, request.clone())
-            .await
-            .expect("Received an error after making a valid create withdrawal request api call.");
-    }
-
-    // Get limits and perform assertions
-    let limits = apis::limits_api::get_limits(&configuration)
+    apis::limits_api::set_limits(&configuration, limits)
         .await
-        .expect("failed to get limits during a valid api call");
-    assert_eq!(limits.available_to_withdraw, Some(Some(7000)));
+        .expect("failed to set limits");
+
+    // The window [100, 109] starts where counting started, so it may miss
+    // withdrawals.
+    apis::new_block_api::new_block(&configuration, &new_block_body(2, 109, &[]))
+        .await
+        .expect("failed to send new block");
+    let limits = apis::limits_api::get_limits(&configuration).await.unwrap();
+    assert_eq!(limits.available_to_withdraw, Some(None));
+
+    // The window is [111, 120], so request 2 is swept just before it.
+    // Request 4 is unknown to Emily and is skipped.
+    let body = new_block_body(3, 120, &[(1, 111), (2, 110), (3, 120), (4, 115)]);
+    apis::new_block_api::new_block(&configuration, &body)
+        .await
+        .expect("failed to send new block");
+    let limits = apis::limits_api::get_limits(&configuration).await.unwrap();
+    assert_eq!(limits.available_to_withdraw, Some(Some(8_000)));
+
+    // A retried block is not counted twice.
+    apis::new_block_api::new_block(&configuration, &body)
+        .await
+        .expect("failed to send new block");
+    let limits = apis::limits_api::get_limits(&configuration).await.unwrap();
+    assert_eq!(limits.available_to_withdraw, Some(Some(8_000)));
 
     clean_test_setup(tables).await;
 }

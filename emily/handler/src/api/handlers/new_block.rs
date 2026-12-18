@@ -120,6 +120,9 @@ pub async fn new_block(
         )
         .await?;
 
+        accessors::start_counting_withdrawals(&context, new_block_event.burn_block_height as u64)
+            .await?;
+
         if events.is_empty() {
             // If there are no events to process, we return early with a 200 OK
             // status code so that the node does not retry the webhook.
@@ -132,6 +135,7 @@ pub async fn new_block(
         let mut completed_deposits = Vec::new();
         let mut updated_withdrawals = Vec::new();
         let mut created_withdrawals = Vec::new();
+        let mut accepted_withdrawals = Vec::new();
 
         for (ev, txid) in events {
             let tx_info = TxInfo {
@@ -153,6 +157,7 @@ pub async fn new_block(
                     }
                 }
                 Ok(RegistryEvent::WithdrawalAccept(event)) => {
+                    accepted_withdrawals.push((event.request_id, event.sweep_block_height));
                     updated_withdrawals.push(handle_withdrawal_accept(event))
                 }
                 Ok(RegistryEvent::WithdrawalReject(event)) => {
@@ -217,6 +222,10 @@ pub async fn new_block(
                 "failed to update withdrawals in Emily",
             )
             .await?;
+        }
+
+        for (request_id, sweep_block_height) in accepted_withdrawals {
+            count_withdrawal_accept(&context, request_id, sweep_block_height).await?;
         }
 
         // Respond.
@@ -308,6 +317,25 @@ fn handle_withdrawal_accept(event: WithdrawalAcceptEvent) -> WithdrawalUpdate {
         expected_fulfillment_info: None,
         status_message: format!("Included in block {}", event.block_id.to_hex()),
     }
+}
+
+/// Adds an accepted withdrawal to the amount withdrawn at its sweep height.
+#[tracing::instrument(skip(context))]
+async fn count_withdrawal_accept(
+    context: &EmilyContext,
+    request_id: u64,
+    sweep_block_height: u64,
+) -> Result<(), Error> {
+    let amount = match accessors::get_withdrawal_entry(context, &request_id).await {
+        Ok(withdrawal) => withdrawal.amount,
+        Err(error @ Error::AwsSdkDynamoDbQuery(_)) => return Err(error),
+        // Retrying likely won't fix the rest, and would block later blocks.
+        Err(error) => {
+            tracing::error!(%error, "could not count the accepted withdrawal");
+            return Ok(());
+        }
+    };
+    accessors::count_accepted_withdrawal(context, request_id, amount, sweep_block_height).await
 }
 
 /// Processes a withdrawal creation event by preparing the data to be stored.

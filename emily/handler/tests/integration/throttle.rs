@@ -22,7 +22,7 @@ async fn base_flow() {
 
     // Set some limits first
     let limits = Limits {
-        available_to_withdraw: Some(Some(10_000_000_000)),
+        available_to_withdraw: Some(None),
         peg_cap: Some(None),
         per_deposit_minimum: Some(None),
         per_deposit_cap: Some(None),

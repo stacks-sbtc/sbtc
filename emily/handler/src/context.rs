@@ -33,6 +33,8 @@ pub struct Settings {
     pub throttle_table_name: String,
     /// Limit table name.
     pub limit_table_name: String,
+    /// Withdrawn table name.
+    pub withdrawn_table_name: String,
     /// The default global limits for the system.
     pub default_limits: AccountLimits,
     /// Whether the lambda is expecting transactions on mainnet.
@@ -69,6 +71,7 @@ impl fmt::Debug for EmilyContext {
             )
             .field("limit_table_name", &self.settings.limit_table_name)
             .field("throttle_table_name", &self.settings.throttle_table_name)
+            .field("withdrawn_table_name", &self.settings.withdrawn_table_name)
             .field("default_limits", &self.settings.default_limits)
             .field("is_mainnet", &self.settings.is_mainnet)
             .field("version", &self.settings.version)
@@ -97,6 +100,7 @@ impl Settings {
             chainstate_table_name: env::var("CHAINSTATE_TABLE_NAME")?,
             limit_table_name: env::var("LIMIT_TABLE_NAME")?,
             throttle_table_name: env::var("THROTTLEDOWN_TABLE_NAME")?,
+            withdrawn_table_name: env::var("WITHDRAWN_TABLE_NAME")?,
             default_limits: AccountLimits {
                 peg_cap: env::var("DEFAULT_PEG_CAP")
                     .ok()
@@ -167,8 +171,14 @@ impl EmilyContext {
             .build();
         let dynamodb_client = Client::new(&sdk_config);
 
-        let tables_to_find: Vec<&str> =
-            vec!["Deposit", "Chainstate", "Withdrawal", "Limit", "Throttle"];
+        let tables_to_find: Vec<&str> = vec![
+            "Deposit",
+            "Chainstate",
+            "Withdrawal",
+            "Limit",
+            "Throttle",
+            "Withdrawn",
+        ];
         let mut table_name_map: HashMap<&str, String> = HashMap::new();
 
         if skip_tables {
@@ -221,6 +231,10 @@ impl EmilyContext {
                 throttle_table_name: table_name_map
                     .get("Throttle")
                     .expect("Couldn't find valid throttle table table in existing table list.")
+                    .to_string(),
+                withdrawn_table_name: table_name_map
+                    .get("Withdrawn")
+                    .expect("Couldn't find valid withdrawn table in existing table list.")
                     .to_string(),
                 default_limits: AccountLimits::default(),
                 is_mainnet: false,

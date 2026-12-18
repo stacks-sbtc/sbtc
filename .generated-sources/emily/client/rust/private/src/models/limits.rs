@@ -17,7 +17,7 @@ pub struct Limits {
     /// Represents the individual limits for requests coming from different accounts.
     #[serde(rename = "accountCaps")]
     pub account_caps: std::collections::HashMap<String, models::AccountLimits>,
-    /// Total amount sBTC still available for withdrawals in current window. All withdrawals except rejected counted here
+    /// Total amount of sBTC still available for withdrawals in the current window. Only accepted withdrawals count, by their sweep height. Null until every withdrawal in the window is counted.
     #[serde(
         rename = "availableToWithdraw",
         default,
