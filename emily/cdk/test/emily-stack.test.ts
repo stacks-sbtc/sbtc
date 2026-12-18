@@ -98,6 +98,7 @@ describe('EmilyStack Test', () => {
                 expect(environment.CHAINSTATE_TABLE_NAME).toMatch(`ChainstateTable-account-region-${Constants.UNIT_TEST_STAGE_NAME}`);
                 expect(environment.LIMIT_TABLE_NAME).toMatch(`LimitTable-account-region-${Constants.UNIT_TEST_STAGE_NAME}`);
                 expect(environment.THROTTLEDOWN_TABLE_NAME).toMatch(`ThrottleTable-account-region-${Constants.UNIT_TEST_STAGE_NAME}`);
+                expect(environment.WITHDRAWN_TABLE_NAME).toMatch(`WithdrawnTable-account-region-${Constants.UNIT_TEST_STAGE_NAME}`);
                 expect(environment.IS_LOCAL).toEqual("false");
                 expect(environment.IS_MAINNET).toEqual("false");
                 expect(environment.DEPLOYER_ADDRESS).toEqual("SN3R84XZYA63QS28932XQF3G1J8R9PC3W76P9CSQS");

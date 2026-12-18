@@ -5,8 +5,11 @@ use argon2::{
     password_hash::{PasswordHasher as _, SaltString},
 };
 
-use aws_sdk_dynamodb::types::AttributeValue;
+use aws_sdk_dynamodb::error::SdkError;
+use aws_sdk_dynamodb::operation::put_item::PutItemError;
+use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::types::error::ConditionalCheckFailedException;
+use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem, Update};
 use serde_dynamo::Item;
 use std::collections::HashMap;
 use strum::IntoEnumIterator as _;
@@ -32,8 +35,8 @@ use super::entries::{DepositStatusEntry, WithdrawalStatusEntry};
 use super::entries::{
     EntryTrait, KeyTrait, TableIndexTrait, VersionedEntryTrait, VersionedTableIndexTrait,
     chainstate::{
-        ApiStateEntry, ApiStatus, ChainstateByBitcoinHeightTableSecondaryIndex, ChainstateEntry,
-        ChainstateTablePrimaryIndex, SpecialApiStateIndex,
+        ApiStateEntry, ApiStatus, ChainstateEntry, ChainstateTablePrimaryIndex,
+        SpecialApiStateIndex,
     },
     deposit::{
         DepositEntry, DepositEntryKey, DepositInfoEntry, DepositTablePrimaryIndex,
@@ -46,6 +49,10 @@ use super::entries::{
 };
 use crate::database::entries::throttle::{
     ThrottleKeyEntry, ThrottleKeyEntryKey, ThrottleTablePrimaryIndex,
+};
+use crate::database::entries::withdrawn::{
+    COUNTED_KIND, COUNTING_SINCE_KIND, HEIGHT_ATTRIBUTE, TOTAL_ATTRIBUTE, TOTAL_KIND,
+    WithdrawnEntryKey, WithdrawnTablePrimaryIndex,
 };
 use crate::{
     api::models::common::{DepositStatus, WithdrawalStatus},
@@ -769,45 +776,6 @@ pub async fn set_api_state(context: &EmilyContext, api_state: &ApiStateEntry) ->
 
 // Limits ----------------------------------------------------------------------
 
-/// Returns height of oldest stacks block anchored to given bitcoin block
-async fn get_oldest_stacks_block_for_bitcoin_block(
-    context: &EmilyContext,
-    bitcoin_height: u64,
-) -> Result<u64, Error> {
-    query_with_partition_key::<ChainstateByBitcoinHeightTableSecondaryIndex>(
-        context,
-        &bitcoin_height,
-        None,
-        None,
-    )
-    .await?
-    .0
-    .iter()
-    .min_by_key(|entry| entry.key.stacks_block_height)
-    .map(|entry| entry.key.stacks_block_height)
-    .ok_or(Error::NotFound)
-}
-
-// Returns oldest stacks block height, anchored to some block in range
-// [range_start_bitcoin_height; range_end_bitcoin_height] (both sides inclusive)
-// If no stacks block is found, returns Error::NotFound.
-#[tracing::instrument(skip(context))]
-async fn get_oldest_stacks_block_in_range(
-    context: &EmilyContext,
-    range_start_bitcoin_height: u64,
-    range_end_bitcoin_height: u64,
-) -> Result<u64, Error> {
-    debug_assert!(range_start_bitcoin_height <= range_end_bitcoin_height);
-    for height in range_start_bitcoin_height..(range_end_bitcoin_height + 1) {
-        if let Ok(stacks_height) = get_oldest_stacks_block_for_bitcoin_block(context, height).await
-        {
-            return Ok(stacks_height);
-        }
-    }
-    warn!("No Stacks block found in range");
-    Err(Error::NotFound)
-}
-
 #[tracing::instrument(skip(context))]
 async fn calculate_sbtc_left_for_withdrawals(
     context: &EmilyContext,
@@ -821,32 +789,32 @@ async fn calculate_sbtc_left_for_withdrawals(
         return Ok(None);
     };
     let chaintip = get_api_state(context).await?.chaintip();
-    tracing::info!("chainstate retrieved successfully");
     let bitcoin_tip = chaintip.bitcoin_height.ok_or(Error::NotFound)?;
-    tracing::info!("Bitcoin tip retrieved successfully");
-    let bitcoin_end_block = bitcoin_tip.saturating_sub(rolling_withdrawal_blocks.saturating_sub(1));
+    // The signers cap the window at u16::MAX blocks.
+    let window_blocks = rolling_withdrawal_blocks.min(u64::from(u16::MAX));
+    let window_start = bitcoin_tip.saturating_sub(window_blocks.saturating_sub(1));
 
-    let minimum_stacks_height_in_window =
-        get_oldest_stacks_block_in_range(context, bitcoin_end_block, bitcoin_tip).await?;
-
-    let all_statuses_except_failed: Vec<_> = WithdrawalStatus::iter()
-        .filter(|status| *status != WithdrawalStatus::Failed)
-        .collect();
-
-    let mut total_withdrawn = 0u64;
-    for status in all_statuses_except_failed {
-        let withdrawals = get_all_withdrawal_entries_modified_from_height_with_status(
-            context,
-            &status,
-            minimum_stacks_height_in_window,
-            None,
-        )
-        .await?;
-        tracing::info!("Withdrawal entries retrieved successfully");
-        for withdrawal in withdrawals {
-            total_withdrawn = total_withdrawn.saturating_add(withdrawal.amount);
+    // Accepts swept at or before the counting start may have been missed.
+    match get_counting_since(context).await {
+        Ok(height) if height < window_start => {}
+        Ok(_) | Err(Error::NotFound) => {
+            debug!(%window_start, "withdrawals in the window are not all counted yet");
+            return Ok(None);
         }
+        Err(error) => return Err(error),
     }
+
+    let totals = query_all_with_partition_and_sort_key::<WithdrawnTablePrimaryIndex>(
+        context,
+        &TOTAL_KIND.to_string(),
+        &window_start,
+        ">=",
+        None,
+    )
+    .await?;
+    let total_withdrawn = totals
+        .iter()
+        .fold(0u64, |sum, entry| sum.saturating_add(entry.total));
     Ok(Some(rolling_withdrawal_cap.saturating_sub(total_withdrawn)))
 }
 
@@ -1096,6 +1064,115 @@ pub async fn verify_throttle_key(
     Ok(KeyVerificationResult::Eligible(key.name))
 }
 
+// Withdrawn -------------------------------------------------------------------
+
+/// The key attributes of a withdrawn table item.
+fn withdrawn_key(kind: &str, id: u64) -> [(&'static str, AttributeValue); 2] {
+    [
+        (
+            WithdrawnEntryKey::PARTITION_KEY_NAME,
+            AttributeValue::S(kind.to_string()),
+        ),
+        (
+            WithdrawnEntryKey::SORT_KEY_NAME,
+            AttributeValue::N(id.to_string()),
+        ),
+    ]
+}
+
+/// Records the bitcoin height accepted withdrawals are counted from, if
+/// it is not recorded yet.
+pub async fn start_counting_withdrawals(
+    context: &EmilyContext,
+    bitcoin_height: u64,
+) -> Result<(), Error> {
+    let [(pk_name, pk), (sk_name, sk)] = withdrawn_key(COUNTING_SINCE_KIND, 0);
+    let result = context
+        .dynamodb_client
+        .put_item()
+        .table_name(&context.settings.withdrawn_table_name)
+        .item(pk_name, pk)
+        .item(sk_name, sk)
+        .item(
+            HEIGHT_ATTRIBUTE,
+            AttributeValue::N(bitcoin_height.to_string()),
+        )
+        .condition_expression("attribute_not_exists(#pk)")
+        .expression_attribute_names("#pk", pk_name)
+        .send()
+        .await;
+    match result.map_err(SdkError::into_service_error) {
+        Ok(_) | Err(PutItemError::ConditionalCheckFailedException(_)) => Ok(()),
+        Err(error) => Err(Error::AwsSdkDynamoDbPutItem(Box::new(error))),
+    }
+}
+
+/// Gets the bitcoin height accepted withdrawals are counted from.
+async fn get_counting_since(context: &EmilyContext) -> Result<u64, Error> {
+    let key = WithdrawnEntryKey {
+        kind: COUNTING_SINCE_KIND.to_string(),
+        id: 0,
+    };
+    get_entry::<WithdrawnTablePrimaryIndex>(context, &key)
+        .await?
+        .height
+        .ok_or(Error::NotFound)
+}
+
+/// Adds the amount of an accepted withdrawal to the total at its sweep
+/// height. Does nothing if the request was already counted.
+pub async fn count_accepted_withdrawal(
+    context: &EmilyContext,
+    request_id: u64,
+    amount: u64,
+    sweep_block_height: u64,
+) -> Result<(), Error> {
+    let table_name = &context.settings.withdrawn_table_name;
+    let [(pk_name, pk), (sk_name, sk)] = withdrawn_key(COUNTED_KIND, request_id);
+    let marker = Put::builder()
+        .table_name(table_name)
+        .item(pk_name, pk)
+        .item(sk_name, sk)
+        .condition_expression("attribute_not_exists(#pk)")
+        .expression_attribute_names("#pk", pk_name)
+        .build()?;
+
+    let [(pk_name, pk), (sk_name, sk)] = withdrawn_key(TOTAL_KIND, sweep_block_height);
+    let total = Update::builder()
+        .table_name(table_name)
+        .key(pk_name, pk)
+        .key(sk_name, sk)
+        .update_expression("ADD #total :amount")
+        .expression_attribute_names("#total", TOTAL_ATTRIBUTE)
+        .expression_attribute_values(":amount", AttributeValue::N(amount.to_string()))
+        .build()?;
+
+    let result = context
+        .dynamodb_client
+        .transact_write_items()
+        .transact_items(TransactWriteItem::builder().put(marker).build())
+        .transact_items(TransactWriteItem::builder().update(total).build())
+        .send()
+        .await;
+
+    let Err(error) = result else {
+        return Ok(());
+    };
+    // The marker is the first item, so its condition failing means the
+    // request was already counted.
+    if let Some(TransactWriteItemsError::TransactionCanceledException(cancelled)) =
+        error.as_service_error()
+        && cancelled
+            .cancellation_reasons()
+            .first()
+            .and_then(|reason| reason.code())
+            == Some("ConditionalCheckFailed")
+    {
+        return Ok(());
+    }
+    Err(Box::new(error).into())
+}
+
 // Testing ---------------------------------------------------------------------
 
 /// Wipes all the tables.
@@ -1107,6 +1184,7 @@ pub async fn wipe_all_tables(context: &EmilyContext) -> Result<(), Error> {
     wipe_chainstate_table(context).await?;
     wipe_limit_table(context).await?;
     wipe_throttle_table(context).await?;
+    wipe::<WithdrawnTablePrimaryIndex>(context).await?;
     Ok(())
 }
 

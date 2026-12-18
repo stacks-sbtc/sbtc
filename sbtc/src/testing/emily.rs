@@ -33,6 +33,8 @@ pub struct EmilyTables {
     pub limit: String,
     /// Throttle table name
     pub throttle: String,
+    /// Withdrawn table name
+    pub withdrawn: String,
 }
 
 impl EmilyTables {
@@ -44,13 +46,14 @@ impl EmilyTables {
     }
 
     /// Get the list of tables
-    pub fn tables(&self) -> [&str; 5] {
+    pub fn tables(&self) -> [&str; 6] {
         [
             &self.chainstate,
             &self.deposit,
             &self.limit,
             &self.withdrawal,
             &self.throttle,
+            &self.withdrawn,
         ]
     }
 
@@ -97,7 +100,14 @@ async fn create_tables(client: &Client, table_prefix: &str) -> EmilyTables {
 
     join_all(futs).await;
 
-    let tables_to_find = vec!["Deposit", "Chainstate", "Withdrawal", "Limit", "Throttle"];
+    let tables_to_find = vec![
+        "Deposit",
+        "Chainstate",
+        "Withdrawal",
+        "Limit",
+        "Throttle",
+        "Withdrawn",
+    ];
     let mut table_name_map: HashMap<&str, String> = HashMap::new();
 
     for (resource, name) in tables {
@@ -115,6 +125,7 @@ async fn create_tables(client: &Client, table_prefix: &str) -> EmilyTables {
         chainstate: table_name_map.remove("Chainstate").unwrap().to_string(),
         limit: table_name_map.remove("Limit").unwrap().to_string(),
         throttle: table_name_map.remove("Throttle").unwrap().to_string(),
+        withdrawn: table_name_map.remove("Withdrawn").unwrap().to_string(),
     };
     if !table_name_map.is_empty() {
         panic!("some Emily tables are unknown");

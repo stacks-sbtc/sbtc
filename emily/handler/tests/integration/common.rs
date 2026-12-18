@@ -41,6 +41,7 @@ pub async fn new_test_setup() -> (Configuration, EmilyTables) {
         ("chainstate", &tables.chainstate),
         ("limit", &tables.limit),
         ("throttle", &tables.throttle),
+        ("withdrawn", &tables.withdrawn),
     ] {
         headers.insert(
             reqwest::header::HeaderName::from_str(&format!("x-context-{shortname}")).unwrap(),

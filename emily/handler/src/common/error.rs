@@ -10,7 +10,8 @@ use aws_sdk_dynamodb::{
     error::SdkError,
     operation::{
         delete_item::DeleteItemError, get_item::GetItemError, put_item::PutItemError,
-        query::QueryError, scan::ScanError, update_item::UpdateItemError,
+        query::QueryError, scan::ScanError, transact_write_items::TransactWriteItemsError,
+        update_item::UpdateItemError,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -249,11 +250,14 @@ pub enum Error {
     #[error("Could not deleting an item in DynamoDB; {0}")]
     AwsSdkDynamoDbDeleteItem(#[source] Box<DeleteItemError>),
 
+    /// This happens when a DynamoDB "TransactWriteItems" operation fails.
+    #[error("Could not complete TransactWriteItems operation on DynamoDB; {0}")]
+    AwsSdkDynamoDbTransactWriteItems(#[from] Box<SdkError<TransactWriteItemsError>>),
+
     /// This happens when we fail to build a request object when trying to
     /// interact with DynamoDB. For example, when deleting entries in the
     /// database in our tests, we build a request object and that operation
     /// may fail with this error.
-    #[cfg(feature = "testing")]
     #[error("{0}")]
     DynamoDbBuild(#[from] aws_sdk_dynamodb::error::BuildError),
 
@@ -298,9 +302,9 @@ impl Error {
             Error::AwsSdkDynamoDbPutItem(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Error::AwsSdkDynamoDbQuery(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Error::AwsSdkDynamoDbScan(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Error::AwsSdkDynamoDbTransactWriteItems(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Error::AwsSdkDynamoDbUpdateItem(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Error::TooManyThrottleEntries(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            #[cfg(feature = "testing")]
             Error::DynamoDbBuild(_) => StatusCode::INTERNAL_SERVER_ERROR,
             #[cfg(feature = "testing")]
             Error::AwsSdkDynamoDbBatchWriteItem(_) => StatusCode::INTERNAL_SERVER_ERROR,

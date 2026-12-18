@@ -70,6 +70,8 @@ pub mod withdrawal;
 
 /// Throttle keys table entries.
 pub mod throttle;
+/// Withdrawn table entries.
+pub mod withdrawn;
 
 // Event structure
 // -----------------------------------------------------------------------------

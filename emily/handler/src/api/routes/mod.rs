@@ -169,6 +169,9 @@ fn with_context(
         if let Some(h) = get_header("x-context-throttle") {
             context.settings.throttle_table_name = h;
         }
+        if let Some(h) = get_header("x-context-withdrawn") {
+            context.settings.withdrawn_table_name = h;
+        }
 
         context
     })

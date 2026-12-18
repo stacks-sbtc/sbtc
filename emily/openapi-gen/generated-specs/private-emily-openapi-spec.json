@@ -3297,7 +3297,7 @@
           "availableToWithdraw": {
             "type": "integer",
             "format": "int64",
-            "description": "Total amount sBTC still available for withdrawals in current window. All withdrawals except rejected\ncounted here",
+            "description": "Total amount of sBTC still available for withdrawals in the current window. Only accepted\nwithdrawals count, by their sweep height. Null until every withdrawal in the window is counted.",
             "nullable": true,
             "minimum": 0
           },
