@@ -167,9 +167,9 @@ pub fn read_segment_into(
 ///
 /// ## Implementation Notes
 /// This function doesn't perform additional allocation beyond what's already
-/// allocated in the segment. All integer calculations are performed using plain
-/// addition which won't overflow given the constraints on offset and bitmap
-/// size enforced by earlier validation.
+/// allocated in the segment. The per-bit value is computed with checked
+/// addition and returns [`DecodeError::ArithmeticOverflow`] if a large decoded
+/// offset plus the bitmap position would exceed `u64::MAX`.
 fn decode_bitmap(offset: u64, bitmap: &[u8], segment: &mut Segment) -> Result<(), DecodeError> {
     // Process each bit in the bitmap to reconstruct original values.
     // 1. Iterate over each byte in the bitmap
@@ -185,7 +185,10 @@ fn decode_bitmap(offset: u64, bitmap: &[u8], segment: &mut Segment) -> Result<()
                 // Convert bitmap position to value:
                 // - Add offset (base of the segment)
                 // - Add position + 1 (converting 0-based bit to 1-based value)
-                let value = offset + (position as u64) + 1;
+                let value = offset
+                    .checked_add(position as u64)
+                    .and_then(|v| v.checked_add(1))
+                    .ok_or(DecodeError::ArithmeticOverflow)?;
                 segment.try_insert(value)?;
             }
         }
@@ -347,6 +350,24 @@ mod tests {
             result,
             Err(DecodeError::ArithmeticOverflow),
             "expected arithmetic overflow when offset calculation exceeds u64::MAX"
+        );
+    }
+
+    /// Test to verify overflow handling in the bitmap value calculation.
+    #[test]
+    fn test_bitmap_value_overflow() {
+        // offset = u64::MAX (LEB128), payload length = 1, bitmap bit 0 set.
+        // The decoded value would be offset + position + 1 = u64::MAX + 1,
+        // which must be rejected rather than overflowing.
+        let bytes = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x01, 0x01];
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+
+        let result = super::read_segment_into(&mut cursor, 0);
+
+        assert_matches!(
+            result,
+            Err(DecodeError::ArithmeticOverflow),
+            "expected arithmetic overflow when bitmap value calculation exceeds u64::MAX"
         );
     }
 }
