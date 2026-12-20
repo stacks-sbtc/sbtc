@@ -48,6 +48,7 @@ use crate::DEPOSIT_DUST_LIMIT;
 use crate::MAX_BITCOIN_BLOCK_VSIZE;
 use crate::MAX_DEPOSITS_PER_BITCOIN_PACKAGE;
 use crate::MAX_MEMPOOL_PACKAGE_TX_COUNT;
+use crate::MAX_WITHDRAWALS_PER_BITCOIN_PACKAGE;
 use crate::bitcoin::op_return::FeeAssessmentMethod;
 use crate::bitcoin::op_return::OpReturnVersion;
 use crate::bitcoin::packaging::Weighted;
@@ -477,7 +478,11 @@ impl SbtcRequests {
             .filter_deposits(&self.deposits)
             .into_iter()
             .take(MAX_DEPOSITS_PER_BITCOIN_PACKAGE);
-        let withdrawals = request_preprocessor.preprocess_withdrawals(&self.withdrawals);
+        // Sorted by request ID, so the oldest withdrawals come first.
+        let withdrawals = request_preprocessor
+            .preprocess_withdrawals(&self.withdrawals)
+            .into_iter()
+            .take(MAX_WITHDRAWALS_PER_BITCOIN_PACKAGE);
 
         // Create a list of requests where each request can be approved on its own.
         let items = deposits.chain(withdrawals);
@@ -5366,6 +5371,50 @@ mod tests {
     }
 
     #[test]
+    fn construct_transactions_limits_package_withdrawals() {
+        const NUM_WITHDRAWALS: usize = MAX_WITHDRAWALS_PER_BITCOIN_PACKAGE + 20;
+        // Listed newest first, to check that the oldest ones are kept.
+        let withdrawals: Vec<WithdrawalRequest> = (0..NUM_WITHDRAWALS as u64)
+            .rev()
+            .map(|id| create_withdrawal(1_000, 10_000, 0).wid(id))
+            .collect();
+
+        let requests = SbtcRequests {
+            deposits: Vec::new(),
+            withdrawals,
+            signer_state: SignerBtcState {
+                output_key_set: SignerUtxoKeySet::V1(generate_x_only_public_key()),
+                utxo: SignerUtxo {
+                    outpoint: OutPoint::null(),
+                    amount: 100000000,
+                    key_set: SignerUtxoKeySet::V1(generate_x_only_public_key()),
+                },
+                fee_rate: 1.0,
+                last_fees: None,
+                op_return_version: OpReturnVersion::V1,
+                magic_bytes: [0; 2],
+            },
+            accept_threshold: 10,
+            num_signers: 14,
+            signer_utxo_signers: InputSigners::unconstrained(),
+            sbtc_limits: SbtcLimits::unlimited(),
+            max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
+        };
+
+        let transactions = requests.construct_transactions().unwrap();
+        let mut request_ids: Vec<u64> = transactions
+            .iter()
+            .flat_map(|transaction| transaction.requests.iter())
+            .filter_map(RequestRef::as_withdrawal)
+            .map(|withdrawal| withdrawal.request_id)
+            .collect();
+        request_ids.sort();
+
+        let expected: Vec<u64> = (0..MAX_WITHDRAWALS_PER_BITCOIN_PACKAGE as u64).collect();
+        assert_eq!(request_ids, expected);
+    }
+
+    #[test]
     fn construct_transactions_limits_package_vsize() {
         const NUM_DEPOSITS: usize = MAX_DEPOSITS_PER_BITCOIN_PACKAGE + 1;
         // We set the signer bitmap to 3, so that each deposit is
@@ -5377,16 +5426,9 @@ mod tests {
             std::iter::repeat_with(|| create_deposit(10_000, 10_000, 3))
                 .take(NUM_DEPOSITS)
                 .collect();
-        // Each withdrawal request weighs about 31 vbytes (with the first
-        // adding 51 vbytes). So, this would add about 124000 vbytes to the
-        // transaction size, putting it over the bitcoin limit. This means
-        // many of these should be excluded from the transaction package,
-        // respecting the bitcoin limit.
-        //
-        // The packager is supposed to make sure that the transaction
-        // package vsize is under the bitcoin limit. We ensure lots of votes
-        // against the requests so that it constructs several transactions
-        // while staying within the package limits.
+        // The withdrawal cap keeps all but MAX_WITHDRAWALS_PER_BITCOIN_PACKAGE
+        // of these out, so the package stays well under the vsize limit.
+        // The votes against make the packager build several transactions.
         const MAX_WITHDRAWALS: usize = 4000;
         let withdrawals: Vec<WithdrawalRequest> = (0..MAX_WITHDRAWALS)
             .map(|id| create_withdrawal(1_000, 10_000, 1 << (id % 14)).wid(id as u64))
@@ -5427,8 +5469,8 @@ mod tests {
         let total_vsize: u32 = transactions.iter().map(|tx| tx.tx_vsize).sum();
         more_asserts::assert_le!(total_vsize, MEMPOOL_MAX_PACKAGE_SIZE);
 
-        // Now we double-check that some withdrawal requests were excluded,
-        // while other were included.
+        // Some withdrawal requests were excluded by the cap, and others
+        // were included.
         let num_requests = transactions
             .iter()
             .map(|tx| tx.requests.len())

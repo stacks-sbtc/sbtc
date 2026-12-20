@@ -1843,6 +1843,28 @@ impl PgRead {
         .map_err(Error::SqlxQuery)
     }
 
+    async fn get_withdrawal_request_bitcoin_height<'e, E>(
+        executor: &'e mut E,
+        id: &model::QualifiedRequestId,
+    ) -> Result<Option<BitcoinBlockHeight>, Error>
+    where
+        &'e mut E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query_scalar::<_, BitcoinBlockHeight>(
+            r#"
+            SELECT bitcoin_block_height
+            FROM sbtc_signer.withdrawal_requests
+            WHERE request_id = $1
+              AND block_hash = $2
+            "#,
+        )
+        .bind(i64::try_from(id.request_id).map_err(Error::ConversionDatabaseInt)?)
+        .bind(id.block_hash)
+        .fetch_optional(executor)
+        .await
+        .map_err(Error::SqlxQuery)
+    }
+
     async fn get_withdrawal_request_report<'e, E>(
         executor: &'e mut E,
         bitcoin_chain_tip: &model::BitcoinBlockHash,
@@ -3178,6 +3200,14 @@ impl DbRead for PgStore {
         .await
     }
 
+    async fn get_withdrawal_request_bitcoin_height(
+        &self,
+        id: &model::QualifiedRequestId,
+    ) -> Result<Option<BitcoinBlockHeight>, Error> {
+        PgRead::get_withdrawal_request_bitcoin_height(self.get_connection().await?.as_mut(), id)
+            .await
+    }
+
     async fn compute_withdrawn_total(
         &self,
         bitcoin_chain_tip: &model::BitcoinBlockHash,
@@ -3664,6 +3694,13 @@ impl DbRead for PgTransaction<'_> {
             signer_public_key,
         )
         .await
+    }
+
+    async fn get_withdrawal_request_bitcoin_height(
+        &self,
+        id: &model::QualifiedRequestId,
+    ) -> Result<Option<BitcoinBlockHeight>, Error> {
+        PgRead::get_withdrawal_request_bitcoin_height(self.tx.lock().await.as_mut(), id).await
     }
 
     async fn compute_withdrawn_total(

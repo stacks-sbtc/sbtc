@@ -312,6 +312,13 @@ pub trait DbRead {
         signer_public_key: &PublicKey,
     ) -> impl Future<Output = Result<Option<WithdrawalRequestReport>, Error>> + Send;
 
+    /// Return the bitcoin block height recorded for the withdrawal request.
+    /// `Ok(None)` means we have no record of it.
+    fn get_withdrawal_request_bitcoin_height(
+        &self,
+        id: &model::QualifiedRequestId,
+    ) -> impl Future<Output = Result<Option<model::BitcoinBlockHeight>, Error>> + Send;
+
     /// This function returns the total amount of BTC (in sats) that has
     /// been swept out and confirmed on the bitcoin blockchain identified
     /// by the given chain tip and context window.

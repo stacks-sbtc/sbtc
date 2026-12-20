@@ -3,6 +3,8 @@ use std::ops::Deref as _;
 
 use bitcoin::ScriptBuf;
 use bitcoin::hashes::Hash as _;
+use fake::Fake as _;
+use fake::Faker;
 use rand::Rng as _;
 use rand::rngs::OsRng;
 use rand::seq::SliceRandom as _;
@@ -10,11 +12,13 @@ use sbtc::testing::containers::TestContainersBuilder;
 use test_case::test_case;
 
 use sbtc::WITHDRAWAL_MIN_CONFIRMATIONS;
+use signer::WITHDRAWAL_BLOCKS_EXPIRY;
 use signer::bitcoin::op_return::OpReturnVersion;
 use signer::bitcoin::utxo::BitcoinSignerSet;
 use signer::bitcoin::utxo::InputSigners;
 use signer::bitcoin::utxo::SbtcRequests;
 use signer::bitcoin::utxo::SignerBtcState;
+use signer::bitcoin::validation::BitcoinSweepErrorMsg;
 use signer::bitcoin::validation::BitcoinTxContext;
 use signer::bitcoin::validation::BitcoinTxValidationData;
 use signer::bitcoin::validation::InputValidationResult;
@@ -22,9 +26,14 @@ use signer::bitcoin::validation::TxRequestIds;
 use signer::bitcoin::validation::WithdrawalValidationResult;
 use signer::context::Context;
 use signer::context::SbtcLimits;
+use signer::error::Error;
+use signer::keys::PublicKey;
 use signer::message::BitcoinPreSignRequest;
 use signer::stacks::contracts::AsContractCall as _;
 use signer::storage::DbRead as _;
+use signer::storage::DbWrite as _;
+use signer::storage::model;
+use signer::storage::model::BitcoinBlockHeight;
 use signer::storage::model::TxPrevoutType;
 use signer::testing;
 use signer::testing::context::TestContext;
@@ -1194,6 +1203,90 @@ async fn even_fee_sweep_settles_requests_equally(num_deposits: usize, num_withdr
     }
     for (call, req_ctx) in &accept_withdrawals {
         call.validate(&ctx, req_ctx).await.unwrap();
+    }
+
+    testing::storage::drop_db(db).await;
+}
+
+/// Check that pre-sign validation rejects unknown and expired withdrawals
+/// before it builds any withdrawal report.
+#[test_case(Some(WITHDRAWAL_BLOCKS_EXPIRY + 1), Some(WithdrawalValidationResult::RequestExpired); "expired")]
+#[test_case(Some(WITHDRAWAL_BLOCKS_EXPIRY), None; "at the expiry limit")]
+#[test_case(None, Some(WithdrawalValidationResult::Unknown); "unknown")]
+#[tokio::test]
+async fn presign_rejects_unknown_and_expired_withdrawals(
+    request_age: Option<u64>,
+    expected: Option<WithdrawalValidationResult>,
+) {
+    let db = testing::storage::new_test_database().await;
+    let mut rng = get_rng();
+
+    let ctx = TestContext::builder()
+        .with_storage(db.clone())
+        .with_mocked_clients()
+        .build();
+
+    let stacks_block = model::StacksBlock {
+        block_height: 10u64.into(),
+        ..Faker.fake_with_rng(&mut rng)
+    };
+    db.write_stacks_block(&stacks_block).await.unwrap();
+    ctx.state()
+        .set_stacks_chain_tip(stacks_block.clone().into());
+
+    let request_height = BitcoinBlockHeight::from(1_000u64);
+    let withdrawal = model::WithdrawalRequest {
+        block_hash: stacks_block.block_hash,
+        bitcoin_block_height: request_height,
+        ..Faker.fake_with_rng(&mut rng)
+    };
+    if request_age.is_some() {
+        db.write_withdrawal_request(&withdrawal).await.unwrap();
+    }
+
+    let request = BitcoinPreSignRequest {
+        request_package: vec![TxRequestIds {
+            deposits: Vec::new(),
+            withdrawals: vec![withdrawal.qualified_id()],
+        }],
+        fee_rate: TEST_FEE_RATE,
+        last_fees: None,
+    };
+
+    let signer_key: PublicKey = Faker.fake_with_rng(&mut rng);
+    let chain_tip_height = request_height.saturating_add(request_age.unwrap_or(0));
+    let btc_ctx = BitcoinTxContext {
+        chain_tip: Faker.fake_with_rng(&mut rng),
+        chain_tip_height,
+        withdrawal_finality_height: None,
+        signer_public_key: signer_key,
+        signer_set: BitcoinSignerSet::V1 {
+            aggregate_key: signer_key,
+            signer_public_keys: [signer_key].into_iter().collect(),
+            signatures_required: 1,
+        },
+    };
+
+    // Requests that pass the pre-check fail later for other reasons,
+    // since this test sets up nothing else.
+    let error = request
+        .construct_package_sighashes(&ctx, &btc_ctx)
+        .await
+        .unwrap_err();
+    let result = match error {
+        Error::BitcoinValidation(err) => match err.error {
+            BitcoinSweepErrorMsg::Withdrawal(result) => Some(result),
+            BitcoinSweepErrorMsg::Deposit(_) => None,
+        },
+        _ => None,
+    };
+    let is_precheck_result = matches!(
+        result,
+        Some(WithdrawalValidationResult::RequestExpired | WithdrawalValidationResult::Unknown)
+    );
+    match expected {
+        Some(expected) => assert_eq!(result, Some(expected)),
+        None => assert!(!is_precheck_result, "unexpected result: {result:?}"),
     }
 
     testing::storage::drop_db(db).await;

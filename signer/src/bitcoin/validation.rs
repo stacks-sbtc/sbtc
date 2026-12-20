@@ -15,6 +15,7 @@ use crate::DEPOSIT_DUST_LIMIT;
 use crate::DEPOSIT_LOCKTIME_BLOCK_BUFFER;
 use crate::MAX_DEPOSITS_PER_BITCOIN_PACKAGE;
 use crate::MAX_MEMPOOL_PACKAGE_TX_COUNT;
+use crate::MAX_WITHDRAWALS_PER_BITCOIN_PACKAGE;
 use crate::WITHDRAWAL_BLOCKS_EXPIRY;
 use crate::bitcoin::rpc::assess_mempool_sweep_transaction_fees;
 use crate::bitcoin::utxo::BitcoinSignerSet;
@@ -174,6 +175,18 @@ impl BitcoinPreSignRequest {
             });
         }
 
+        let withdrawal_count = self
+            .request_package
+            .iter()
+            .map(|requests| requests.withdrawals.len())
+            .sum();
+        if withdrawal_count > MAX_WITHDRAWALS_PER_BITCOIN_PACKAGE {
+            return Err(Error::PreSignTooManyWithdrawals {
+                count: withdrawal_count,
+                max: MAX_WITHDRAWALS_PER_BITCOIN_PACKAGE,
+            });
+        }
+
         if !is_unique(&self.request_package) {
             return Err(Error::DuplicateRequests);
         }
@@ -201,6 +214,20 @@ impl BitcoinPreSignRequest {
         let Some(stacks_chain_tip) = maybe_stacks_chain_tip.map(|b| b.block_hash) else {
             return Err(Error::NoStacksChainTip);
         };
+
+        // Withdrawal reports walk the chain back to the request, so reject
+        // unknown and expired withdrawals before building any report.
+        let withdrawal_ids = self.request_package.iter().flat_map(|r| &r.withdrawals);
+        for qualified_id in withdrawal_ids {
+            let height_fut = db.get_withdrawal_request_bitcoin_height(qualified_id);
+            let Some(height) = height_fut.await? else {
+                return Err(WithdrawalValidationResult::Unknown.into_error(btc_ctx));
+            };
+            let request_age = *btc_ctx.chain_tip_height.saturating_sub(height);
+            if request_age > WITHDRAWAL_BLOCKS_EXPIRY {
+                return Err(WithdrawalValidationResult::RequestExpired.into_error(btc_ctx));
+            }
+        }
 
         for requests in &self.request_package {
             // Fetch all deposit reports and votes
@@ -2455,6 +2482,42 @@ mod tests {
             request.pre_validation(),
             Err(Error::PreSignTooManyDeposits { count: actual, max })
                 if actual == count && max == MAX_DEPOSITS_PER_BITCOIN_PACKAGE
+        ));
+    }
+
+    fn presign_request_with_withdrawals(count: usize) -> BitcoinPreSignRequest {
+        let withdrawals: Vec<_> = (0..count as u64)
+            .map(|request_id| QualifiedRequestId {
+                request_id,
+                txid: StacksTxId::from([1; 32]),
+                block_hash: StacksBlockHash::from([1; 32]),
+            })
+            .collect();
+
+        BitcoinPreSignRequest {
+            request_package: withdrawals
+                .chunks(10)
+                .map(|withdrawals| TxRequestIds {
+                    deposits: Vec::new(),
+                    withdrawals: withdrawals.to_vec(),
+                })
+                .collect(),
+            fee_rate: 1.0,
+            last_fees: None,
+        }
+    }
+
+    #[test]
+    fn presign_request_enforces_package_withdrawal_limit() {
+        let request = presign_request_with_withdrawals(MAX_WITHDRAWALS_PER_BITCOIN_PACKAGE);
+        assert!(request.pre_validation().is_ok());
+
+        let count = MAX_WITHDRAWALS_PER_BITCOIN_PACKAGE + 1;
+        let request = presign_request_with_withdrawals(count);
+        assert!(matches!(
+            request.pre_validation(),
+            Err(Error::PreSignTooManyWithdrawals { count: actual, max })
+                if actual == count && max == MAX_WITHDRAWALS_PER_BITCOIN_PACKAGE
         ));
     }
 

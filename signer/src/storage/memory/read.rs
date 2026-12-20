@@ -401,6 +401,18 @@ impl DbRead for SharedStore {
         unimplemented!()
     }
 
+    async fn get_withdrawal_request_bitcoin_height(
+        &self,
+        id: &model::QualifiedRequestId,
+    ) -> Result<Option<model::BitcoinBlockHeight>, Error> {
+        let key = (id.request_id, id.block_hash);
+        let db = self.lock().await;
+        Ok(db
+            .withdrawal_requests
+            .get(&key)
+            .map(|req| req.bitcoin_block_height))
+    }
+
     async fn get_bitcoin_blocks_with_transaction(
         &self,
         txid: &model::BitcoinTxId,
@@ -1147,6 +1159,13 @@ impl DbRead for InMemoryTransaction {
                 signer_public_key,
             )
             .await
+    }
+
+    async fn get_withdrawal_request_bitcoin_height(
+        &self,
+        id: &model::QualifiedRequestId,
+    ) -> Result<Option<model::BitcoinBlockHeight>, Error> {
+        self.store.get_withdrawal_request_bitcoin_height(id).await
     }
 
     async fn compute_withdrawn_total(

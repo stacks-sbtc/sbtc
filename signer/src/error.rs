@@ -820,6 +820,17 @@ pub enum Error {
         max: usize,
     },
 
+    /// Indicates that a Bitcoin pre-sign request contains too many withdrawals.
+    #[error(
+        "the BitcoinPreSignRequest contains {count} withdrawals, exceeding the maximum of {max}"
+    )]
+    PreSignTooManyWithdrawals {
+        /// Number of withdrawals in the request.
+        count: usize,
+        /// Maximum number of withdrawals allowed in one request package.
+        max: usize,
+    },
+
     /// Indicates that a Bitcoin pre-sign request contains too many transactions.
     #[error(
         "the BitcoinPreSignRequest contains {count} transactions, exceeding the maximum of {max}"
