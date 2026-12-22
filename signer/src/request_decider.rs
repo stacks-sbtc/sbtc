@@ -248,7 +248,6 @@ where
             | Payload::BitcoinPreSignAck(_)
             | Payload::BitcoinSignatureRequest(_)
             | Payload::BitcoinSignatureResponse(_)
-            | Payload::WstsMessage(_)
             | Payload::StacksTransactionSignature(_) => (),
         };
 

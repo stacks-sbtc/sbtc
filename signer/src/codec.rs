@@ -138,8 +138,6 @@ pub enum CodecError {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::collections::HashMap;
     use std::marker::PhantomData;
 
     use fake::Dummy;
@@ -149,28 +147,8 @@ mod tests {
     use rand::rngs::OsRng;
     use test_case::test_case;
 
-    use p256k1::point::Point;
-    use p256k1::scalar::Scalar;
-    use polynomial::Polynomial;
     use secp256k1::ecdsa::RecoverableSignature;
     use stacks_common::types::chainstate::StacksAddress;
-    use wsts::common::PolyCommitment;
-    use wsts::common::PublicNonce;
-    use wsts::common::SignatureShare;
-    use wsts::common::TupleProof;
-    use wsts::net::BadPrivateShare;
-    use wsts::net::DkgBegin;
-    use wsts::net::DkgEnd;
-    use wsts::net::DkgEndBegin;
-    use wsts::net::DkgPrivateBegin;
-    use wsts::net::DkgPrivateShares;
-    use wsts::net::DkgPublicShares;
-    use wsts::net::DkgStatus;
-    use wsts::net::NonceRequest;
-    use wsts::net::NonceResponse;
-    use wsts::net::SignatureShareRequest;
-    use wsts::net::SignatureShareResponse;
-    use wsts::net::SignatureType;
 
     use crate::bitcoin::utxo::Fees;
     use crate::bitcoin::validation::TxRequestIds;
@@ -184,7 +162,6 @@ mod tests {
     use crate::message::SignerWithdrawalDecision;
     use crate::message::StacksTransactionSignRequest;
     use crate::message::StacksTransactionSignature;
-    use crate::message::WstsMessage;
     use crate::proto;
     use crate::stacks::contracts::AcceptWithdrawalV1;
     use crate::stacks::contracts::CompleteDepositV1;
@@ -236,7 +213,6 @@ mod tests {
     #[test_case(PhantomData::<(RejectWithdrawalV1, proto::RejectWithdrawal)>; "RejectWithdrawal")]
     #[test_case(PhantomData::<(RotateKeysV1, proto::RotateKeys)>; "RotateKeys")]
     #[test_case(PhantomData::<(StacksTransactionSignRequest, proto::StacksTransactionSignRequest)>; "StacksTransactionSignRequest")]
-    #[test_case(PhantomData::<(WstsMessage, proto::WstsMessage)>; "WstsMessage")]
     #[test_case(PhantomData::<(SignerMessage, proto::SignerMessage)>; "SignerMessage")]
     #[test_case(PhantomData::<(Signed<SignerMessage>, proto::Signed)>; "Signed")]
     #[test_case(PhantomData::<(QualifiedRequestId, proto::QualifiedRequestId)>; "QualifiedRequestId")]
@@ -286,31 +262,6 @@ mod tests {
     #[test_case(PhantomData::<(RecoverableSignature, proto::RecoverableSignature)>; "RecoverableSignature")]
     #[test_case(PhantomData::<(secp256k1::ecdsa::Signature, proto::EcdsaSignature)>; "EcdsaSignature")]
     #[test_case(PhantomData::<(StacksAddress, proto::StacksAddress)>; "StacksAddress")]
-    #[test_case(PhantomData::<(Point, proto::Point)>; "Point")]
-    #[test_case(PhantomData::<(Scalar, proto::Scalar)>; "Scalar")]
-    #[test_case(PhantomData::<(Polynomial<Scalar>, proto::Polynomial)>; "Polynomial")]
-    #[test_case(PhantomData::<((u32, Scalar), proto::PrivateKeyShare)>; "PrivateKeyShare")]
-    #[test_case(PhantomData::<(DkgBegin, proto::DkgBegin)>; "DkgBegin")]
-    #[test_case(PhantomData::<(DkgPrivateBegin, proto::DkgPrivateBegin)>; "DkgPrivateBegin")]
-    #[test_case(PhantomData::<(DkgPrivateShares, proto::DkgPrivateShares)>; "DkgPrivateShares")]
-    #[test_case(PhantomData::<(DkgEndBegin, proto::DkgEndBegin)>; "DkgEndBegin")]
-    #[test_case(PhantomData::<(TupleProof, proto::TupleProof)>; "TupleProof")]
-    #[test_case(PhantomData::<(BadPrivateShare, proto::BadPrivateShare)>; "BadPrivateShare")]
-    #[test_case(PhantomData::<(HashMap<u32, BadPrivateShare>, proto::BadPrivateShares)>; "BadPrivateShares")]
-    #[test_case(PhantomData::<(DkgStatus, proto::DkgStatus)>; "DkgStatus")]
-    #[test_case(PhantomData::<(DkgEnd, proto::DkgEnd)>; "DkgEnd")]
-    #[test_case(PhantomData::<(SignatureType, proto::SignatureType)>; "SignatureType")]
-    #[test_case(PhantomData::<(NonceRequest, proto::NonceRequest)>; "NonceRequest")]
-    #[test_case(PhantomData::<(PublicNonce, proto::PublicNonce)>; "PublicNonce")]
-    #[test_case(PhantomData::<(NonceResponse, proto::NonceResponse)>; "NonceResponse")]
-    #[test_case(PhantomData::<(SignatureShareRequest, proto::SignatureShareRequest)>; "SignatureShareRequest")]
-    #[test_case(PhantomData::<(SignatureShare, proto::SignatureShare)>; "SignatureShare")]
-    #[test_case(PhantomData::<(SignatureShareResponse, proto::SignatureShareResponse)>; "SignatureShareResponse")]
-    #[test_case(PhantomData::<(wsts::schnorr::ID, proto::ProofIdentifier)>; "ProofIdentifier")]
-    #[test_case(PhantomData::<(PolyCommitment, proto::PolyCommitment)>; "PolyCommitment")]
-    #[test_case(PhantomData::<((u32, PolyCommitment), proto::PartyCommitment)>; "PartyCommitment")]
-    #[test_case(PhantomData::<(DkgPublicShares, proto::SignerDkgPublicShares)>; "SignerDkgPublicShares")]
-    #[test_case(PhantomData::<(BTreeMap<u32, DkgPublicShares>, proto::DkgPublicShares)>; "DkgPublicShares")]
     fn sbtc_protobuf_message_codec_tag_order2<T, U, E>(_: PhantomData<(T, U)>)
     where
         T: Dummy<Unit> + TryFrom<U, Error = E> + Clone + PartialEq + std::fmt::Debug,
@@ -361,7 +312,6 @@ mod tests {
     #[test_case(PhantomData::<proto::RejectWithdrawal>; "RejectWithdrawal")]
     #[test_case(PhantomData::<proto::RotateKeys>; "RotateKeys")]
     #[test_case(PhantomData::<proto::StacksTransactionSignRequest>; "StacksTransactionSignRequest")]
-    #[test_case(PhantomData::<proto::WstsMessage>; "WstsMessage")]
     #[test_case(PhantomData::<proto::SignerMessage>; "SignerMessage")]
     #[test_case(PhantomData::<proto::Signed>; "Signed")]
     #[test_case(PhantomData::<proto::QualifiedRequestId>; "QualifiedRequestId")]
@@ -374,32 +324,6 @@ mod tests {
     #[test_case(PhantomData::<proto::RecoverableSignature>; "RecoverableSignature")]
     #[test_case(PhantomData::<proto::EcdsaSignature>; "EcdsaSignature")]
     #[test_case(PhantomData::<proto::StacksAddress>; "StacksAddress")]
-    #[test_case(PhantomData::<proto::Point>; "Point")]
-    #[test_case(PhantomData::<proto::Scalar>; "Scalar")]
-    #[test_case(PhantomData::<proto::Polynomial>; "Polynomial")]
-    #[test_case(PhantomData::<proto::PrivateKeyShare>; "PrivateKeyShare")]
-    #[test_case(PhantomData::<proto::DkgBegin>; "DkgBegin")]
-    #[test_case(PhantomData::<proto::DkgPrivateBegin>; "DkgPrivateBegin")]
-    #[test_case(PhantomData::<proto::DkgPrivateShares>; "DkgPrivateShares")]
-    #[test_case(PhantomData::<proto::DkgEndBegin>; "DkgEndBegin")]
-    #[test_case(PhantomData::<proto::TupleProof>; "TupleProof")]
-    #[test_case(PhantomData::<proto::BadPrivateShare>; "BadPrivateShare")]
-    #[test_case(PhantomData::<proto::BadPrivateShares>; "BadPrivateShares")]
-    #[test_case(PhantomData::<proto::DkgStatus>; "DkgStatus")]
-    #[test_case(PhantomData::<proto::DkgEnd>; "DkgEnd")]
-    #[test_case(PhantomData::<proto::SignatureType>; "SignatureType")]
-    #[test_case(PhantomData::<proto::NonceRequest>; "NonceRequest")]
-    #[test_case(PhantomData::<proto::PublicNonce>; "PublicNonce")]
-    #[test_case(PhantomData::<proto::NonceResponse>; "NonceResponse")]
-    #[test_case(PhantomData::<proto::SignatureShareRequest>; "SignatureShareRequest")]
-    #[test_case(PhantomData::<proto::SignatureShare>; "SignatureShare")]
-    #[test_case(PhantomData::<proto::SignatureShareResponse>; "SignatureShareResponse")]
-    #[test_case(PhantomData::<proto::PrivateNonce>; "PrivateNonce")]
-    #[test_case(PhantomData::<proto::ProofIdentifier>; "ProofIdentifier")]
-    #[test_case(PhantomData::<proto::PolyCommitment>; "PolyCommitment")]
-    #[test_case(PhantomData::<proto::PartyCommitment>; "PartyCommitment")]
-    #[test_case(PhantomData::<proto::SignerDkgPublicShares>; "SignerDkgPublicShares")]
-    #[test_case(PhantomData::<proto::DkgPublicShares>; "DkgPublicShares")]
     fn sbtc_protobuf_codec_default_value_no_serialization<U>(_: PhantomData<U>)
     where
         U: prost::Message + Default,

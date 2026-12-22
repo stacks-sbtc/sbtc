@@ -48,7 +48,6 @@ impl fake::Dummy<fake::Faker> for message::Payload {
             dummy_payload::<message::SignerWithdrawalDecision, _>,
             dummy_payload::<message::StacksTransactionSignRequest, _>,
             dummy_payload::<message::StacksTransactionSignature, _>,
-            dummy_payload::<message::WstsMessage, _>,
             dummy_payload::<message::BitcoinPreSignRequest, _>,
         ];
         variants.choose(rng).unwrap()(config, rng)
@@ -95,21 +94,6 @@ impl fake::Dummy<fake::Faker> for message::StacksTransactionSignature {
         Self {
             txid: fake::Faker.fake_with_rng(rng),
             signature: dummy::recoverable_signature(config, rng),
-        }
-    }
-}
-
-impl fake::Dummy<fake::Faker> for message::WstsMessage {
-    fn dummy_with_rng<R: rand::RngCore + ?Sized>(config: &fake::Faker, rng: &mut R) -> Self {
-        let dkg_end_begin = wsts::net::DkgEndBegin {
-            dkg_id: config.fake_with_rng(rng),
-            signer_ids: config.fake_with_rng(rng),
-            key_ids: config.fake_with_rng(rng),
-        };
-
-        Self {
-            id: dummy::txid(config, rng).into(),
-            inner: wsts::net::Message::DkgEndBegin(dkg_end_begin),
         }
     }
 }

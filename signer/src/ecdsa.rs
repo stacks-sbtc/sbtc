@@ -51,7 +51,7 @@
 //! }
 //!
 //! let msg = SignableStr("Sign me please!");
-//! let private_key = PrivateKey::try_from(&p256k1::scalar::Scalar::from(1337)).unwrap();
+//! let private_key = PrivateKey::from_slice(&[1; 32]).unwrap();
 //!
 //! // Sign the message.
 //! let signed_msg = msg.sign_ecdsa(&private_key);
@@ -284,7 +284,6 @@ mod tests {
     #[test_case(PhantomData::<message::SignerWithdrawalDecision> ; "SignerWithdrawalDecision")]
     #[test_case(PhantomData::<message::StacksTransactionSignRequest> ; "StacksTransactionSignRequest")]
     #[test_case(PhantomData::<message::StacksTransactionSignature> ; "StacksTransactionSignature")]
-    #[test_case(PhantomData::<message::WstsMessage> ; "WstsMessage")]
     #[test_case(PhantomData::<message::BitcoinPreSignRequest> ; "BitcoinPreSignRequest")]
     #[test_case(PhantomData::<message::BitcoinPreSignAck> ; "BitcoinPreSignAck")]
     #[test_case(PhantomData::<message::RotationReadiness> ; "RotationReadiness")]
@@ -343,7 +342,6 @@ mod tests {
     #[test_case(PhantomData::<message::SignerWithdrawalDecision> ; "SignerWithdrawalDecision")]
     #[test_case(PhantomData::<message::StacksTransactionSignRequest> ; "StacksTransactionSignRequest")]
     #[test_case(PhantomData::<message::StacksTransactionSignature> ; "StacksTransactionSignature")]
-    #[test_case(PhantomData::<message::WstsMessage> ; "WstsMessage")]
     #[test_case(PhantomData::<message::BitcoinPreSignRequest> ; "BitcoinPreSignRequest")]
     #[test_case(PhantomData::<message::BitcoinPreSignAck> ; "BitcoinPreSignAck")]
     #[test_case(PhantomData::<message::RotationReadiness> ; "RotationReadiness")]
@@ -430,7 +428,6 @@ mod tests {
     #[test_case(PhantomData::<message::SignerWithdrawalDecision> ; "SignerWithdrawalDecision")]
     #[test_case(PhantomData::<message::StacksTransactionSignRequest> ; "StacksTransactionSignRequest")]
     #[test_case(PhantomData::<message::StacksTransactionSignature> ; "StacksTransactionSignature")]
-    #[test_case(PhantomData::<message::WstsMessage> ; "WstsMessage")]
     #[test_case(PhantomData::<message::BitcoinPreSignRequest> ; "BitcoinPreSignRequest")]
     #[test_case(PhantomData::<message::BitcoinPreSignAck> ; "BitcoinPreSignAck")]
     #[test_case(PhantomData::<message::RotationReadiness> ; "RotationReadiness")]
@@ -535,7 +532,7 @@ mod tests {
         pub accepted: bool,
         /// Some new map field. It is added in a backwards compatible way.
         #[prost(map = "uint32, message", tag = "5")]
-        pub new_field: std::collections::HashMap<u32, proto::SetValueZst>,
+        pub new_field: std::collections::HashMap<u32, proto::BitcoinPreSignAck>,
     }
 
     #[test]
@@ -555,7 +552,7 @@ mod tests {
         // values.
         let mut new_field = std::collections::HashMap::new();
         for _ in 0..100 {
-            new_field.insert(Faker.fake_with_rng(&mut OsRng), proto::SetValueZst {});
+            new_field.insert(Faker.fake_with_rng(&mut OsRng), proto::BitcoinPreSignAck {});
         }
         let block_hash = Faker.fake_with_rng::<StacksBlockHash, _>(&mut OsRng);
         let txid = Faker.fake_with_rng::<StacksTxId, _>(&mut OsRng);

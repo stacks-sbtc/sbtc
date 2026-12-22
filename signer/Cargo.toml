@@ -39,8 +39,6 @@ libp2p-identity.workspace = true
 lru.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
-p256k1.workspace = true
-polynomial.workspace = true
 prost.workspace = true
 rand.workspace = true
 reqwest.workspace = true
@@ -62,7 +60,6 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
-wsts.workspace = true
 
 # Only for testing
 fake = { workspace = true, optional = true }

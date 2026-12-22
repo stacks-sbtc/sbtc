@@ -6713,8 +6713,6 @@ dependencies = [
  "mockall",
  "mockito",
  "more-asserts",
- "p256k1",
- "polynomial",
  "proptest",
  "prost 0.13.4",
  "rand 0.8.5",
@@ -6747,7 +6745,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "wsts",
 ]
 
 [[package]]

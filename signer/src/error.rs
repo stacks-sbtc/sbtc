@@ -41,15 +41,6 @@ pub enum Error {
     #[error("idpack segments decode error: {0}")]
     IdPackDecode(#[from] sbtc::idpack::DecodeError),
 
-    /// Common error from WSTS, usually raised when a polynomial is invalid.
-    #[error("common WSTS error: {0}")]
-    WstsCommonError(#[from] wsts::errors::CommonError),
-
-    /// The saved signer state did not have correct number of PartyState
-    /// objects, which is always exactly one.
-    #[error("the saved signer state did not have correct number of PartyState objects")]
-    InvalidSignerState,
-
     /// Indicates an error when decoding a protobuf
     #[error("could not decode protobuf {0}")]
     DecodeProtobuf(#[source] prost::DecodeError),
@@ -474,10 +465,6 @@ pub enum Error {
     /// Taproot error
     #[error("an error occurred when constructing the taproot signing digest: {0}")]
     Taproot(#[from] bitcoin::sighash::TaprootError),
-
-    /// Key error
-    #[error("key error: {0}")]
-    KeyError(#[from] p256k1::keys::Error),
 
     /// Missing bitcoin block
     #[error("bitcoin-core is missing bitcoin block {0}")]

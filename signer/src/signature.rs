@@ -43,19 +43,6 @@ impl From<TaprootSignature> for bitcoin::taproot::Signature {
     }
 }
 
-impl From<wsts::taproot::SchnorrProof> for TaprootSignature {
-    fn from(sig: wsts::taproot::SchnorrProof) -> Self {
-        // This `expect()` is fine since the only requirement for a Schnorr
-        // signature is that it be 64 bytes long. We know this is the case
-        // because [`wsts::taproot::SchnorrProof::to_bytes`] always returns
-        // a 64 byte array.
-        let signature = secp256k1::schnorr::Signature::from_slice(&sig.to_bytes())
-            .expect("We know to_bytes returns 64 bytes");
-        let sighash_type = bitcoin::TapSighashType::All;
-        Self(bitcoin::taproot::Signature { signature, sighash_type })
-    }
-}
-
 /// For creating signatures.
 pub trait SighashDigest {
     /// The digest to sign.

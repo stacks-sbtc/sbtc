@@ -1,32 +1,7 @@
 //! This module contains the `PublicKey` and `PrivateKey` types used
 //! throughout this crate. These types allow for easy conversion between
 //! the various crypto libraries and crates used here: rust-secp256k1,
-//! stacks-common, and p256k1. All three crates depend on the libsecp256k1
-//! C library under the hood.
-//!
-//! ## PublicKey conversions to-from p256k1 types.
-//!
-//! Every `PublicKey` is a valid `p256k1::point::Point` because a
-//! `PublicKey` is a point on the secp256k1 curve. But the
-//! `p256k1::point::Point` type can represent any point on the curve,
-//! including the identity point (also called the point at infinity), but
-//! that point is not a valid public key.
-//!
-//! ## PrivateKey conversions to-from p256k1 types
-//!
-//! Every `PrivateKey` is a valid `p256k1::scalar::Scalar`, but not the
-//! other way around. This is because zero is an invalid `PrivateKey` but
-//! it is a valid `p256k1::scalar::Scalar`. The `secp256k1::SecretKey` type
-//! that `PrivateKey` wraps, uses `secp256k1_ec_seckey_verify` (from the
-//! libsecp256k1 C library) under the hood[1] and that function rejects
-//! zero as a valid secret key[2]. The `p256k1::scalar::Scalar` type just
-//! checks that the underlying number is less than the order of the
-//! secp256k1 curve[3][4], which `secp256k1::SecretKey` also does.
-//!
-//! [^1]: https://github.com/rust-bitcoin/rust-secp256k1/blob/789f3844c7613584b4ee223e06c730019118b3a0/src/key.rs#L215-L231
-//! [^2]: https://github.com/bitcoin-core/secp256k1/blob/3fdf146bad042a17f6b2f490ef8bd9d8e774cdbd/include/secp256k1.h#L682-L697
-//! [^3]: https://github.com/Trust-Machines/p256k1/blob/3ecb941c1af13741d52335ef911693b6d6fda94b/p256k1/src/scalar.rs#L245-L257
-//! [^4]: https://github.com/bitcoin-core/secp256k1/blob/3fdf146bad042a17f6b2f490ef8bd9d8e774cdbd/src/scalar.h#L31-L36
+//! stacks-common, and libp2p.
 
 use std::ops::Deref;
 use std::str::FromStr;
@@ -92,96 +67,6 @@ impl From<&PublicKey> for secp256k1::XOnlyPublicKey {
 impl From<PublicKey> for secp256k1::XOnlyPublicKey {
     fn from(value: PublicKey) -> Self {
         value.0.x_only_public_key().0
-    }
-}
-
-impl From<&PublicKey> for p256k1::point::Point {
-    /// This implementation takes the full 65 byte serialization of the
-    /// public key and breaks it into it's x-coordinate and y-coordinate
-    /// parts, and then maps those coordinates into a Point.
-    ///
-    /// # Notes
-    ///
-    /// An uncompressed serialization of the [`secp256k1::PublicKey`] type is
-    /// 65 bytes. The first byte denotes that the following slice is an
-    /// uncompressed public key on the secp256k1 curve, the next 32 bytes
-    /// are for the x-coordinate, and the remaining 32-bytes are for the
-    /// y-coordinate.
-    fn from(value: &PublicKey) -> Self {
-        // We start by serializing the full key into it's x- and
-        // y-coordinates.
-        let full_key: [u8; 65] = value.0.serialize_uncompressed();
-
-        // Let's copy over the various slices. The copy cannot panic
-        // because we know that the lengths of each of the slices match.
-        let mut x_part = [0; 32];
-        let mut y_part = [0; 32];
-        x_part.copy_from_slice(&full_key[1..33]);
-        y_part.copy_from_slice(&full_key[33..]);
-
-        // Okay, now for conversion to the p256k1 types. Under the hood
-        // here `p256k1::field::Element::from` tries to reduce the input to
-        // the order of the secp256k1 curve[1][2], but we do not need worry
-        // since we have a valid point on the curve.
-        //
-        // [^1]: https://github.com/Trust-Machines/p256k1/blob/3ecb941c1af13741d52335ef911693b6d6fda94b/p256k1/src/field.rs#L268-L279
-        // [^2]: https://github.com/bitcoin-core/secp256k1/blob/v0.3.0/src/field.h#L78-L79
-        let x_element = p256k1::field::Element::from(x_part);
-        let y_element = p256k1::field::Element::from(y_part);
-        // You cannot always convert two arbitrary elements into a Point,
-        // and `p256k1::point::Point::from` assumes that it is being given
-        // two elements that from a point in affine coordinates. We have a
-        // valid public key, so we know that this assumption is upheld.
-        p256k1::point::Point::from((x_element, y_element))
-    }
-}
-
-impl From<PublicKey> for p256k1::point::Point {
-    fn from(value: PublicKey) -> Self {
-        Self::from(&value)
-    }
-}
-
-/// This should only error when the [`p256k1::point::Point`] is the identity
-/// point (also called the at infinity).
-impl TryFrom<&p256k1::point::Point> for PublicKey {
-    type Error = Error;
-    fn try_from(value: &p256k1::point::Point) -> Result<Self, Self::Error> {
-        let data = value.compress().data;
-        // Under the hood secp256k1::PublicKey::from_slice uses
-        // secp256k1_ec_pubkey_parse from libsecp256k1, which accepts
-        // either a compressed or uncompressed public key:
-        // https://github.com/bitcoin-core/secp256k1/blob/v0.4.0/include/secp256k1.h#L418-L437
-        let public_key =
-            secp256k1::PublicKey::from_slice(&data).map_err(Error::InvalidPublicKey)?;
-        Ok(Self(public_key))
-    }
-}
-
-impl From<&PublicKey> for p256k1::keys::PublicKey {
-    fn from(value: &PublicKey) -> Self {
-        p256k1::keys::PublicKey::try_from(value.0.serialize().as_slice())
-            .expect("BUG: rust-secp265k1 public keys should map to p256k1 public keys")
-    }
-}
-
-impl From<PublicKey> for p256k1::keys::PublicKey {
-    fn from(value: PublicKey) -> Self {
-        Self::from(&value)
-    }
-}
-
-impl From<&p256k1::keys::PublicKey> for PublicKey {
-    fn from(value: &p256k1::keys::PublicKey) -> Self {
-        secp256k1::PublicKey::from_slice(&value.to_bytes())
-            .map(Self)
-            .expect("BUG: p256k1 public keys should map to rust-secp265k1 public keys")
-    }
-}
-
-impl From<p256k1::keys::PublicKey> for PublicKey {
-    fn from(value: p256k1::keys::PublicKey) -> Self {
-        Self::from(&value)
     }
 }
 
@@ -361,28 +246,6 @@ impl From<PrivateKey> for libp2p::identity::Keypair {
     }
 }
 
-/// This should only error when the [`p256k1::scalar::Scalar`] is zero.
-impl TryFrom<&p256k1::scalar::Scalar> for PrivateKey {
-    type Error = Error;
-    fn try_from(value: &p256k1::scalar::Scalar) -> Result<Self, Self::Error> {
-        secp256k1::SecretKey::from_slice(&value.to_bytes())
-            .map(Self)
-            .map_err(Error::InvalidPrivateKey)
-    }
-}
-
-impl From<&PrivateKey> for p256k1::scalar::Scalar {
-    fn from(value: &PrivateKey) -> Self {
-        p256k1::scalar::Scalar::from(value.0.secret_bytes())
-    }
-}
-
-impl From<PrivateKey> for p256k1::scalar::Scalar {
-    fn from(value: PrivateKey) -> Self {
-        Self::from(&value)
-    }
-}
-
 impl PrivateKey {
     /// Create a new one
     pub fn new<R: rand::Rng + ?Sized>(rng: &mut R) -> Self {
@@ -458,16 +321,6 @@ mod tests {
 
     struct Key<T>(T);
 
-    impl Key<p256k1::keys::PublicKey> {
-        fn new() -> Self {
-            // Under the hood this uses a rand::thread_rng() for randomness.
-            let private_key = Secp256k1PrivateKey::random();
-            let pub_key = Secp256k1PublicKey::from_private(&private_key);
-            let bytes = pub_key.to_bytes_compressed();
-            Key(p256k1::keys::PublicKey::try_from(bytes.as_slice()).unwrap())
-        }
-    }
-
     impl Key<Secp256k1PublicKey> {
         fn new() -> Self {
             // Under the hood this uses a rand::thread_rng() for randomness.
@@ -504,85 +357,15 @@ mod tests {
         ));
     }
 
+    /// Zero has the right length, but it is not a valid private key.
     #[test]
-    fn zero_valid_scalar_invalid_private_key() {
-        let bytes = [0; 32];
-        let scalar = p256k1::scalar::Scalar::from(bytes);
-        assert!(PrivateKey::try_from(&scalar).is_err());
-    }
-
-    #[test]
-    fn zero_x_valid_point_invalid_public_key() {
-        let bytes = [0; 32];
-        let scalar = p256k1::scalar::Scalar::from(bytes);
-        let any_y = p256k1::scalar::Scalar::random(&mut OsRng);
-        let point = p256k1::point::Point::from((scalar, any_y));
-        assert!(PublicKey::try_from(&point).is_err());
-
-        // This should map to the identity point (the point at infinity),
-        // which is an invalid public key.
-        let point = p256k1::point::Point::from(scalar);
-        assert!(PublicKey::try_from(&point).is_err());
-    }
-
-    #[test]
-    fn regular_point_conversion() {
-        // secp256k1::SecretKey::new does not allow for invalid private
-        // keys while p256k1::scalar::Scalar does, so we start with a that
-        // library to make sure that we always generate a valid public key
-        // when using PublicKey::try_from below (although it's extremely
-        // unlikely that we would generate an invalid one anyway).
-        let sk = secp256k1::SecretKey::new(&mut OsRng);
-        let scalar = p256k1::scalar::Scalar::from(sk.secret_bytes());
-        let point1 = p256k1::point::Point::from(scalar);
-        // Because we started with a valid private key, the point is not
-        // the point at infinity, so we will have a valid public key.
-        let public_key1 = PublicKey::try_from(&point1).unwrap();
-        // These two libraries should map to the same public key given the
-        // same private key.
-        let public_key2 = sk.public_key(SECP256K1).into();
-        assert_eq!(public_key1, public_key2);
-        // We map back to make sure that this works
-        let point2 = p256k1::point::Point::from(public_key1);
-        assert_eq!(point1, point2);
-    }
-
-    // The private key used here gave p256k1 some trouble before the fix.
-    // Let's test against it here. This is almost the same test in the commit
-    // that fixed the bug
-    // <https://github.com/Trust-Machines/p256k1/commit/e9db1c475d25b84ed1e3b1ecb6f05af326ac13ff>
-    #[test]
-    fn point_parity_check() {
-        let private_key = [
-            143, 155, 8, 85, 229, 228, 1, 179, 39, 101, 245, 99, 113, 81, 250, 4, 15, 22, 126, 74,
-            137, 110, 198, 25, 250, 142, 202, 51, 0, 241, 238, 168,
-        ];
-        let scalar = p256k1::scalar::Scalar::from(private_key);
-        let point1 = p256k1::point::Point::from(scalar);
-        let public_key = PublicKey::try_from(&point1).unwrap();
-
-        let point2 = p256k1::point::Point::from(&public_key);
-
-        assert_eq!(point1, point2);
-    }
-
-    #[test]
-    fn usually_scalar_invalid_p256k1_public_key() {
-        let bytes = [0; 32];
-        let scalar = p256k1::scalar::Scalar::from(bytes);
-        assert!(p256k1::keys::PublicKey::new(&scalar).is_err());
-    }
-
-    #[test]
-    fn usually_scalar_invalid_private_key() {
-        let bytes = [0; 32];
-        let scalar = p256k1::scalar::Scalar::from(bytes);
-        assert!(PrivateKey::try_from(&scalar).is_err());
+    fn zero_is_an_invalid_private_key() {
+        let error = PrivateKey::from_slice(&[0; 32]).unwrap_err();
+        std::assert_matches!(error, Error::InvalidPrivateKey(_));
     }
 
     #[test_case(Key::<secp256k1::PublicKey>::new(&mut OsRng); "from a rust-secp256k1 PublicKey")]
     #[test_case(Key::<Secp256k1PublicKey>::new(); "from a stacks-common Secp256k1PublicKey")]
-    #[test_case(Key::<p256k1::keys::PublicKey>::new(); "from a p256k1 PublicKey")]
     fn public_key_conversions_is_isomorphism<T>(source_key: Key<T>)
     where
         T: for<'a> From<&'a PublicKey> + PartialEq + std::fmt::Debug,
@@ -600,26 +383,6 @@ mod tests {
         let public_key = PublicKey::from_private_key(&PrivateKey::new(&mut OsRng));
         let key = stacks_common::util::secp256k1::Secp256k1PublicKey::from(&public_key);
         assert!(key.compressed())
-    }
-
-    #[test]
-    fn selective_conversion_private_key() {
-        // We test that we can go from a scalar to a PrivateKey with high
-        // probability, and we can go back 100% of the time.
-        let scalar = p256k1::scalar::Scalar::random(&mut OsRng);
-        if scalar.to_bytes() == [0u8; 32] {
-            return;
-        }
-
-        let private_key = PrivateKey::try_from(&scalar).unwrap();
-        let from_pk = p256k1::scalar::Scalar::from(&private_key);
-        assert_eq!(from_pk, scalar);
-
-        let pk = PrivateKey(SecretKey::new(&mut OsRng));
-        let scalar = p256k1::scalar::Scalar::from(&pk);
-        let from_scalar = PrivateKey::try_from(&scalar).unwrap();
-
-        assert_eq!(pk, from_scalar);
     }
 
     // If we have a XOnlyPublicKey and a PublicKey that represent the same
