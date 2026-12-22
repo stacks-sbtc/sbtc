@@ -82,20 +82,6 @@ use crate::storage::model::WithdrawalTxOutput;
 const DEFAULT_INCREMENTAL_RELAY_FEE_RATE: f64 =
     bitcoin::policy::DEFAULT_INCREMENTAL_RELAY_FEE as f64 / 1000.0;
 
-/// This constant represents the virtual size (in vBytes) of a BTC
-/// transaction that includes two inputs and one output. The inputs consist
-/// of the signers' input UTXO and a UTXO for a deposit request. The output
-/// is the signers' new UTXO. The deposit request is such that the sweep
-/// transaction has the largest size of solo deposit sweep transactions.
-pub const SOLO_DEPOSIT_TX_VSIZE: f64 = 249.0;
-
-/// This constant represents the virtual size (in vBytes) of a BTC
-/// transaction servicing only one withdrawal request, except the
-/// withdrawal output is not in the transaction. This way the sweep
-/// transaction's OP_RETURN output is the right size, and we can handle the
-/// variability of output sizes. The signers' input is a v1 key-path input.
-pub const BASE_WITHDRAWAL_TX_VSIZE: f64 = 137.0;
-
 /// The absolute maximum virtual size (in vBytes) of a BTC transaction
 /// excluding withdrawal outputs and deposit inputs.
 ///
@@ -107,7 +93,6 @@ pub const ABSOLUTE_MAX_BASE_TX_VSIZE: f64 = BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT +
 /// The virtual size (in vBytes) of the parts of a sweep transaction that
 /// don't depend on its requests or its signers' input: the transaction
 /// overhead, the signers' new output, and the largest OP_RETURN output.
-/// Adding a v1 key-path signers' input gives [`BASE_WITHDRAWAL_TX_VSIZE`].
 pub const BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT: f64 = 79.25;
 
 /// It appears that bitcoin-core tracks fee rates in sats per kilo-vbyte
@@ -225,24 +210,6 @@ pub struct RequestPreprocessor<'a> {
 }
 
 impl<'a> RequestPreprocessor<'a> {
-    /// Create a new [`DepositFilter`] instance.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn new(sbtc_limits: &'a SbtcLimits, fee_rate: f64, last_fees: Option<Fees>) -> Self {
-        Self {
-            sbtc_limits,
-            fee_rate,
-            last_fees,
-            // At this time, this function is only used to test v1
-            // functionality, so we assume a v1 signers' input.
-            signer_input_vsize: BASE_WITHDRAWAL_TX_VSIZE - BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT,
-            max_votes_against: u32::MAX,
-            signer_utxo_signers: InputSigners::unconstrained(),
-            max_signer_input_vsize: BASE_WITHDRAWAL_TX_VSIZE - BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT,
-            max_request_vsize: 0,
-            fee_assessment_method: FeeAssessmentMethod::Proportional,
-        }
-    }
-
     /// Return the virtual size used to determine whether a request can pay
     /// its assessed fee.
     ///
@@ -2287,6 +2254,42 @@ mod tests {
 
     static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
 
+    /// The signing keys of the signers in [`TEST_KEY_SET`].
+    static TEST_KEYPAIRS: LazyLock<BTreeMap<XOnlyPublicKey, Keypair>> =
+        LazyLock::new(|| generate_keypairs(3));
+
+    /// The 2-of-3 key set that locks the inputs in most of these tests.
+    static TEST_KEY_SET: LazyLock<SignerKeySet> =
+        LazyLock::new(|| SignerKeySet::new(TEST_KEYPAIRS.keys().copied(), 2).unwrap());
+
+    /// Return [`TEST_KEY_SET`] as the key set of a signers' UTXO.
+    fn signer_utxo_key_set() -> SignerUtxoKeySet {
+        SignerUtxoKeySet::V2(TEST_KEY_SET.clone())
+    }
+
+    /// Return a preprocessor for a sweep of a signers' UTXO that is locked
+    /// by [`TEST_KEY_SET`].
+    fn test_preprocessor(sbtc_limits: &SbtcLimits, fee_rate: f64) -> RequestPreprocessor<'_> {
+        let signer_input_vsize = signer_utxo_key_set().input_vsize() as f64;
+        RequestPreprocessor {
+            sbtc_limits,
+            fee_rate,
+            last_fees: None,
+            signer_input_vsize,
+            max_votes_against: u32::MAX,
+            signer_utxo_signers: InputSigners::unconstrained(),
+            max_signer_input_vsize: signer_input_vsize,
+            max_request_vsize: 0,
+            fee_assessment_method: FeeAssessmentMethod::Proportional,
+        }
+    }
+
+    /// Sign every input of `unsigned` with the keys of [`TEST_KEY_SET`].
+    fn sign_with_test_key_set(unsigned: &mut UnsignedTransaction) {
+        let v1_keypair = Keypair::new_global(&mut OsRng);
+        testing::set_witness_data_for_key_sets(unsigned, &v1_keypair, &TEST_KEYPAIRS);
+    }
+
     fn generate_x_only_public_key() -> XOnlyPublicKey {
         let secret_key = SecretKey::new(&mut OsRng);
         secret_key.x_only_public_key(SECP256K1).0
@@ -2343,28 +2346,13 @@ mod tests {
         )
     }
 
-    /// Create a new deposit request depositing from a random public key.
+    /// Create a new deposit request that is locked by the test key set.
     fn create_deposit(amount: u64, max_fee: u64, signer_bitmap: u128) -> DepositRequest {
-        let signers_public_key = generate_x_only_public_key();
-
-        let contract_name = std::iter::repeat_n('a', 128).collect::<String>();
-        let principal_str = format!("{}.{contract_name}", StacksAddress::burn_address(false));
-
-        let deposit_inputs = DepositScriptInputs {
-            signers_public_key,
-            max_fee: 10000,
-            recipient: PrincipalData::parse(&principal_str).unwrap(),
-        };
-
         DepositRequest {
             outpoint: generate_outpoint(amount, 1),
-            max_fee,
             signer_bitmap: BitArray::new(signer_bitmap.to_le_bytes()),
-            input_signers: InputSigners::unconstrained(),
             amount,
-            deposit_script: deposit_inputs.deposit_script(),
-            reclaim_script_hash: TaprootScriptHash::zeros(),
-            signers_public_key: DepositSigningKey::V1(signers_public_key),
+            ..v2_deposit_with_max_fee(&TEST_KEY_SET, max_fee)
         }
     }
 
@@ -2679,49 +2667,15 @@ mod tests {
         sign_and_verify_sweep(&mut unsigned, &v1_keypair, &v2_keypairs);
     }
 
+    /// Check [`BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT`] against a signed sweep
+    /// of one withdrawal, without the withdrawal output.
     #[test]
-    fn calculate_solo_tx_sizes_for_consts() {
-        // For solo deposits
-        let mut requests = SbtcRequests {
-            deposits: vec![create_deposit(123456, 30_000, 0)],
-            withdrawals: Vec::new(),
-            signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(generate_x_only_public_key()),
-                utxo: SignerUtxo {
-                    outpoint: generate_outpoint(550_000_000, 0),
-                    amount: 550_000_000,
-                    key_set: SignerUtxoKeySet::V1(generate_x_only_public_key()),
-                },
-                fee_rate: 5.0,
-                last_fees: None,
-                op_return_version: OpReturnVersion::V1,
-                magic_bytes: [0; 2],
-            },
-            num_signers: 10,
-            signer_utxo_signers: InputSigners::unconstrained(),
-            accept_threshold: 2,
-            sbtc_limits: SbtcLimits::unlimited(),
-            max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
-        };
-        let keypair = Keypair::new_global(&mut OsRng);
-
-        let mut transactions = requests.construct_transactions().unwrap();
-        assert_eq!(transactions.len(), 1);
-
-        let mut unsigned = transactions.pop().unwrap();
-        testing::set_witness_data(&mut unsigned, keypair);
-
-        assert_eq!(
-            SOLO_DEPOSIT_TX_VSIZE as usize,
-            unsigned.tx.vsize(),
-            "solo deposit vsize needs updating"
-        );
-
-        // For solo withdrawals. We set the withdrawal ID to be u64::MAX so
-        // that the withdrawal ID encoding takes up the maximum amount of
-        // space in the OP_RETURN output.
-        requests.deposits = Vec::new();
-        requests.withdrawals = vec![create_withdrawal(154_321, 40_000, 0).wid(u64::MAX)];
+    fn base_tx_vsize_matches_a_signed_sweep() {
+        // We set the withdrawal ID to be u64::MAX so that the withdrawal
+        // ID encoding takes up the maximum amount of space in the
+        // OP_RETURN output.
+        let withdrawal = create_withdrawal(154_321, 40_000, 0).wid(u64::MAX);
+        let requests = five_signer_requests(Vec::new(), vec![withdrawal]);
 
         let mut transactions = requests.construct_transactions().unwrap();
         assert_eq!(transactions.len(), 1);
@@ -2730,23 +2684,16 @@ mod tests {
         assert_eq!(unsigned.tx.input.len(), 1);
         assert_eq!(unsigned.tx.output.len(), 3);
 
-        // We need to zero out the withdrawal script since this value
-        // changes depending on the user.
+        // We need to remove the withdrawal output since its size depends
+        // on the user's script.
         unsigned.tx.output.pop();
-        testing::set_witness_data(&mut unsigned, keypair);
+        sign_with_test_key_set(&mut unsigned);
 
-        assert_eq!(
-            BASE_WITHDRAWAL_TX_VSIZE as usize,
-            unsigned.tx.vsize(),
-            "Base tx vsize needs updating"
-        );
-
-        // The same base transaction, without the v1 signers' input.
+        // Both vsizes on the right are rounded up.
         let signer_input_vsize = requests.signer_state.utxo.input_vsize();
+        let base_tx_vsize = unsigned.tx.vsize() as f64 - signer_input_vsize as f64;
         more_asserts::assert_le!(
-            (BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT + signer_input_vsize as f64
-                - BASE_WITHDRAWAL_TX_VSIZE)
-                .abs(),
+            (BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT - base_tx_vsize).abs(),
             1.0,
             "Base tx vsize without the signers' input needs updating"
         );
@@ -2792,8 +2739,8 @@ mod tests {
     }
 
     /// The pre-filter must only accept a request whose max fee covers the
-    /// solo sweep the signers will assess, which is larger for a v2
-    /// signers' input and a v2 deposit input than the fixed v1 sizes.
+    /// solo sweep the signers will assess, which depends on the key sets of
+    /// the signers' input and the deposit input.
     #[test]
     fn v2_fee_prefilter_covers_the_solo_sweep() {
         // The production signer set is 11-of-15.
@@ -2826,8 +2773,6 @@ mod tests {
 
         let transaction = requests.construct_transactions().unwrap().pop().unwrap();
         let solo_fee = compute_transaction_fee(transaction.tx_vsize as f64, fee_rate, None);
-        // The v1 sizes would have accepted a much smaller max fee.
-        assert_gt!(solo_fee, (SOLO_DEPOSIT_TX_VSIZE * fee_rate) as u64);
 
         requests.deposits[0].max_fee = solo_fee - 1;
         assert!(requests.construct_transactions().unwrap().is_empty());
@@ -2844,7 +2789,6 @@ mod tests {
     #[test]
     fn even_fee_assessment_prefilters_request_above_max_fee() {
         let fee_rate = 10.0;
-        let signer_public_key = generate_x_only_public_key();
         let deposit_key_set =
             SignerKeySet::new((0..15).map(|_| generate_x_only_public_key()), 11).unwrap();
         let mut deposit = v2_deposit(&deposit_key_set);
@@ -2852,11 +2796,11 @@ mod tests {
         deposit.max_fee = 100_000;
 
         let signer_state = SignerBtcState {
-            output_key_set: SignerUtxoKeySet::V1(signer_public_key),
+            output_key_set: signer_utxo_key_set(),
             utxo: SignerUtxo {
                 outpoint: generate_outpoint(550_000_000, 0),
                 amount: 550_000_000,
-                key_set: SignerUtxoKeySet::V1(signer_public_key),
+                key_set: signer_utxo_key_set(),
             },
             fee_rate,
             last_fees: None,
@@ -3360,16 +3304,8 @@ mod tests {
         }
 
         let deposit = DepositRequest {
-            outpoint: OutPoint::null(),
-            max_fee: 0,
             signer_bitmap: bitmap,
-            input_signers: InputSigners::unconstrained(),
-            amount: 100_000,
-            deposit_script: ScriptBuf::new(),
-            reclaim_script_hash: TaprootScriptHash::zeros(),
-            signers_public_key: DepositSigningKey::V1(
-                XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap(),
-            ),
+            ..create_deposit(100_000, 0, 0)
         };
 
         assert_eq!(deposit.votes().count_ones(), expected);
@@ -3393,11 +3329,11 @@ mod tests {
             deposits,
             withdrawals,
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(generate_x_only_public_key()),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: generate_outpoint(550_000_000, 0),
                     amount: 550_000_000,
-                    key_set: SignerUtxoKeySet::V1(generate_x_only_public_key()),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate: 5.0,
                 last_fees: None,
@@ -3573,7 +3509,7 @@ mod tests {
         skipped.input_signers = input_signers(signer_bitmap, signatures_required);
         let deposits = [skipped, create_deposit(100_000, 30_000, 0)];
         let limits = create_limits_for_deposits_and_max_mintable(0, 100_000, 100_000);
-        let mut preprocessor = RequestPreprocessor::new(&limits, 1.0, None);
+        let mut preprocessor = test_preprocessor(&limits, 1.0);
         preprocessor.max_votes_against = 1;
 
         let filtered = preprocessor.filter_deposits(&deposits);
@@ -3601,7 +3537,7 @@ mod tests {
             withdrawn_total: 0,
         };
         let limits = SbtcLimits::from_withdrawal_limits(u64::MAX, rolling_limits);
-        let mut preprocessor = RequestPreprocessor::new(&limits, 1.0, None);
+        let mut preprocessor = test_preprocessor(&limits, 1.0);
         preprocessor.max_votes_against = 1;
         preprocessor.signer_utxo_signers = input_signers(signer_bitmap, signatures_required);
 
@@ -3818,11 +3754,11 @@ mod tests {
             deposits: vec![create_deposit(123456, 0, 0)],
             withdrawals: vec![create_withdrawal(1000, 0, 0), create_withdrawal(2000, 0, 0)],
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(generate_x_only_public_key()),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: generate_outpoint(5500, 0),
                     amount: 5500,
-                    key_set: SignerUtxoKeySet::V1(generate_x_only_public_key()),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate: 0.0,
                 last_fees: None,
@@ -3881,13 +3817,12 @@ mod tests {
     /// You cannot create sweep transactions that do not service requests.
     #[test]
     fn no_requests_no_sweep() {
-        let public_key = XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap();
         let signer_state = SignerBtcState {
-            output_key_set: SignerUtxoKeySet::V1(public_key),
+            output_key_set: signer_utxo_key_set(),
             utxo: SignerUtxo {
                 outpoint: OutPoint::null(),
                 amount: 55,
-                key_set: SignerUtxoKeySet::V1(public_key),
+                key_set: signer_utxo_key_set(),
             },
             fee_rate: 0.0,
             last_fees: None,
@@ -3907,7 +3842,6 @@ mod tests {
     #[test_case(&(1..100).map(|i| i * 23).collect::<Vec<u64>>(); "ids_causing_multiple_transactions")]
     fn test_withdrawal_id_packaging(withdrawal_ids: &[u64]) {
         // Setup test environment
-        let public_key = XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap();
         let withdrawals = withdrawal_ids
             .iter()
             .map(|&id| create_withdrawal(10000, 10000, 0).wid(id))
@@ -3917,11 +3851,11 @@ mod tests {
             deposits: vec![create_deposit(100_000, 5_000, 0)],
             withdrawals,
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(public_key),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: generate_outpoint(500_000_000, 0),
                     amount: 500_000_000,
-                    key_set: SignerUtxoKeySet::V1(public_key),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate: 1.0,
                 last_fees: None,
@@ -4026,7 +3960,6 @@ mod tests {
         let deposit_amount = 100;
         let max_fee = 123456;
 
-        let public_key = XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap();
         let requests = SbtcRequests {
             deposits: vec![
                 create_deposit(deposit_amount, max_fee, 0),
@@ -4034,11 +3967,11 @@ mod tests {
             ],
             withdrawals: Vec::new(),
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(public_key),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: OutPoint::null(),
                     amount: 55,
-                    key_set: SignerUtxoKeySet::V1(public_key),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate: 1.0,
                 last_fees: None,
@@ -4072,7 +4005,6 @@ mod tests {
     /// Deposit requests add to the signers' UTXO.
     #[test]
     fn deposits_increase_signers_utxo_amount() {
-        let public_key = XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap();
         let requests = SbtcRequests {
             deposits: vec![
                 create_deposit(123456, 0, 0),
@@ -4081,11 +4013,11 @@ mod tests {
             ],
             withdrawals: Vec::new(),
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(public_key),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: OutPoint::null(),
                     amount: 55,
-                    key_set: SignerUtxoKeySet::V1(public_key),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate: 0.0,
                 last_fees: None,
@@ -4125,7 +4057,6 @@ mod tests {
     /// Withdrawal requests remove funds from the signers' UTXO.
     #[test]
     fn withdrawals_decrease_signers_utxo_amount() {
-        let public_key = XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap();
         let requests = SbtcRequests {
             deposits: Vec::new(),
             withdrawals: vec![
@@ -4134,11 +4065,11 @@ mod tests {
                 create_withdrawal(3000, 0, 0),
             ],
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(public_key),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: OutPoint::null(),
                     amount: 9500,
-                    key_set: SignerUtxoKeySet::V1(public_key),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate: 0.0,
                 last_fees: None,
@@ -4170,7 +4101,6 @@ mod tests {
     /// We chain transactions so that we have a single signer UTXO at the end.
     #[test]
     fn returned_txs_form_a_tx_chain() {
-        let public_key = XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap();
         let requests = SbtcRequests {
             deposits: vec![
                 create_deposit(1234, 0, 1 << 1),
@@ -4184,11 +4114,11 @@ mod tests {
                 create_withdrawal(4000, 0, (1 << 8) | (1 << 9)),
             ],
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(public_key),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: generate_outpoint(300_000, 0),
                     amount: 300_000,
-                    key_set: SignerUtxoKeySet::V1(public_key),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate: 0.0,
                 last_fees: None,
@@ -4231,7 +4161,6 @@ mod tests {
     fn requests_in_unsigned_transaction_are_in_btc_tx() {
         // The requests in the UnsignedTransaction correspond to
         // inputs and outputs in the transaction
-        let public_key = XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap();
         let requests = SbtcRequests {
             deposits: vec![
                 create_deposit(1234, 0, 1 << 1),
@@ -4250,11 +4179,11 @@ mod tests {
                 create_withdrawal(7000, 0, 0),
             ],
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(public_key),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: generate_outpoint(300_000, 0),
                     amount: 300_000,
-                    key_set: SignerUtxoKeySet::V1(public_key),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate: 0.0,
                 last_fees: None,
@@ -4329,10 +4258,6 @@ mod tests {
     #[test]
     fn returned_txs_match_fee_rate() {
         // Each deposit and withdrawal has a max fee greater than the current market fee rate
-        let public_key = XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap();
-        // Any old keypair will do here, we need it to construct the
-        // witness data of the right size.
-        let keypair = Keypair::new_global(&mut OsRng);
 
         let requests = SbtcRequests {
             deposits: vec![
@@ -4352,11 +4277,11 @@ mod tests {
                 create_withdrawal(70000, 100_000, 0),
             ],
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(public_key),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: generate_outpoint(300_000, 0),
                     amount: 300_000_000,
-                    key_set: SignerUtxoKeySet::V1(public_key),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate: 25.0,
                 last_fees: None,
@@ -4378,7 +4303,7 @@ mod tests {
             // so it should have a much smaller size than the "signed"
             // version returned from UnsignedTransaction::new_transaction.
             let unsigned_size = utx.tx.vsize();
-            testing::set_witness_data(utx, keypair);
+            sign_with_test_key_set(utx);
             let signed_vsize = utx.tx.vsize();
 
             more_asserts::assert_lt!(unsigned_size, signed_vsize);
@@ -4406,7 +4331,6 @@ mod tests {
     #[test]
     fn rbf_txs_have_greater_total_fee() {
         // Each deposit and withdrawal has a max fee greater than the current market fee rate
-        let public_key = XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap();
         let mut requests = SbtcRequests {
             deposits: vec![
                 create_deposit(12340, 100_000, 0),
@@ -4420,11 +4344,11 @@ mod tests {
                 create_withdrawal(20000, 100_000, 0).wid(1000),
             ],
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(public_key),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: generate_outpoint(300_000, 0),
                     amount: 300_000_000,
-                    key_set: SignerUtxoKeySet::V1(public_key),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate: 25.0,
                 last_fees: None,
@@ -4489,7 +4413,6 @@ mod tests {
     #[test_case(0, false; "no deposits, single tx")]
     fn unsigned_tx_digests(num_deposits: usize, multiple_txs: bool) {
         // Each deposit and withdrawal has a max fee greater than the current market fee rate
-        let public_key = XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap();
         let mut requests = SbtcRequests {
             deposits: std::iter::repeat_with(|| create_deposit(123456, 100_000, 0))
                 .take(num_deposits)
@@ -4499,11 +4422,11 @@ mod tests {
                 .map(|id| create_withdrawal(10_000, 100_000, 0).wid(id))
                 .collect(),
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(public_key),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: generate_outpoint(300_000, 0),
                     amount: 300_000_000,
-                    key_set: SignerUtxoKeySet::V1(public_key),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate: 25.0,
                 last_fees: None,
@@ -4537,7 +4460,6 @@ mod tests {
     /// then we return an error.
     #[test]
     fn negative_amounts_give_error() {
-        let public_key = XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap();
         let requests = SbtcRequests {
             deposits: Vec::new(),
             withdrawals: vec![
@@ -4546,11 +4468,11 @@ mod tests {
                 create_withdrawal(3000, 0, 0),
             ],
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(public_key),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: OutPoint::null(),
                     amount: 3000,
-                    key_set: SignerUtxoKeySet::V1(public_key),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate: 0.0,
                 last_fees: None,
@@ -4579,13 +4501,15 @@ mod tests {
         low_fee_withdrawal_count: usize,
     ) {
         // Each deposit and withdrawal has a max fee greater than the current market fee rate
-        let public_key = XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap();
         let fee_rate = 10.0;
         let uniform = Uniform::new(200_000, 500_000);
 
         // Create deposit and withdrawal requests, some with too low of a
         // max fees and some with a good max fee.
-        let deposit_low_fee = ((SOLO_DEPOSIT_TX_VSIZE - 1.0) * fee_rate) as u64;
+        let signer_input_vsize = signer_utxo_key_set().input_vsize() as f64;
+        let base_tx_vsize = BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT + signer_input_vsize;
+        let deposit_vsize = create_deposit(0, 0, 0).vsize() as f64;
+        let deposit_low_fee = ((base_tx_vsize + deposit_vsize - 1.0) * fee_rate) as u64;
         let low_fee_deposits = std::iter::repeat_with(|| uniform.sample(&mut OsRng))
             .take(low_fee_deposit_count)
             .map(|amount| create_deposit(amount, deposit_low_fee, 0));
@@ -4593,7 +4517,8 @@ mod tests {
             .take(good_deposit_count)
             .map(|amount| create_deposit(amount, 100_000, 0));
 
-        let withdrawal_low_fee = ((BASE_WITHDRAWAL_TX_VSIZE - 1.0) * fee_rate) as u64;
+        let withdrawal_vsize = create_withdrawal(0, 0, 0).vsize() as f64;
+        let withdrawal_low_fee = ((base_tx_vsize + withdrawal_vsize - 1.0) * fee_rate) as u64;
         let low_fee_withdrawals = std::iter::repeat_with(|| uniform.sample(&mut OsRng))
             .take(low_fee_withdrawal_count)
             .map(|amount| create_withdrawal(amount, withdrawal_low_fee, 0));
@@ -4606,11 +4531,11 @@ mod tests {
             deposits: good_fee_deposits.chain(low_fee_deposits).collect(),
             withdrawals: good_fee_withdrawals.chain(low_fee_withdrawals).collect(),
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(public_key),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: generate_outpoint(300_000_000, 0),
                     amount: 300_000_000,
-                    key_set: SignerUtxoKeySet::V1(public_key),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate,
                 last_fees: None,
@@ -5034,7 +4959,6 @@ mod tests {
     fn deposit_requests_respect_dust_limits(amount_offset: i64, is_included: bool) {
         let mut req = create_deposit(0, 10_000, 0);
         let outpoint = req.outpoint;
-        let public_key = XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap();
 
         // We use a fee rate of 1 to simplify the computation. The
         // filtering done here uses a heuristic where we take the maximum
@@ -5046,7 +4970,7 @@ mod tests {
         let utxo = SignerUtxo {
             outpoint: generate_outpoint(300_000, 0),
             amount: 300_000_000,
-            key_set: SignerUtxoKeySet::V1(public_key),
+            key_set: signer_utxo_key_set(),
         };
         // This is the preprocessor that construct_transactions uses.
         let preprocessor = RequestPreprocessor {
@@ -5068,7 +4992,7 @@ mod tests {
             deposits: vec![create_deposit(2500000, 100000, 0), req],
             withdrawals: vec![],
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(public_key),
+                output_key_set: signer_utxo_key_set(),
                 utxo,
                 fee_rate: 1.0,
                 last_fees: None,
@@ -5112,11 +5036,11 @@ mod tests {
             deposits,
             withdrawals,
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(generate_x_only_public_key()),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: OutPoint::null(),
                     amount: 1000000,
-                    key_set: SignerUtxoKeySet::V1(generate_x_only_public_key()),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate: 1.0,
                 last_fees: None,
@@ -5167,11 +5091,11 @@ mod tests {
             deposits,
             withdrawals,
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(generate_x_only_public_key()),
+                output_key_set: signer_utxo_key_set(),
                 utxo: SignerUtxo {
                     outpoint: OutPoint::null(),
                     amount: 100000000,
-                    key_set: SignerUtxoKeySet::V1(generate_x_only_public_key()),
+                    key_set: signer_utxo_key_set(),
                 },
                 fee_rate: 1.0,
                 last_fees: None,
@@ -5210,11 +5134,10 @@ mod tests {
         // As a sanity check, we sign each transaction input to get "full"
         // transactions. We then make sure that we are below the limit and
         // that our earlier total_vsize value is accurate.
-        let keypair = secp256k1::Keypair::new_global(&mut OsRng);
         let package_vsize = transactions
             .iter_mut()
             .map(|unsigned| {
-                testing::set_witness_data(unsigned, keypair);
+                sign_with_test_key_set(unsigned);
                 unsigned.tx.vsize() as u32
             })
             .sum::<u32>();
@@ -5242,8 +5165,7 @@ mod tests {
     fn solo_deposit_dust_threshold() -> u64 {
         let limits = SbtcLimits::unlimited();
         let deposit_vsize = create_deposit(0, 0, 0).vsize();
-        let solo_tx_vsize =
-            RequestPreprocessor::new(&limits, 1.0, None).solo_tx_vsize(deposit_vsize);
+        let solo_tx_vsize = test_preprocessor(&limits, 1.0).solo_tx_vsize(deposit_vsize);
         DEPOSIT_DUST_LIMIT + solo_tx_vsize.ceil() as u64
     }
 
@@ -5342,7 +5264,7 @@ mod tests {
         num_accepted_deposits: usize,
         accepted_amount: u64,
     ) {
-        let filter = RequestPreprocessor::new(sbtc_limits, fee_rate, None);
+        let filter = test_preprocessor(sbtc_limits, fee_rate);
 
         let deposits = filter.filter_deposits(deposits);
         // Each deposit and withdrawal has a max fee greater than the current market fee rate
@@ -5481,7 +5403,7 @@ mod tests {
     fn test_withdrawal_request_filtering(case: WithdrawalLimitTestCase) {
         let limits =
             SbtcLimits::from_withdrawal_limits(case.per_withdrawal_cap, case.rolling_limits);
-        let preprocessor = RequestPreprocessor::new(&limits, case.fee_rate, None);
+        let preprocessor = test_preprocessor(&limits, case.fee_rate);
 
         let withdrawals = preprocessor.preprocess_withdrawals(&case.withdrawals);
         let total_amount: u64 = withdrawals

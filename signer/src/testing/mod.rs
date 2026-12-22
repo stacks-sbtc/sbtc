@@ -115,12 +115,6 @@ pub fn set_var<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(key: K, val
     }
 }
 
-/// Sign every input of the given transaction with the given keypair and
-/// set its witness data. All of the inputs must be v1 inputs.
-pub fn set_witness_data(unsigned: &mut UnsignedTransaction, keypair: Keypair) {
-    set_witness_data_for_key_sets(unsigned, &keypair, &BTreeMap::new());
-}
-
 /// Sign every input of the given transaction and set its witness data.
 ///
 /// v1 inputs are signed by `v1_keypair`, which stands in for the WSTS

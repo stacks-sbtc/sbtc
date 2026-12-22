@@ -58,7 +58,6 @@ use signer::bitcoin::BitcoinInteract;
 use signer::bitcoin::op_return::OpReturnVersion;
 use signer::bitcoin::poller::BitcoinChainTipPoller;
 use signer::bitcoin::rpc::BitcoinCoreClient;
-use signer::bitcoin::utxo::BASE_WITHDRAWAL_TX_VSIZE;
 use signer::bitcoin::utxo::BitcoinInputsOutputs as _;
 use signer::bitcoin::utxo::BitcoinSignerSet;
 use signer::bitcoin::utxo::DepositRequest;
@@ -66,7 +65,6 @@ use signer::bitcoin::utxo::DepositSigningKey;
 use signer::bitcoin::utxo::Fees;
 use signer::bitcoin::utxo::InputSigners;
 use signer::bitcoin::utxo::RequestRef;
-use signer::bitcoin::utxo::SOLO_DEPOSIT_TX_VSIZE;
 use signer::bitcoin::utxo::SignerUtxoKeySet;
 use signer::bitcoin::utxo::TxDeconstructor as _;
 use signer::bitcoin::validation::WithdrawalValidationResult;
@@ -4817,11 +4815,10 @@ async fn construct_and_sign_bitcoin_sbtc_transactions_fee_logic(
 
     let signer_public_key = signer_info[0].signer_public_keys.iter().next().unwrap();
 
-    // The constants are for transactions that spend a signers' UTXO with a
-    // key path spend. Its input has 57.5 vbytes, while the input for a
-    // script path spend with a 1-of-1 key set has 75.25 vbytes.
-    let solo_deposit_vsize = SOLO_DEPOSIT_TX_VSIZE + 17.75;
-    let base_withdrawal_vsize = BASE_WITHDRAWAL_TX_VSIZE + 17.75;
+    // The approximate sizes of a sweep of one deposit, and of a sweep of one
+    // withdrawal without its output, when a 1-of-1 key set locks all inputs.
+    let solo_deposit_vsize = 266.75;
+    let base_withdrawal_vsize = 154.75;
 
     let mut expected_deposits = HashSet::new();
     for (max_fee_rate, expected) in &scenario.deposit_fee_rates {
