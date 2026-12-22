@@ -120,7 +120,7 @@ where
                 config.bootstrap_signatures_required,
             )
         });
-        if !config.is_dkg_disabled(chain_tip.block_height) || registry_matches {
+        if registry_matches {
             return Ok(());
         }
 
@@ -181,18 +181,15 @@ mod tests {
     /// Cases for readiness broadcasts.
     #[derive(Debug, Clone, Copy)]
     enum ReadinessCase {
-        /// A member sees a different registry threshold after DKG ends.
+        /// A member sees a different registry threshold.
         RegistryDiffers,
         /// A member sees the configured set in the registry.
         RegistryMatches,
-        /// DKG remains enabled.
-        DkgEnabled,
     }
 
-    /// Broadcast only after DKG ends and before rotation.
+    /// Broadcast only while the registry differs from the config.
     #[test_case::test_case(ReadinessCase::RegistryDiffers, true; "registry differs")]
     #[test_case::test_case(ReadinessCase::RegistryMatches, false; "registry matches")]
-    #[test_case::test_case(ReadinessCase::DkgEnabled, false; "dkg enabled")]
     #[tokio::test]
     async fn rotation_readiness_is_sent_only_while_a_rotation_is_due(
         case: ReadinessCase,
@@ -207,18 +204,12 @@ mod tests {
                 .take(2)
                 .chain([public_key])
                 .collect();
-        let dkg_disable_height = match case {
-            ReadinessCase::DkgEnabled => u64::MAX,
-            _ => 0,
-        };
 
         let context = TestContext::builder()
             .with_in_memory_storage()
             .with_mocked_clients()
             .modify_settings(|settings| {
                 settings.signer.private_key = private_key;
-                settings.signer.v2_signing_block_height = Some(0_u64.into());
-                settings.signer.dkg_disable_block_height = Some(dkg_disable_height.into());
                 settings.signer.bootstrap_signing_set = signer_set.clone();
                 settings.signer.bootstrap_signatures_required = 2;
             })

@@ -119,7 +119,7 @@ pub trait Context: Clone + Sync + Send {
     ///
     /// The signer set configured as the bootstrap signing set is used for
     /// deciding who this signer can communicate with and for whether we
-    /// need to run DKG. However, for choosing a coordinator, we prefer to
+    /// need to rotate keys. However, for choosing a coordinator, we prefer to
     /// rely on what is in the registry since all signers see that at the
     /// same time yielding a more stable and predictable coordinator
     /// selection process.

@@ -7,8 +7,8 @@ use crate::WITHDRAWAL_BLOCKS_EXPIRY;
 use crate::WITHDRAWAL_FINALITY_MIN_BITCOIN_BLOCKS;
 use crate::keys::PublicKey;
 use crate::storage::model::{
-    BitcoinBlock, BitcoinBlockHash, BitcoinBlockRef, DkgSharesStatus, EncryptedDkgShares,
-    KeyRotationEvent, RegistryKeyBytes, StacksBlock, StacksBlockHash,
+    BitcoinBlock, BitcoinBlockHash, BitcoinBlockRef, KeyRotationEvent, RegistryKeyBytes,
+    StacksBlock, StacksBlockHash,
 };
 use crate::storage::postgres::PgStore;
 use crate::storage::{DbRead, DbWrite};
@@ -364,55 +364,6 @@ pub async fn wait_for_chain_tip(db: &impl DbRead, chain_tip: BitcoinBlockHash) {
     // Wrap in a timeout just in case the block observer crashes and
     // can no longer update the database.
     polling_fut.with_timeout(timeout_duration).await.unwrap();
-}
-
-/// This is a helper function for waiting for the database to have a row in
-/// the dkg_shares, signaling that DKG has finished successfully.
-pub async fn wait_for_dkg(db: &impl DbRead, count: u32) {
-    let timeout_duration = Duration::from_secs(10);
-    let poll_interval = Duration::from_millis(100);
-
-    let polling_fut = async {
-        while db.get_encrypted_dkg_shares_count().await.unwrap() < count {
-            poll_interval.sleep().await;
-        }
-    };
-
-    polling_fut
-        .with_timeout(timeout_duration)
-        .await
-        .unwrap_or_else(|_| {
-            panic!("timed out waiting for {count} DKG shares entries to be written to the database")
-        });
-}
-
-/// Helper function for waiting for the latest DKG shares in the provided `DbRead`
-/// to become verified (as per [`DbRead::get_latest_encrypted_dkg_shares]).
-#[must_use = "The result of this function must be unwrapped to assert that no errors or timeouts occurred."]
-pub async fn wait_for_latest_dkg_to_become_verified(
-    db: &impl DbRead,
-) -> Result<EncryptedDkgShares, TestUtilityError> {
-    let timeout_duration = Duration::from_secs(10);
-    let poll_interval = Duration::from_millis(100);
-
-    let polling_fut = async {
-        loop {
-            if let Some(shares) = db.get_latest_encrypted_dkg_shares().await?
-                && shares.dkg_shares_status == DkgSharesStatus::Verified
-            {
-                return Ok(shares); // Successfully found verified shares
-            }
-            poll_interval.sleep().await;
-        }
-    };
-
-    polling_fut
-        .with_timeout(timeout_duration)
-        .await
-        .map_err(|_| "timed out waiting for latest DKG shares to become verified")?
-        .map_err(|e: crate::error::Error| {
-            format!("failed to wait for latest DKG shares to become verified: {e}").into()
-        })
 }
 
 /// Wait for a key rotation event to be recorded in the database. Returns the

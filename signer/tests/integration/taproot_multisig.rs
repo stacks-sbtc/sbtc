@@ -1,6 +1,7 @@
-//! End-to-end integration coverage for the v1-to-v2 Taproot transition.
+//! End-to-end integration coverage for sweeps of v1 and v2 inputs.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use bitcoin::Address;
 use bitcoin::AddressType;
@@ -15,12 +16,12 @@ use sbtc::testing::emily::EmilyTables;
 use sbtc::testing::regtest::Faucet;
 use sbtc::testing::regtest::Recipient;
 use secp256k1::Keypair;
-use signer::bitcoin::poller::BitcoinChainTipPoller;
-use signer::bitcoin::rpc::BitcoinCoreClient;
 use signer::context::Context as _;
 use signer::emily_client::EmilyClient;
 use signer::keys::PublicKey;
 use signer::keys::SignerScriptPubKey as _;
+use signer::message::WstsMessageId;
+use signer::network::in_memory::InMemoryNetwork;
 use signer::network::in_memory2::SignerNetwork;
 use signer::network::in_memory2::WanNetwork;
 use signer::stacks::api::StacksClient;
@@ -28,9 +29,11 @@ use signer::stacks::api::StacksInteract as _;
 use signer::storage::DbRead as _;
 use signer::storage::DbWrite as _;
 use signer::storage::model;
+use signer::storage::model::DkgSharesStatus;
 use signer::storage::postgres::PgStore;
 use signer::testing;
-use stacks_common::types::chainstate::StacksAddress;
+use signer::testing::signers::SignerInfo;
+use signer::testing::wsts::SignerSet;
 
 use crate::containers::BitcoinContainerExt as _;
 use crate::containers::StacksContainerExt as _;
@@ -48,6 +51,7 @@ const SIGNATURES_REQUIRED: u16 = 2;
 const SIGNER_UTXO_AMOUNT: u64 = 100_000;
 const DEPOSITOR_FUNDS: u64 = 50_000_000;
 const DEPOSIT_AMOUNT: u64 = 2_500_000;
+const PROCESSING_DELAY: Duration = Duration::from_secs(2);
 
 /// A running signer and the resources owned by its integration harness.
 type TestSigner = (
@@ -57,71 +61,60 @@ type TestSigner = (
     SignerNetwork,
 );
 
-/// Deploy the sBTC contracts, rotate to the initial v1 key, and return it.
-async fn bootstrap_v1(
-    signers: &[TestSigner],
-    faucet: &Faucet<'_>,
-    stacks_client: &StacksClient,
-) -> (StacksAddress, PublicKey) {
+/// Deploy the sBTC contracts and register the signers' key set.
+async fn bootstrap(signers: &[TestSigner], faucet: &Faucet<'_>, stacks_client: &StacksClient) {
     let deployer = signers[0].0.config().signer.deployer.clone();
 
-    let old_nonce = stacks_client.get_account(&deployer).await.unwrap().nonce;
-    let chain_tip = faucet.generate_block().into();
-    wait_for_tenure_completed(signers, chain_tip).await;
-    wait_for_new_nonce(stacks_client, &deployer, old_nonce).await;
+    // The first tenure deploys the contracts and the second one submits the
+    // rotate-keys transaction.
+    for _ in 0..2 {
+        let old_nonce = stacks_client.get_account(&deployer).await.unwrap().nonce;
+        let chain_tip = faucet.generate_block().into();
+        wait_for_tenure_completed(signers, chain_tip).await;
+        wait_for_new_nonce(stacks_client, &deployer, old_nonce).await;
+    }
 
-    let old_nonce = stacks_client.get_account(&deployer).await.unwrap().nonce;
-    let chain_tip = faucet.generate_block().into();
-    wait_for_tenure_completed(signers, chain_tip).await;
-    wait_for_new_nonce(stacks_client, &deployer, old_nonce).await;
-
-    let aggregate_key = stacks_client
+    let registry_key = stacks_client
         .get_current_signers_aggregate_key(&deployer)
         .await
         .unwrap()
-        .expect("the initial key rotation was not mined")
-        .v1_public_key()
-        .expect("the initial rotation should use the v1 aggregate key");
-
-    (deployer, aggregate_key)
+        .expect("the initial key rotation was not mined");
+    assert_eq!(registry_key.v1_public_key(), None);
 }
 
-/// Mine blocks until the chain tip reaches the configured v2 activation
-/// height.
+/// Store verified v1 key shares for the given signers and return their
+/// aggregate key.
 ///
-/// Whether the signers use v2 depends only on the chain tip's height
-/// compared with the configured activation height, not on the registry.
-/// Crossing the activation height must not rotate the registry keys either;
-/// that only happens when the configured signer set changes, and these
-/// tests never change it.
-async fn activate_v2(
-    signers: &[TestSigner],
-    faucet: &Faucet<'_>,
-    stacks_client: &StacksClient,
-    deployer: &StacksAddress,
-) {
-    let config = &signers[0].0.config().signer;
-    let activation_height = *config.v2_signing_block_height();
-    let registry_before = stacks_client
-        .get_current_signer_set_info(deployer)
-        .await
-        .unwrap();
+/// The signers cannot create new v1 keys, but they still sign for inputs
+/// that are locked by the v1 keys that they already have.
+async fn store_v1_shares(signers: &[TestSigner], chain_tip: model::BitcoinBlockHash) -> PublicKey {
+    let public_keys = signers
+        .iter()
+        .map(|(_, _, keypair, _)| keypair.public_key().into())
+        .collect::<BTreeSet<PublicKey>>();
+    let signer_info: Vec<SignerInfo> = signers
+        .iter()
+        .map(|(_, _, keypair, _)| SignerInfo {
+            signer_private_key: keypair.secret_key().into(),
+            signer_public_keys: public_keys.clone(),
+        })
+        .collect();
 
-    while faucet.rpc.get_block_count().unwrap() < activation_height {
-        let chain_tip = faucet.generate_block().into();
-        wait_for_tenure_completed(signers, chain_tip).await;
+    let network = InMemoryNetwork::new();
+    let threshold = SIGNATURES_REQUIRED.into();
+    let mut signer_set = SignerSet::new(&signer_info, threshold, || network.connect());
+    let (aggregate_key, all_shares) = signer_set
+        .run_dkg(
+            chain_tip,
+            WstsMessageId::Dkg([0; 32]),
+            DkgSharesStatus::Verified,
+        )
+        .await;
+
+    for ((_, database, _, _), shares) in signers.iter().zip(all_shares) {
+        database.write_encrypted_dkg_shares(&shares).await.unwrap();
     }
-    let block_height = faucet.rpc.get_block_count().unwrap();
-    assert!(config.is_v2_signing_active(block_height.into()));
-
-    let registry_after = stacks_client
-        .get_current_signer_set_info(deployer)
-        .await
-        .unwrap();
-    assert_eq!(
-        registry_after, registry_before,
-        "crossing the v2 activation height rotated the registry keys"
-    );
+    aggregate_key
 }
 
 /// Submit a deposit transaction to Bitcoin and register it with Emily.
@@ -199,33 +192,10 @@ async fn clean_up(signers: Vec<TestSigner>, emily_tables: EmilyTables) {
     clean_emily_setup(emily_tables).await;
 }
 
-/// Start three signers whose v2 activation height is controlled by the test.
-async fn start_test_signers(
-    bitcoin_client: &BitcoinCoreClient,
-    bitcoin_chain_tip_poller: &BitcoinChainTipPoller,
-    stacks_client: &StacksClient,
-    emily_client: &EmilyClient,
-    network: &WanNetwork,
-    activation_height: u64,
-) -> Vec<TestSigner> {
-    start_signers(
-        bitcoin_client,
-        bitcoin_chain_tip_poller,
-        stacks_client,
-        emily_client,
-        network,
-        NUM_SIGNERS,
-        SIGNATURES_REQUIRED,
-        Some(activation_height),
-        std::time::Duration::from_secs(2),
-    )
-    .await
-}
-
-/// The first post-activation sweep spends a v1 UTXO, along with v1 and v2
-/// deposits, and creates a v2 UTXO.
+/// Three signers sweep v1 and v2 deposits while their UTXO is v1. The new
+/// signers' UTXO is v2.
 #[tokio::test]
-async fn signer_utxo_crosses_to_v2_at_activation_height() {
+async fn v1_signer_utxo_sweeps_v1_and_v2_deposits() {
     let stack = TestContainersBuilder::start_stacks().await;
     let bitcoin = stack.bitcoin().await;
     let stacks = stack.stacks().await;
@@ -236,18 +206,21 @@ async fn signer_utxo_crosses_to_v2_at_activation_height() {
     let network = WanNetwork::default();
 
     faucet.generate_fee_data();
-    let activation_height = rpc.get_block_count().unwrap() + 3;
     let poller = bitcoin.start_chain_tip_poller().await;
-    let signers = start_test_signers(
+    let signers = start_signers(
         &bitcoin.get_client(),
         &poller,
         &stacks_client,
         &emily_client,
         &network,
-        activation_height,
+        NUM_SIGNERS,
+        SIGNATURES_REQUIRED,
+        PROCESSING_DELAY,
     )
     .await;
-    let (deployer, aggregate_key) = bootstrap_v1(&signers, &faucet, &stacks_client).await;
+    let chain_tip = rpc.get_best_block_hash().unwrap().into();
+    let aggregate_key = store_v1_shares(&signers, chain_tip).await;
+    bootstrap(&signers, &faucet, &stacks_client).await;
 
     let v1_script = aggregate_key.signers_script_pubkey();
     faucet.send_to(
@@ -258,9 +231,8 @@ async fn signer_utxo_crosses_to_v2_at_activation_height() {
     let v2_depositor = Recipient::new(AddressType::P2tr);
     faucet.send_to(DEPOSITOR_FUNDS, &v1_depositor.address);
     faucet.send_to(DEPOSITOR_FUNDS, &v2_depositor.address);
-
-    activate_v2(&signers, &faucet, &stacks_client, &deployer).await;
-    assert_eq!(rpc.get_block_count().unwrap(), activation_height);
+    let chain_tip = faucet.generate_block().into();
+    wait_for_tenure_completed(&signers, chain_tip).await;
 
     let max_fee = DEPOSIT_AMOUNT / 2;
     let v1_utxo = v1_depositor.get_utxos(rpc, None).pop().unwrap();
@@ -306,87 +278,6 @@ async fn signer_utxo_crosses_to_v2_at_activation_height() {
     clean_up(signers, emily_tables).await;
 }
 
-/// Three signers sweep v1 and v2 deposits while their UTXO is still v1.
-#[tokio::test]
-async fn v1_signer_utxo_sweeps_v1_and_v2_deposits() {
-    let stack = TestContainersBuilder::start_stacks().await;
-    let bitcoin = stack.bitcoin().await;
-    let stacks = stack.stacks().await;
-    let rpc = bitcoin.rpc();
-    let faucet = bitcoin.get_faucet();
-    let stacks_client = stacks.get_client();
-    let (emily_client, emily_tables) = new_emily_setup().await;
-    let network = WanNetwork::default();
-
-    faucet.generate_fee_data();
-    let poller = bitcoin.start_chain_tip_poller().await;
-    let signers = start_test_signers(
-        &bitcoin.get_client(),
-        &poller,
-        &stacks_client,
-        &emily_client,
-        &network,
-        u64::MAX,
-    )
-    .await;
-    let (_, aggregate_key) = bootstrap_v1(&signers, &faucet, &stacks_client).await;
-
-    let v1_script = aggregate_key.signers_script_pubkey();
-    faucet.send_to(
-        SIGNER_UTXO_AMOUNT,
-        &Address::from_script(&v1_script, bitcoin::Network::Regtest).unwrap(),
-    );
-    let v1_depositor = Recipient::new(AddressType::P2tr);
-    let v2_depositor = Recipient::new(AddressType::P2tr);
-    faucet.send_to(DEPOSITOR_FUNDS, &v1_depositor.address);
-    faucet.send_to(DEPOSITOR_FUNDS, &v2_depositor.address);
-    let chain_tip = faucet.generate_block().into();
-    wait_for_tenure_completed(&signers, chain_tip).await;
-
-    let max_fee = DEPOSIT_AMOUNT / 2;
-    let v1_utxo = v1_depositor.get_utxos(rpc, None).pop().unwrap();
-    let (v1_tx, _, v1_info) = make_deposit_request(
-        &v1_depositor,
-        DEPOSIT_AMOUNT,
-        v1_utxo,
-        max_fee,
-        aggregate_key.into(),
-    );
-    submit_deposit(rpc, &emily_client, &v1_tx, &v1_info).await;
-
-    let key_set = signers[0].0.config().signer.v2_signer_key_set().unwrap();
-    let v2_utxo = v2_depositor.get_utxos(rpc, None).pop().unwrap();
-    let (v2_tx, _, v2_info) =
-        make_v2_deposit_request(&v2_depositor, DEPOSIT_AMOUNT, v2_utxo, max_fee, &key_set);
-    submit_deposit(rpc, &emily_client, &v2_tx, &v2_info).await;
-
-    let sweep = wait_for_sweep(
-        &signers,
-        &faucet,
-        rpc,
-        &v1_script,
-        &[v1_info.outpoint, v2_info.outpoint],
-    )
-    .await;
-
-    assert_eq!(input_script_pubkey(rpc, &sweep, 0), v1_script);
-    assert!(
-        sweep
-            .input
-            .iter()
-            .any(|input| input.previous_output == v1_info.outpoint)
-    );
-    assert!(
-        sweep
-            .input
-            .iter()
-            .any(|input| input.previous_output == v2_info.outpoint)
-    );
-    assert_eq!(sweep.output[0].script_pubkey, v1_script);
-
-    clean_up(signers, emily_tables).await;
-}
-
 /// Three signers sweep v1 and v2 deposits while their UTXO is v2.
 #[test_log::test(tokio::test)]
 async fn v2_signer_utxo_sweeps_v1_and_v2_deposits() {
@@ -400,19 +291,21 @@ async fn v2_signer_utxo_sweeps_v1_and_v2_deposits() {
     let network = WanNetwork::default();
 
     faucet.generate_fee_data();
-    let activation_height = rpc.get_block_count().unwrap() + 3;
     let poller = bitcoin.start_chain_tip_poller().await;
-    let signers = start_test_signers(
+    let signers = start_signers(
         &bitcoin.get_client(),
         &poller,
         &stacks_client,
         &emily_client,
         &network,
-        activation_height,
+        NUM_SIGNERS,
+        SIGNATURES_REQUIRED,
+        PROCESSING_DELAY,
     )
     .await;
-    let (deployer, aggregate_key) = bootstrap_v1(&signers, &faucet, &stacks_client).await;
-    activate_v2(&signers, &faucet, &stacks_client, &deployer).await;
+    let chain_tip = rpc.get_best_block_hash().unwrap().into();
+    let aggregate_key = store_v1_shares(&signers, chain_tip).await;
+    bootstrap(&signers, &faucet, &stacks_client).await;
 
     let key_set = signers[0].0.config().signer.v2_signer_key_set().unwrap();
     faucet.send_to(
@@ -482,19 +375,19 @@ async fn v2_deposit_for_a_different_signer_set_is_swept() {
     let network = WanNetwork::default();
 
     faucet.generate_fee_data();
-    let activation_height = rpc.get_block_count().unwrap() + 3;
     let poller = bitcoin.start_chain_tip_poller().await;
-    let signers = start_test_signers(
+    let signers = start_signers(
         &bitcoin.get_client(),
         &poller,
         &stacks_client,
         &emily_client,
         &network,
-        activation_height,
+        NUM_SIGNERS,
+        SIGNATURES_REQUIRED,
+        PROCESSING_DELAY,
     )
     .await;
-    let (deployer, _) = bootstrap_v1(&signers, &faucet, &stacks_client).await;
-    activate_v2(&signers, &faucet, &stacks_client, &deployer).await;
+    bootstrap(&signers, &faucet, &stacks_client).await;
 
     let current_key_set = signers[0].0.config().signer.v2_signer_key_set().unwrap();
     faucet.send_to(

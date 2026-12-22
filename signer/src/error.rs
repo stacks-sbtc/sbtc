@@ -8,7 +8,6 @@ use crate::bitcoin::validation::InputValidationResult;
 use crate::bitcoin::validation::WithdrawalCapContext;
 use crate::blocklist_client::BlocklistClientError;
 use crate::codec;
-use crate::dkg;
 use crate::emily_client::EmilyClientError;
 use crate::keys::PublicKey;
 use crate::keys::PublicKeyXOnly;
@@ -45,14 +44,6 @@ pub enum Error {
     #[error("idpack segments decode error: {0}")]
     IdPackDecode(#[from] sbtc::idpack::DecodeError),
 
-    /// The DKG verification state machine raised an error.
-    #[error("the dkg verification state machine raised an error: {0}")]
-    DkgVerification(#[source] dkg::verification::Error),
-
-    /// Unexpected [`StateMachineId`] in the given context.
-    #[error("unexpected state machine id in the given context: {0:?}")]
-    UnexpectedStateMachineId(Box<crate::wsts_state_machine::StateMachineId>),
-
     /// Common error from WSTS, usually raised when a polynomial is invalid.
     #[error("common WSTS error: {0}")]
     WstsCommonError(#[from] wsts::errors::CommonError),
@@ -61,47 +52,6 @@ pub enum Error {
     /// objects, which is always exactly one.
     #[error("the saved signer state did not have correct number of PartyState objects")]
     InvalidSignerState,
-
-    /// An IO error was returned from the [`bitcoin`] library. This is usually an
-    /// error that occurred during encoding/decoding of bitcoin types.
-    #[error("an io error was returned from the bitcoin library: {0}")]
-    BitcoinIo(#[source] bitcoin::io::Error),
-
-    /// An error was returned from the bitcoinconsensus library.
-    #[error("error returned from libbitcoinconsensus: {0}")]
-    BitcoinConsensus(bitcoinconsensus::Error),
-
-    /// We have received a request/response which has been deemed invalid in
-    /// the current context.
-    #[error("invalid signing request")]
-    InvalidSigningOperation,
-
-    /// The DKG verification state machine is in an end-state and can't be used
-    /// for the requested operation.
-    #[error(
-        "DKG verification state machine is in an end-state and cannot be used for the requested operation: {0}"
-    )]
-    DkgVerificationEnded(PublicKeyXOnly, Box<dkg::verification::State>),
-
-    /// The rotate-key frost verification signing round failed for the aggregate
-    /// key.
-    #[error("DKG verification signing failed for aggregate key: {0}")]
-    DkgVerificationFailed(PublicKeyXOnly),
-
-    /// Cannot verify the aggregate key outside the verification window
-    #[error("cannot verify the aggregate key outside the verification window: {0}")]
-    DkgVerificationWindowElapsed(PublicKey),
-
-    /// Expected two aggregate keys to match, but they did not.
-    #[error(
-        "two aggregate keys were expected to match but did not: actual={actual}, expected={expected}"
-    )]
-    AggregateKeyMismatch {
-        /// The aggregate key being compared to the `expected` aggregate key.
-        actual: Box<PublicKeyXOnly>,
-        /// The expected aggregate key.
-        expected: Box<PublicKeyXOnly>,
-    },
 
     /// Indicates an error when decoding a protobuf
     #[error("could not decode protobuf {0}")]
@@ -263,12 +213,6 @@ pub enum Error {
         /// The signature type in the coordinator's WSTS request.
         signature_type: wsts::net::SignatureType,
     },
-
-    /// The coordinator requested a non-Taproot signature during DKG
-    /// verification. DKG verification always signs the known mock transaction
-    /// using the Taproot signature type.
-    #[error("signature type {0:?} is not valid for DKG verification; expected Taproot")]
-    InvalidDkgVerificationSignatureType(wsts::net::SignatureType),
 
     /// This should never happen
     #[error("observed a tenure identified by a StacksBlockId with with no blocks")]
@@ -624,12 +568,6 @@ pub enum Error {
         sender: Box<PublicKey>,
     },
 
-    /// This should never happen. It arises when a signer gets a message
-    /// that requires DKG to have been run at some point, but it hasn't
-    /// been.
-    #[error("DKG has not been run")]
-    NoDkgShares,
-
     /// This should only happen during the bootstrap phase of signer set or
     /// during the addition of a new signer. It arises when a signer is the
     /// coordinator but doesn't have a key rotation event in their
@@ -642,11 +580,6 @@ pub enum Error {
     /// such shares exist.
     #[error("no DKG shares exist that have passed verification")]
     NoVerifiedDkgShares,
-
-    /// TODO: We don't want to be able to run DKG more than once. Soon this
-    /// restriction will be lifted.
-    #[error("DKG has already been run, can only run once")]
-    DkgHasAlreadyRun,
 
     /// Too many signer utxos
     #[error("too many signer utxos")]

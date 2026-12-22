@@ -147,14 +147,6 @@ network = "regtest"
 # Environment: SIGNER_SIGNER__EVEN_FEES_BLOCK_HEIGHT
 # even_fees_block_height = 255
 
-# Bitcoin height at which signers disable DKG and switch rotate-keys calls to
-# the v2 registry-key encoding. The height must not be lower than the effective
-# v2 signing height.
-#
-# Required: false
-# Environment: SIGNER_SIGNER__DKG_DISABLE_BLOCK_HEIGHT
-# dkg_disable_block_height = 245
-
 # The address that deployed the sbtc smart contracts.
 #
 # Required: true
@@ -230,14 +222,6 @@ signer_round_max_duration = 30
 # Environment: SIGNER_SIGNER__BITCOIN_PRESIGN_REQUEST_MAX_DURATION
 bitcoin_presign_request_max_duration = 30
 
-# The maximum amount of time, in seconds, for a distributed key generation
-# round before the coordinator will time out and return an error. Must be
-# strictly positive.
-#
-# Required: false
-# Environment: SIGNER_SIGNER__DKG_MAX_DURATION
-dkg_max_duration = 120
-
 # The minimum bitcoin block height for which the sbtc signers will backfill
 # bitcoin blocks to. The signers may not work if operated before this
 # height. Defaults to the Nakamoto start height returned from the stacks
@@ -246,13 +230,6 @@ dkg_max_duration = 120
 # Required: false
 # Environment: SIGNER_SIGNER__SBTC_BITCOIN_START_HEIGHT
 sbtc_bitcoin_start_height = 101
-
-# The amount of time, in seconds, the signer should pause for after
-# receiving a DKG begin message before relaying to give the other signers.
-#
-# Required: false
-# Environment: SIGNER_SIGNER__DKG_BEGIN_PAUSE
-# dkg_begin_pause = 10
 
 # The maximum number of deposit inputs that will be included in a single
 # bitcoin transaction.
@@ -271,22 +248,6 @@ sbtc_bitcoin_start_height = 101
 # Required: false
 # Environment: SIGNER_SIGNER__PROMETHEUS_EXPORTER_ENDPOINT
 # prometheus_exporter_endpoint = "[::]:9184"
-
-# When defined, the signer will attempt to re-run DKG after the specified
-# Bitcoin block height. Please only use this parameter when instructed to by
-# the sBTC team.
-#
-# Required: false
-# Environment: SIGNER_SIGNER__DKG_MIN_BITCOIN_BLOCK_HEIGHT
-# dkg_min_bitcoin_block_height = 1234
-
-# The number of bitcoin blocks after a DKG start where we attempt to verify the
-# shares. After this many blocks, we mark the shares as failed. Please only use
-# this parameter when instructed to by the sBTC team.
-#
-# Required: false
-# Environment: SIGNER_SIGNER__DKG_VERIFICATION_WINDOW
-# dkg_verification_window = 10
 
 # The maximum fee in microSTX that a signer will accept for a Stacks
 # transaction. If the coordinator suggests a fee higher than this value for

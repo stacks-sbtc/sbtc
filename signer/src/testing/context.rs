@@ -38,7 +38,6 @@ use crate::{
     context::{Context, SignerContext, SignerSignal, SignerState, TerminationHandle},
     emily_client::{EmilyInteract, MockEmilyInteract},
     error::Error,
-    keys::PublicKey,
     stacks::{
         api::{AccountInfo, FeePriority, MockStacksInteract, StacksInteract, SubmitTxResponse},
         contracts::AsTxPayload,
@@ -226,31 +225,6 @@ impl<Storage, Bitcoin, Stacks> TestContext<Storage, Bitcoin, Stacks, WrappedMock
         let mut client = self.emily_client.lock().await;
         f(&mut client);
     }
-}
-
-/// DKG can be triggered if the signer set info in the registry differs
-/// from the one in config. However, we don't want to test this
-/// functionality in some of our tests, so this function makes sure that
-/// DKG won't be triggered because of changes in this parameter.
-pub fn prevent_dkg_on_changed_signer_set_info<Storage, Bitcoin, Stacks, Emily>(
-    context: &TestContext<Storage, Bitcoin, Stacks, Emily>,
-    aggregate_key: PublicKey,
-) where
-    Storage: DbRead + DbWrite + Transactable + Clone + Sync + Send + 'static,
-    Bitcoin: BitcoinInteract + Clone + Send + Sync + 'static,
-    Stacks: StacksInteract + Clone + Send + Sync + 'static,
-    Emily: EmilyInteract + Clone + Send + Sync + 'static,
-{
-    let config = context.config();
-    let signer_set_info = SignerSetInfo {
-        aggregate_key: aggregate_key.into(),
-        signatures_required: config.signer.bootstrap_signatures_required,
-        signer_set: config.signer.bootstrap_signing_set.clone(),
-    };
-
-    context
-        .state()
-        .update_registry_signer_set_info(signer_set_info);
 }
 
 impl<Storage, Bitcoin, Stacks, Emily> Context for TestContext<Storage, Bitcoin, Stacks, Emily>
@@ -645,10 +619,8 @@ impl Default for ContextConfig<(), (), (), ()> {
     fn default() -> Self {
         let mut settings =
             Settings::new_from_default_config().expect("failed to load default config");
-        // Tests use v2 signing with DKG disabled at all block heights,
-        // unless they opt out using `ConfigureSettings::with_v1_signing`.
+        // Tests use v2 signing at all block heights.
         settings.signer.v2_signing_block_height = Some(0u64.into());
-        settings.signer.dkg_disable_block_height = Some(0u64.into());
         Self {
             settings,
             storage: (),
@@ -712,16 +684,6 @@ where
         let mut config = self.get_config();
         f(&mut config.settings);
         ContextBuilder { config }
-    }
-
-    /// Use v1 signing, with DKG enabled, at all block heights.
-    ///
-    /// Only tests of DKG, or of signing for v1 inputs, should need this.
-    fn with_v1_signing(self) -> ContextBuilder<Storage, Bitcoin, Stacks, Emily> {
-        self.modify_settings(|settings| {
-            settings.signer.v2_signing_block_height = Some(u64::MAX.into());
-            settings.signer.dkg_disable_block_height = Some(u64::MAX.into());
-        })
     }
 
     /// Helper for configuring the context's settings with the specified signer

@@ -5,17 +5,13 @@
 //!
 //! For more details, see the [`TxSignerEventLoop`] documentation.
 
-use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
-use std::time::Duration;
 
 use blockstack_lib::types::chainstate::StacksAddress;
 
 use crate::bitcoin::utxo::BitcoinSignerSet;
-use crate::bitcoin::utxo::UnsignedMockTransaction;
 use crate::bitcoin::validation::BitcoinTxContext;
-use crate::bitcoin::validation::InputValidationResult;
 use crate::context::Context;
 use crate::context::P2PEvent;
 use crate::context::SignerCommand;
@@ -23,7 +19,6 @@ use crate::context::SignerEvent;
 use crate::context::SignerSignal;
 use crate::context::TxCoordinatorEvent;
 use crate::context::TxSignerEvent;
-use crate::dkg;
 use crate::ecdsa::SignEcdsa as _;
 use crate::error::Error;
 use crate::keys::PrivateKey;
@@ -50,22 +45,16 @@ use crate::storage::DbRead;
 use crate::storage::DbWrite as _;
 use crate::storage::model;
 use crate::storage::model::BitcoinBlockHash;
-use crate::storage::model::DkgSharesStatus;
 use crate::storage::model::RegistryKey;
 use crate::storage::model::SigHash;
 use crate::storage::model::StacksTxId;
-use crate::transaction_coordinator::should_run_dkg;
-use crate::wsts_state_machine::FrostCoordinator;
 use crate::wsts_state_machine::SignerStateMachine;
 use crate::wsts_state_machine::StateMachineId;
-use crate::wsts_state_machine::WstsCoordinator as _;
 
 use bitcoin::TapSighash;
 use bitcoin::hashes::Hash as _;
 use futures::StreamExt as _;
 use lru::LruCache;
-use wsts::net::DkgEnd;
-use wsts::net::DkgStatus;
 use wsts::net::Message as WstsNetMessage;
 use wsts::net::SignatureType;
 
@@ -147,20 +136,13 @@ pub struct TxSignerEventLoop<Context, Network> {
     pub network: Network,
     /// Private key of the signer for network communication.
     pub signer_private_key: PrivateKey,
-    /// WSTS state machines for active signing and DKG rounds.
+    /// WSTS state machines for active signing rounds.
     pub wsts_state_machines: LruCache<StateMachineId, SignerStateMachine>,
     /// Last bitcoin block for which the signer has already processed
     /// presign request.
     pub last_presign_block: Option<BitcoinBlockHash>,
     /// How many bitcoin blocks back from the chain tip the signer will look for requests.
     pub context_window: u16,
-    /// The time the signer should pause for after receiving a DKG begin message
-    /// before relaying to give the other signers time to catch up.
-    pub dkg_begin_pause: Option<Duration>,
-    /// WSTS FROST state machines for verifying full and correct participation
-    /// during DKG using the FROST algorithm. This is then used during the
-    /// verification of the Stacks rotate-keys transaction.
-    pub dkg_verification_state_machines: LruCache<StateMachineId, dkg::verification::StateMachine>,
     /// Stacks transactions signed during a bitcoin tenure. We don't allow
     /// signing for the same request multiple times in a tenure.
     pub stacks_sign_request: LruCache<model::BitcoinBlockHash, HashSet<StacksSignRequestId>>,
@@ -315,7 +297,6 @@ where
         let config = context.config();
         let signer_private_key = config.signer.private_key;
         let context_window = config.signer.context_window;
-        let dkg_begin_pause = config.signer.dkg_begin_pause.map(Duration::from_secs);
 
         Ok(Self {
             context,
@@ -324,10 +305,6 @@ where
             context_window,
             wsts_state_machines: LruCache::new(max_state_machines),
             last_presign_block: None,
-            dkg_begin_pause,
-            dkg_verification_state_machines: LruCache::new(
-                NonZeroUsize::new(5).ok_or(Error::TypeConversion)?,
-            ),
             stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
             bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
         })
@@ -682,7 +659,6 @@ where
             ));
         }
 
-        let db = self.context.get_storage();
         let public_key = self.signer_public_key();
         let state = self.context.state();
 
@@ -690,33 +666,16 @@ where
         // that check is that the current signer is in the signing set
         // associated authorized wallet in the sbtc registry.
         //
-        // If the sbtc-registry has not been deployed yet, then we allow
-        // any DKG shares for smart contract deployments, but require
-        // verified DKG shares for other transactions.
+        // The configured bootstrap signer set is the signing set until the
+        // first key rotation, as it is in the tx-coordinator.
         let config = &self.context.config().signer;
-        let signer_set_info = match state.registry_signer_set_info() {
-            Some(info) => info,
-            // After v2 activation there is no DKG, so the configured
-            // bootstrap signer set is the signing set until the first
-            // rotation, as it is in the tx-coordinator.
-            None if config.is_v2_signing_active(chain_tip.block_height) => SignerSetInfo {
+        let signer_set_info = state
+            .registry_signer_set_info()
+            .unwrap_or_else(|| SignerSetInfo {
                 aggregate_key: chain_tip.block_hash.into(),
                 signer_set: config.bootstrap_signing_set.clone(),
                 signatures_required: config.bootstrap_signatures_required,
-            },
-            None => match db.get_latest_verified_dkg_shares().await? {
-                Some(info) => info.into(),
-                None if matches!(request.contract_tx, StacksTx::SmartContract(_))
-                    && !state.sbtc_contracts_deployed() =>
-                {
-                    db.get_latest_encrypted_dkg_shares()
-                        .await?
-                        .map(SignerSetInfo::from)
-                        .ok_or(Error::NoDkgShares)?
-                }
-                _ => return Err(Error::NoVerifiedDkgShares),
-            },
-        };
+            });
 
         if !signer_set_info.signer_set.contains(&public_key) {
             return Err(Error::ValidationSignerSet(signer_set_info.aggregate_key));
@@ -758,7 +717,7 @@ where
         Ok(())
     }
 
-    /// Process WSTS messages
+    /// Process WSTS messages for signing v1 inputs.
     #[tracing::instrument(skip_all, fields(
         wsts_msg_id = %msg.id,
         wsts_msg_type = %msg.type_id(),
@@ -766,6 +725,7 @@ where
         wsts_dkg_id = tracing::field::Empty,
         wsts_sign_id = tracing::field::Empty,
         wsts_sign_iter_id = tracing::field::Empty,
+        txid = tracing::field::Empty,
         sender_public_key = %msg_public_key,
     ))]
     pub async fn handle_wsts_message(
@@ -784,168 +744,15 @@ where
 
         let MsgChainTipReport { chain_tip, .. } = chain_tip_report;
 
+        // Signers no longer run or verify DKG, so the only WSTS rounds left
+        // are the ones for signing sweep transactions.
+        let WstsMessageId::Sweep(txid) = msg.id else {
+            tracing::warn!("ignoring a WSTS message that is not for a sweep transaction");
+            return Ok(());
+        };
+        span.record("txid", txid.to_string());
+
         match &msg.inner {
-            // === DKG BEGIN ===
-            WstsNetMessage::DkgBegin(request) => {
-                span.record(WSTS_DKG_ID, request.dkg_id);
-
-                if !chain_tip_report.is_from_canonical_coordinator() {
-                    tracing::warn!(
-                        ?chain_tip_report,
-                        "received coordinator message from a non canonical coordinator"
-                    );
-                    return Ok(());
-                }
-
-                // Assert that DKG should be allowed to proceed given the current state
-                // and configuration.
-                assert_allow_dkg_begin(&self.context, chain_tip).await?;
-
-                tracing::debug!("processing message");
-                let signer_public_keys = self.context.config().signer.bootstrap_signing_set.clone();
-                // The as _ cast is okay because we are going from a u16 to
-                // a u32, which is always okay.
-                let threshold = self.context.config().signer.bootstrap_signatures_required as u32;
-
-                let state_machine = SignerStateMachine::new(
-                    signer_public_keys,
-                    threshold,
-                    *chain_tip,
-                    self.signer_private_key,
-                )?;
-                let state_machine_id = StateMachineId::Dkg(*chain_tip);
-                self.wsts_state_machines
-                    .put(state_machine_id, state_machine);
-
-                // If a DKG-begin pause is configured, sleep for a bit before
-                // processing the message and broadcasting our responses.
-                if let Some(pause) = self.dkg_begin_pause {
-                    tracing::debug!(
-                        "sleeping a bit to give the other peers some slack to get dkg-begin"
-                    );
-                    tokio::time::sleep(pause).await;
-                }
-
-                // Process the message.
-                self.relay_message(
-                    &state_machine_id,
-                    msg.id,
-                    msg_public_key,
-                    None,
-                    &msg.inner,
-                    &chain_tip.block_hash,
-                )
-                .await?;
-            }
-
-            // === DKG PRIVATE BEGIN ===
-            WstsNetMessage::DkgPrivateBegin(request) => {
-                span.record(WSTS_DKG_ID, request.dkg_id);
-
-                if !chain_tip_report.is_from_canonical_coordinator() {
-                    tracing::warn!(
-                        ?chain_tip_report,
-                        "received coordinator message from a non canonical coordinator"
-                    );
-                    return Ok(());
-                }
-
-                tracing::debug!("processing message");
-                let state_machine_id = StateMachineId::Dkg(*chain_tip);
-                self.relay_message(
-                    &state_machine_id,
-                    msg.id,
-                    msg_public_key,
-                    None,
-                    &msg.inner,
-                    &chain_tip.block_hash,
-                )
-                .await?;
-            }
-
-            // === DKG PUBLIC SHARES ===
-            WstsNetMessage::DkgPublicShares(request) => {
-                span.record(WSTS_DKG_ID, request.dkg_id);
-                span.record(WSTS_SIGNER_ID, request.signer_id);
-
-                tracing::debug!("processing message");
-                let state_machine_id = StateMachineId::Dkg(*chain_tip);
-                self.relay_message(
-                    &state_machine_id,
-                    msg.id,
-                    msg_public_key,
-                    Some(request.signer_id),
-                    &msg.inner,
-                    &chain_tip.block_hash,
-                )
-                .await?;
-            }
-
-            // === DKG PRIVATE SHARES ===
-            WstsNetMessage::DkgPrivateShares(request) => {
-                span.record(WSTS_DKG_ID, request.dkg_id);
-                span.record(WSTS_SIGNER_ID, request.signer_id);
-
-                tracing::debug!("processing message");
-                let state_machine_id = StateMachineId::Dkg(*chain_tip);
-                self.relay_message(
-                    &state_machine_id,
-                    msg.id,
-                    msg_public_key,
-                    Some(request.signer_id),
-                    &msg.inner,
-                    &chain_tip.block_hash,
-                )
-                .await?;
-            }
-
-            // === DKG END-BEGIN ===
-            WstsNetMessage::DkgEndBegin(request) => {
-                span.record(WSTS_DKG_ID, request.dkg_id);
-
-                if !chain_tip_report.is_from_canonical_coordinator() {
-                    tracing::warn!(
-                        ?chain_tip_report,
-                        "received coordinator message from a non canonical coordinator"
-                    );
-                    return Ok(());
-                }
-
-                tracing::debug!("processing message");
-                let state_machine_id = StateMachineId::Dkg(*chain_tip);
-                self.relay_message(
-                    &state_machine_id,
-                    msg.id,
-                    msg_public_key,
-                    None,
-                    &msg.inner,
-                    &chain_tip.block_hash,
-                )
-                .await?;
-            }
-
-            // === DKG END ===
-            WstsNetMessage::DkgEnd(request) => {
-                span.record(WSTS_DKG_ID, request.dkg_id);
-                span.record(WSTS_SIGNER_ID, request.signer_id);
-
-                match &request.status {
-                    DkgStatus::Success => {
-                        tracing::info!(
-                            wsts_dkg_status = "success",
-                            "signer reports successful DKG round"
-                        );
-                    }
-                    DkgStatus::Failure(reason) => {
-                        tracing::warn!(
-                            wsts_dkg_status = "failure",
-                            ?reason,
-                            "signer reports failed DKG round"
-                        );
-                    }
-                }
-            }
-
             // === NONCE REQUEST ===
             WstsNetMessage::NonceRequest(request) => {
                 span.record(WSTS_DKG_ID, request.dkg_id);
@@ -963,92 +770,51 @@ where
                 tracing::debug!(signature_type = ?request.signature_type, "processing message");
                 let db = self.context.get_storage();
 
-                let (state_machine_id, aggregate_key) = match msg.id {
-                    // Nonce requests aren't used by DKG; we shouldn't be here.
-                    WstsMessageId::Dkg(_) => {
-                        tracing::warn!("received message is not allowed in the current context");
-                        return Ok(());
-                    }
+                // The data to sign is expected to be an input sighash that
+                // we know.
+                let sighash = TapSighash::from_slice(&request.message)
+                    .map_err(Error::SigHashConversion)?
+                    .into();
+                let request_id = (chain_tip.block_hash, sighash);
 
-                    // This is a Bitcoin transaction signing round. The data
-                    // to sign is expected to be an input sighash we know.
-                    WstsMessageId::Sweep(txid) => {
-                        span.record("txid", txid.to_string());
-
-                        let sighash = TapSighash::from_slice(&request.message)
-                            .map_err(Error::SigHashConversion)?
-                            .into();
-                        let request_id = (chain_tip.block_hash, sighash);
-
-                        // Reject a repeated nonce request before querying the
-                        // database. The cache entry is added below only after
-                        // the first request has passed authorization.
-                        if self.bitcoin_sign_request.contains(&request_id) {
-                            return Err(Error::BitcoinSigningRoundAlreadyStarted(
-                                sighash,
-                                chain_tip.block_hash,
-                            ));
-                        }
-
-                        let accepted_sighash = Self::validate_bitcoin_sign_request(
-                            &db,
-                            &request.message,
-                            request.signature_type,
-                            &chain_tip.block_hash,
-                        )
-                        .await;
-
-                        Metrics::increment_bitcoin_validation(&accepted_sighash);
-
-                        let accepted_sighash = accepted_sighash?;
-                        let id = StateMachineId::BitcoinSign(accepted_sighash.sighash, *chain_tip);
-
-                        // Reserve this authorization before processing the
-                        // request so that failures cannot lead to fresh nonce
-                        // generation on a retry.
-                        self.bitcoin_sign_request.put(request_id, ());
-
-                        (id, accepted_sighash.public_key)
-                    }
-
-                    // This is a DKG verification signing round. The data
-                    // to sign is expected to be a well-known mock tx sighash.
-                    WstsMessageId::DkgVerification(key) => {
-                        let new_key: PublicKeyXOnly = key.into();
-
-                        // Validate the received message.
-                        Self::validate_dkg_verification_message(
-                            &db,
-                            &new_key,
-                            Some(&request.message),
-                            Some(request.signature_type),
-                            self.context.config().signer.dkg_verification_window,
-                            &chain_tip_report.chain_tip,
-                        )
-                        .await?;
-
-                        // Ensure that we have a DKG verification state machine
-                        // initialized.
-                        let state_machine_id = self
-                            .ensure_dkg_verification_state_machine(new_key, chain_tip)
-                            .await?;
-
-                        (state_machine_id, new_key)
-                    }
-                };
-
-                // Reuse an active state machine for DKG verification so that
-                // a duplicate NonceRequest cannot discard state already
-                // collected for the signing round. Sweep duplicates were
-                // rejected above.
-                if !self.wsts_state_machines.contains(&state_machine_id) {
-                    let state_machine =
-                        SignerStateMachine::load(&db, aggregate_key, self.signer_private_key)
-                            .await?;
-
-                    self.wsts_state_machines
-                        .put(state_machine_id, state_machine);
+                // Reject a repeated nonce request before querying the
+                // database. The cache entry is added below only after the
+                // first request has passed authorization.
+                if self.bitcoin_sign_request.contains(&request_id) {
+                    return Err(Error::BitcoinSigningRoundAlreadyStarted(
+                        sighash,
+                        chain_tip.block_hash,
+                    ));
                 }
+
+                let accepted_sighash = Self::validate_bitcoin_sign_request(
+                    &db,
+                    &request.message,
+                    request.signature_type,
+                    &chain_tip.block_hash,
+                )
+                .await;
+
+                Metrics::increment_bitcoin_validation(&accepted_sighash);
+
+                let accepted_sighash = accepted_sighash?;
+                let state_machine_id =
+                    StateMachineId::BitcoinSign(accepted_sighash.sighash, *chain_tip);
+
+                // Reserve this authorization before processing the request
+                // so that failures cannot lead to fresh nonce generation on
+                // a retry.
+                self.bitcoin_sign_request.put(request_id, ());
+
+                let state_machine = SignerStateMachine::load(
+                    &db,
+                    accepted_sighash.public_key,
+                    self.signer_private_key,
+                )
+                .await?;
+
+                self.wsts_state_machines
+                    .put(state_machine_id, state_machine);
 
                 // Process the message.
                 self.relay_message(
@@ -1078,82 +844,30 @@ where
 
                 tracing::debug!(signature_type = ?request.signature_type, "processing message");
                 let db = self.context.get_storage();
-                let mut should_pop_state_machine = true;
 
-                let state_machine_id = match msg.id {
-                    // Signature share requests aren't used by DKG; we shouldn't
-                    // be here.
-                    WstsMessageId::Dkg(_) => {
-                        tracing::warn!("received message is not allowed in the current context");
-                        return Ok(());
-                    }
+                // The data to sign is expected to be an input sighash that
+                // we know.
+                let sighash = TapSighash::from_slice(&request.message)
+                    .map_err(Error::SigHashConversion)?
+                    .into();
+                let state_machine_id = StateMachineId::BitcoinSign(sighash, *chain_tip);
 
-                    // This is a Bitcoin transaction signing round. The data
-                    // to sign is expected to be an input sighash we know.
-                    WstsMessageId::Sweep(txid) => {
-                        span.record("txid", txid.to_string());
+                // A sweep state machine exists only between the first nonce
+                // request and the first signature-share request. Reject
+                // missing, completed, or replayed rounds before querying
+                // the database.
+                if !self.wsts_state_machines.contains(&state_machine_id) {
+                    return Err(Error::MissingStateMachine(Box::new(state_machine_id)));
+                }
 
-                        let sighash = TapSighash::from_slice(&request.message)
-                            .map_err(Error::SigHashConversion)?
-                            .into();
-                        let state_machine_id = StateMachineId::BitcoinSign(sighash, *chain_tip);
-
-                        // A sweep state machine exists only between the first
-                        // nonce request and the first signature-share request.
-                        // Reject missing, completed, or replayed rounds before
-                        // querying the database.
-                        if !self.wsts_state_machines.contains(&state_machine_id) {
-                            return Err(Error::MissingStateMachine(Box::new(state_machine_id)));
-                        }
-
-                        // Validate the sighash and signature type.
-                        Self::validate_bitcoin_sign_request(
-                            &db,
-                            &request.message,
-                            request.signature_type,
-                            &chain_tip.block_hash,
-                        )
-                        .await?;
-
-                        state_machine_id
-                    }
-
-                    // This is a DKG verification signing round. The data
-                    // to sign is expected to be a well-known mock tx sighash.
-                    WstsMessageId::DkgVerification(key) => {
-                        let new_key: PublicKeyXOnly = key.into();
-
-                        // Validate the received message.
-                        Self::validate_dkg_verification_message(
-                            &db,
-                            &new_key,
-                            Some(&request.message),
-                            Some(request.signature_type),
-                            self.context.config().signer.dkg_verification_window,
-                            &chain_tip_report.chain_tip,
-                        )
-                        .await?;
-
-                        // If we're receiving a `SignatureShareRequest` message, then
-                        // we should have a DKG verification state machine as we must
-                        // have processed the `NonceRequest` message.
-                        let state_machine_id = StateMachineId::DkgVerification(new_key, *chain_tip);
-                        self.assert_dkg_verification_state_machine_state(&state_machine_id)?;
-
-                        // DKG verification supports receiving nonce responses
-                        // before the nonce request. The verification state
-                        // machine buffers and authenticates those messages, so
-                        // use its matching responses to populate the WSTS
-                        // signer's cache before processing the coordinator's
-                        // signature-share request.
-                        self.process_dkg_verification_nonce_responses(&state_machine_id, request)?;
-
-                        // We keep DKG verification-related state machines around
-                        // so that `verify_sender()` works. This is a bit of a hack.
-                        should_pop_state_machine = false;
-                        state_machine_id
-                    }
-                };
+                // Validate the sighash and signature type.
+                Self::validate_bitcoin_sign_request(
+                    &db,
+                    &request.message,
+                    request.signature_type,
+                    &chain_tip.block_hash,
+                )
+                .await?;
 
                 // Process the message in the signer state machine.
                 let response = self
@@ -1167,14 +881,9 @@ where
                     )
                     .await;
 
-                // If the state machine is not a DKG verification state machine,
-                // then we should pop it from the cache already here since we
-                // are not interested in `SignatureShareResponse` messages.
-                // TODO: We keep DKG verification-related state machines around
-                // so that `verify_sender()` works. This is a bit of a hack.
-                if should_pop_state_machine {
-                    self.wsts_state_machines.pop(&state_machine_id);
-                }
+                // We are not interested in `SignatureShareResponse`
+                // messages, so we are done with the state machine.
+                self.wsts_state_machines.pop(&state_machine_id);
 
                 response?;
             }
@@ -1186,239 +895,44 @@ where
                 span.record(WSTS_SIGN_ID, request.sign_id);
                 span.record(WSTS_SIGN_ITER_ID, request.sign_iter_id);
 
-                // Sweep NonceResponses are fed directly to the signer state
-                // machine. DKG-verification NonceResponses are buffered below
-                // by the separate verification state machine and copied into
-                // the signer state machine before it creates a signature share.
-                let new_key = match msg.id {
-                    WstsMessageId::DkgVerification(key) => key.into(),
-                    WstsMessageId::Dkg(_) => return Err(Error::InvalidSigningOperation),
-                    WstsMessageId::Sweep(_) => {
-                        let sighash = TapSighash::from_slice(&request.message)
-                            .map_err(Error::SigHashConversion)?
-                            .into();
-                        let state_machine_id = StateMachineId::BitcoinSign(sighash, *chain_tip);
+                let sighash = TapSighash::from_slice(&request.message)
+                    .map_err(Error::SigHashConversion)?
+                    .into();
+                let state_machine_id = StateMachineId::BitcoinSign(sighash, *chain_tip);
 
-                        if !self.wsts_state_machines.contains(&state_machine_id) {
-                            tracing::warn!(
-                                %state_machine_id,
-                                "received a sweep NonceResponse without an active signing round"
-                            );
-                            return Ok(());
-                        }
+                if !self.wsts_state_machines.contains(&state_machine_id) {
+                    tracing::warn!(
+                        %state_machine_id,
+                        "received a sweep NonceResponse without an active signing round"
+                    );
+                    return Ok(());
+                }
 
-                        return self
-                            .relay_message(
-                                &state_machine_id,
-                                msg.id,
-                                msg_public_key,
-                                Some(request.signer_id),
-                                &msg.inner,
-                                &chain_tip.block_hash,
-                            )
-                            .await;
-                    }
-                };
-
-                tracing::debug!("processing message");
-
-                // Validate the received message.
-                Self::validate_dkg_verification_message(
-                    &self.context.get_storage(),
-                    &new_key,
-                    Some(&request.message),
-                    None,
-                    self.context.config().signer.dkg_verification_window,
-                    &chain_tip_report.chain_tip,
-                )
-                .await?;
-
-                // Ensure that we have a DKG verification state machine. This
-                // implicitly asserts the state machine is in a valid state for
-                // use if already existing. We do this here because it's
-                // possible that we receive a `NonceResponse` message before a
-                // `NonceRequest` message due to the nature of the internet.
-                let state_machine_id = self
-                    .ensure_dkg_verification_state_machine(new_key, chain_tip)
-                    .await?;
-
-                // Process the message. We do not use `relay_message()` here
-                // because we do not need to respond; we only want to process
-                // it in our DKG verification state machine for tracking purposes.
-                self.process_dkg_verification_message(
-                    state_machine_id,
+                self.relay_message(
+                    &state_machine_id,
+                    msg.id,
                     msg_public_key,
                     Some(request.signer_id),
                     &msg.inner,
+                    &chain_tip.block_hash,
                 )
                 .await?;
             }
 
             // === SIGNATURE-SHARE RESPONSE ===
-            WstsNetMessage::SignatureShareResponse(request) => {
-                span.record(WSTS_DKG_ID, request.dkg_id);
-                span.record(WSTS_SIGNER_ID, request.signer_id);
-                span.record(WSTS_SIGN_ID, request.sign_id);
-                span.record(WSTS_SIGN_ITER_ID, request.sign_iter_id);
+            //
+            // Only the coordinator needs the signature shares.
+            WstsNetMessage::SignatureShareResponse(_) => {}
 
-                // We only handle DKG verification-related messages here.
-                let new_key = match msg.id {
-                    WstsMessageId::DkgVerification(key) => key.into(),
-                    WstsMessageId::Dkg(_) => return Err(Error::InvalidSigningOperation),
-                    WstsMessageId::Sweep(_) => return Ok(()),
-                };
-
-                tracing::debug!("processing message");
-
-                // Validate the received message.
-                Self::validate_dkg_verification_message(
-                    &self.context.get_storage(),
-                    &new_key,
-                    None,
-                    None,
-                    self.context.config().signer.dkg_verification_window,
-                    &chain_tip_report.chain_tip,
-                )
-                .await?;
-
-                // If we're receiving a `SignatureShareResponse` message, then
-                // we should have a DKG verification state machine as we must
-                // have processed the `NonceRequest` message.
-                let state_machine_id = StateMachineId::DkgVerification(new_key, *chain_tip);
-
-                // Ensure that we have a DKG verification state machine and that
-                // it is in a valid state for use.
-                self.assert_dkg_verification_state_machine_state(&state_machine_id)?;
-
-                // Process the message. We do not use `relay_message()` here
-                // because we do not need to respond; we only want to process
-                // it in our DKG verification state machine for tracking purposes.
-                self.process_dkg_verification_message(
-                    state_machine_id,
-                    msg_public_key,
-                    Some(request.signer_id),
-                    &msg.inner,
-                )
-                .await?;
+            // === DKG ===
+            WstsNetMessage::DkgBegin(_)
+            | WstsNetMessage::DkgPublicShares(_)
+            | WstsNetMessage::DkgPrivateBegin(_)
+            | WstsNetMessage::DkgPrivateShares(_)
+            | WstsNetMessage::DkgEndBegin(_)
+            | WstsNetMessage::DkgEnd(_) => {
+                tracing::warn!("ignoring a DKG message; signers no longer run DKG");
             }
-        }
-
-        Ok(())
-    }
-
-    /// Populate the WSTS signer cache with authenticated nonce responses that
-    /// the DKG verification state machine observed for this signing round.
-    fn process_dkg_verification_nonce_responses(
-        &mut self,
-        state_machine_id: &StateMachineId,
-        request: &wsts::net::SignatureShareRequest,
-    ) -> Result<(), Error> {
-        let nonce_responses = self
-            .dkg_verification_state_machines
-            .get(state_machine_id)
-            .ok_or_else(|| Error::MissingStateMachine(Box::new(*state_machine_id)))?
-            .nonce_responses_for_signature_share_request(request);
-
-        let state_machine = self
-            .wsts_state_machines
-            .get_mut(state_machine_id)
-            .ok_or_else(|| Error::MissingStateMachine(Box::new(*state_machine_id)))?;
-
-        for response in nonce_responses {
-            state_machine.process(&WstsNetMessage::NonceResponse(response))?;
-        }
-
-        Ok(())
-    }
-
-    /// Validate a DKG verification message, asserting that:
-    /// - The new key provided by the sender matches our view of the latest
-    ///   aggregate key (not the _current_ key, but the key which we intend to
-    ///   rotate to).
-    /// - Ensure that the provided key shares are not in a
-    ///   [`DkgSharesStatus::Failed`] state.
-    /// - Ensure that the message is within the allowed verification window.
-    /// - If a message is provided, ensure that it matches the expected Bitcoin
-    ///   sighash of our well-known mock transaction.
-    /// - If a signature type is provided, ensure that it is Taproot.
-    pub async fn validate_dkg_verification_message<DB>(
-        storage: &DB,
-        new_key: &PublicKeyXOnly,
-        message: Option<&[u8]>,
-        signature_type: Option<SignatureType>,
-        dkg_verification_window: u16,
-        bitcoin_chain_tip: &model::BitcoinBlockRef,
-    ) -> Result<(), Error>
-    where
-        DB: DbRead,
-    {
-        let latest_shares = storage
-            .get_latest_encrypted_dkg_shares()
-            .await?
-            .ok_or(Error::NoDkgShares)?;
-
-        let latest_key = latest_shares.aggregate_key.into();
-
-        // Ensure that the new key matches the current aggregate key.
-        if *new_key != latest_key {
-            tracing::warn!(
-                latest_aggregate_key = %latest_key,
-                new_aggregate_key = %new_key,
-                "🔐 aggregate key for our latest DKG shares entry does not match the aggregate key requested for DKG verification"
-            );
-            return Err(Error::AggregateKeyMismatch {
-                actual: Box::new(latest_key),
-                expected: Box::new(*new_key),
-            });
-        }
-
-        // If the DKG shares are in a failed state then we do not allow
-        // re-validation.
-        if latest_shares.dkg_shares_status == DkgSharesStatus::Failed {
-            tracing::warn!("🔐 DKG shares are in a failed state and may not be re-validated");
-            return Err(Error::DkgVerificationFailed(latest_key));
-        }
-
-        // Ensure we are within the verification window
-        let max_verification_height = latest_shares
-            .started_at_bitcoin_block_height
-            .saturating_add(dkg_verification_window as u64);
-
-        if bitcoin_chain_tip.block_height > max_verification_height {
-            tracing::warn!("🔐 DKG verification outside the allowed window");
-            return Err(Error::DkgVerificationWindowElapsed(
-                latest_shares.aggregate_key,
-            ));
-        }
-
-        // DKG verification always signs the well-known mock transaction as a
-        // Taproot key-path spend. Do not allow the coordinator to select a
-        // different signing algorithm for either phase of the signing round.
-        if let Some(signature_type) = signature_type
-            && signature_type != SignatureType::Taproot
-        {
-            tracing::warn!(
-                ?signature_type,
-                "🔐 invalid signature type for DKG verification signing"
-            );
-            return Err(Error::InvalidDkgVerificationSignatureType(signature_type));
-        }
-
-        // If we don't have a message (i.e. from `SignatureShareResponse`) then
-        // we can exit early.
-        let Some(message) = message else {
-            return Ok(());
-        };
-
-        // Ensure that the received message matches the bitcoin sighash we
-        // expect to sign.
-        let tap_sighash = UnsignedMockTransaction::new(new_key.into()).compute_sighash()?;
-        if tap_sighash.as_byte_array() != message {
-            tracing::warn!(data_len = %message.len(), "🔐 sighash mismatch for DKG verification signing");
-            return Err(Error::InvalidSigHash(
-                tap_sighash.into(),
-                InputValidationResult::Unknown,
-            ));
         }
 
         Ok(())
@@ -1494,264 +1008,8 @@ where
         }
     }
 
-    /// Persists the encrypted DKG shares stored in the state machine identified
-    /// by the given state machine id.
-    #[tracing::instrument(skip(self))]
-    async fn store_dkg_shares(&mut self, state_machine_id: &StateMachineId) -> Result<(), Error> {
-        let state_machine = self
-            .wsts_state_machines
-            .get(state_machine_id)
-            .ok_or_else(|| Error::MissingStateMachine(Box::new(*state_machine_id)))?;
-
-        let StateMachineId::Dkg(_) = state_machine_id else {
-            return Err(Error::UnexpectedStateMachineId(Box::new(*state_machine_id)));
-        };
-
-        let encrypted_dkg_shares = state_machine.get_encrypted_dkg_shares()?;
-
-        tracing::debug!("🔐 storing DKG shares");
-        self.context
-            .get_storage_mut()
-            .write_encrypted_dkg_shares(&encrypted_dkg_shares)
-            .await?;
-
-        Ok(())
-    }
-
-    /// Creates a new DKG verification state machine for the given aggregate
-    /// key.
-    async fn create_dkg_verification_state_machine<S>(
-        storage: &S,
-        aggregate_key: PublicKeyXOnly,
-        signer_private_key: PrivateKey,
-    ) -> Result<dkg::verification::StateMachine, Error>
-    where
-        S: DbRead + Send + Sync,
-    {
-        let dkg_shares = storage
-            .get_encrypted_dkg_shares(aggregate_key)
-            .await?
-            .ok_or_else(|| {
-                tracing::warn!("🔐 no DKG shares found for requested aggregate key");
-                Error::MissingDkgShares(aggregate_key)
-            })?;
-
-        // Collect the public keys of the signers into a BTreeSet. All signers
-        // do this to ensure that the same set of public keys produce the same
-        // de-duplicated and ordered list of public keys.
-        let signing_set: BTreeSet<PublicKey> = dkg_shares
-            .signer_set_public_keys
-            .into_iter()
-            .collect::<BTreeSet<_>>();
-
-        tracing::debug!(
-            num_signers = signing_set.len(),
-            %aggregate_key,
-            threshold = %dkg_shares.signature_share_threshold,
-            "🔐 creating now FROST coordinator to track DKG verification signing round"
-        );
-
-        // Create the WSTS FROST coordinator.
-        let coordinator =
-            FrostCoordinator::load(storage, aggregate_key, signer_private_key).await?;
-
-        // Create the DKG verification state machine using the above coordinator.
-        let state_machine = dkg::verification::StateMachine::new(coordinator, aggregate_key, None)
-            .map_err(Error::DkgVerification)?;
-
-        Ok(state_machine)
-    }
-
-    /// Ensures that a DKG verification state machine exists for the given
-    /// aggregate key and bitcoin chain tip block hash. If the state machine
-    /// exists already then the id is simply returned back; otherwise, a new
-    /// state machine is created and stored in this instance.
-    ///
-    /// The `aggregate_key` provided here should be the _new_ aggregate key
-    /// which is being verified.
-    ///
-    /// Returns an error if the state machine exists and is in an invalid state
-    /// for use via [`Self::assert_dkg_verification_state_machine_state`].
-    async fn ensure_dkg_verification_state_machine(
-        &mut self,
-        aggregate_key: PublicKeyXOnly,
-        bitcoin_chain_tip: &model::BitcoinBlockRef,
-    ) -> Result<StateMachineId, Error> {
-        let state_machine_id = StateMachineId::DkgVerification(aggregate_key, *bitcoin_chain_tip);
-
-        if !self
-            .dkg_verification_state_machines
-            .contains(&state_machine_id)
-        {
-            let storage = self.context.get_storage();
-            let coordinator = Self::create_dkg_verification_state_machine(
-                &storage,
-                aggregate_key,
-                self.signer_private_key,
-            )
-            .await?;
-            self.dkg_verification_state_machines
-                .put(state_machine_id, coordinator);
-        } else {
-            self.assert_dkg_verification_state_machine_state(&state_machine_id)?;
-        }
-
-        Ok(state_machine_id)
-    }
-
-    /// Asserts that the DKG state machine is in a valid state for use. Returns
-    /// an error if:
-    /// - the state machine id is not a DKG verification state machine id,
-    /// - the state machine does not exist, or
-    /// - the state machine is in an end-state.
-    fn assert_dkg_verification_state_machine_state(
-        &mut self,
-        state_machine_id: &StateMachineId,
-    ) -> Result<(), Error> {
-        // We only support DKG verification state machines here.
-        let StateMachineId::DkgVerification(aggregate_key, _) = state_machine_id else {
-            tracing::warn!(%state_machine_id, "🔐 unexpected state machine id for DKG verification signing round");
-            return Err(Error::UnexpectedStateMachineId(Box::new(*state_machine_id)));
-        };
-
-        // Get our state machine, returning an error if it doesn't exist (we
-        // just created it if needed, so this should never happen).
-        let state_machine = self
-            .dkg_verification_state_machines
-            .get_mut(state_machine_id)
-            .ok_or_else(|| Error::MissingStateMachine(Box::new(*state_machine_id)))?;
-
-        // Determine if the state machine is in an end-state.
-        let is_end_state = match state_machine.state() {
-            dkg::verification::State::Success(_) => {
-                tracing::warn!(
-                    "🔐 the DKG verification signing round already completed for this aggregate key"
-                );
-                true
-            }
-            dkg::verification::State::Error => {
-                tracing::warn!(
-                    "🔐 the DKG verification state machine for this aggregate key is in a failed state and may not be used"
-                );
-                true
-            }
-            dkg::verification::State::Expired => {
-                tracing::warn!(
-                    "🔐 the DKG verification state machine for this aggregate key is expired and the state machine may not be used"
-                );
-                true
-            }
-            dkg::verification::State::Idle | dkg::verification::State::Signing => false,
-        };
-
-        // If the state machine did already exist and is in an end-state, then
-        // we remove the `SignerStateMachine` and return an error. We leave the
-        // DKG verification state machine in place so that we can perform this
-        // check again for new messages within the same Bitcoin
-        // block/coordinator tenure.
-        if is_end_state {
-            self.wsts_state_machines.pop(state_machine_id);
-            return Err(Error::DkgVerificationEnded(
-                *aggregate_key,
-                Box::new(state_machine.state().clone()),
-            ));
-        }
-
-        Ok(())
-    }
-
-    /// Processes a DKG verification message.
-    #[tracing::instrument(skip_all)]
-    async fn process_dkg_verification_message(
-        &mut self,
-        state_machine_id: StateMachineId,
-        sender: PublicKey,
-        signer_id: Option<u32>,
-        msg: &WstsNetMessage,
-    ) -> Result<(), Error> {
-        // We should only be handling messages for the DKG verification state
-        // machine. We'll grab the aggregate key from the id as well.
-        let aggregate_key = match state_machine_id {
-            StateMachineId::DkgVerification(aggregate_key, _) => aggregate_key,
-            _ => {
-                tracing::warn!("🔐 unexpected state machine id for DKG verification signing round");
-                return Err(Error::UnexpectedStateMachineId(Box::new(state_machine_id)));
-            }
-        };
-
-        let state_machine = self
-            .dkg_verification_state_machines
-            .get_mut(&state_machine_id);
-        let Some(state_machine) = state_machine else {
-            tracing::warn!("🔐 missing FROST coordinator for DKG verification");
-            return Err(Error::MissingStateMachine(Box::new(state_machine_id)));
-        };
-
-        // Validate that the sender is a valid member of the signing set and
-        // has the correct id according to the state machine/coordinator.
-        if let Some(signer_id) = signer_id {
-            state_machine
-                .validate_sender(signer_id, sender)
-                .map_err(Error::DkgVerification)?;
-        }
-
-        tracing::trace!(?msg, "🔐 processing FROST coordinator message");
-
-        // Process the message in the DKG verification state machine.
-        state_machine.process_message(sender, msg.clone())
-            .inspect_err(|error| tracing::warn!(?error, %sender, "🔐 failed to process FROST coordinator message"))
-            .map_err(Error::DkgVerification)?;
-
-        // Check if the state machine is in an end-state and handle it
-        // accordingly.
-        match state_machine.state() {
-            dkg::verification::State::Success(signature) => {
-                tracing::info!("🔐 successfully completed DKG verification signing round");
-                let signature = *signature;
-                let db = self.context.get_storage_mut();
-
-                // We're at an end-state, so remove the state machines.
-                self.wsts_state_machines.pop(&state_machine_id);
-                self.dkg_verification_state_machines.pop(&state_machine_id);
-
-                // Perform verification of the signature.
-                tracing::info!(
-                    "🔐 verifying that the signature can be used to spend a UTXO locked by the new aggregate key"
-                );
-                let mock_tx = UnsignedMockTransaction::new(aggregate_key.into());
-
-                match mock_tx.verify_signature(&signature) {
-                    Ok(()) => {
-                        tracing::info!("🔐 signature verification successful");
-                        db.verify_dkg_shares(aggregate_key).await?;
-                        tracing::info!("🔐 DKG shares entry has been marked as verified");
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "🔐 signature verification failed");
-                        db.revoke_dkg_shares(aggregate_key).await?;
-                        tracing::info!("🔐 DKG shares entry has been marked as failed");
-                    }
-                }
-            }
-            dkg::verification::State::Error | dkg::verification::State::Expired => {
-                tracing::warn!(
-                    state = ?state_machine.state(),
-                    "🔐 failed to complete DKG verification signing round"
-                );
-
-                // The state machine is now invalidated, so remove both of our
-                // state machines and return an error.
-                self.dkg_verification_state_machines.pop(&state_machine_id);
-                self.wsts_state_machines.pop(&state_machine_id);
-
-                return Err(Error::DkgVerificationFailed(aggregate_key));
-            }
-            dkg::verification::State::Idle | dkg::verification::State::Signing => {}
-        }
-
-        Ok(())
-    }
-
+    /// Process a WSTS message in the given signer state machine, and send
+    /// its responses to our peers.
     #[tracing::instrument(skip_all)]
     async fn relay_message(
         &mut self,
@@ -1777,22 +1035,6 @@ where
             }
         };
 
-        // Check and store if this is a DKG verification-related message.
-        let is_dkg_verification = matches!(
-            state_machine_id,
-            StateMachineId::DkgVerification(_, chain_tip) if chain_tip.block_hash == *bitcoin_chain_tip
-        );
-
-        // If this is a DKG verification then we need to process the message in
-        // the frost coordinator as well to be able to properly follow the
-        // signing round (which is otherwise handled by the signer state
-        // machine). We pass `None` as the `signer_id` because we have just
-        // validated the sender above.
-        if is_dkg_verification {
-            self.process_dkg_verification_message(*state_machine_id, sender, None, msg)
-                .await?;
-        }
-
         // The WSTS state machines assume we read our own messages, so if the
         // state machine emitted any outbound messages then we need to process
         // them manually. We ignore any extra messages emitted from these calls.
@@ -1802,33 +1044,11 @@ where
                 .get_mut(state_machine_id)
                 .ok_or_else(|| Error::MissingStateMachine(Box::new(*state_machine_id)))?
                 .process(outbound_message)?;
-
-            // If this is a DKG verification then we need to process the message
-            // in the FROST state machine as well for it to properly follow
-            // the signing round.
-            if is_dkg_verification {
-                self.process_dkg_verification_message(
-                    *state_machine_id,
-                    sender,
-                    signer_id,
-                    outbound_message,
-                )
-                .await?;
-            }
         }
 
         // If the state machine emitted any outbound events, we need to send
         // them to our peers as well.
         for outbound in outbound_messages {
-            // We cannot store DKG shares until the signer state machine
-            // emits a DkgEnd message, because that is the only way to know
-            // whether it has truly received all relevant messages from its
-            // peers.
-            if let WstsNetMessage::DkgEnd(DkgEnd { status: DkgStatus::Success, .. }) = outbound {
-                self.store_dkg_shares(state_machine_id).await?;
-                self.wsts_state_machines.pop(state_machine_id);
-            }
-
             // Publish the message to the network.
             let msg = message::WstsMessage { id: wsts_id, inner: outbound };
             self.send_message(msg, bitcoin_chain_tip).await?;
@@ -1860,21 +1080,6 @@ where
     fn signer_public_key(&self) -> PublicKey {
         PublicKey::from_private_key(&self.signer_private_key)
     }
-}
-
-/// Asserts whether a `DkgBegin` WSTS message should be allowed to proceed
-/// based on the current state of the signer and the DKG configuration.
-pub async fn assert_allow_dkg_begin(
-    context: &impl Context,
-    bitcoin_chain_tip: &model::BitcoinBlockRef,
-) -> Result<(), Error> {
-    let allow_dkg = should_run_dkg(context, bitcoin_chain_tip).await?;
-    if !allow_dkg {
-        tracing::warn!("attempted to run dkg when it should not run; aborting");
-        return Err(Error::DkgHasAlreadyRun);
-    }
-
-    Ok(())
 }
 
 /// Relevant information for validating incoming messages
@@ -1930,7 +1135,7 @@ mod tests {
     use crate::storage::memory::SharedStore;
     use crate::storage::model;
     use crate::testing::context::*;
-    use crate::testing::{self, get_rng};
+    use crate::testing::get_rng;
     use crate::transaction_coordinator::TxCoordinatorEventLoop;
 
     use super::*;
@@ -2027,9 +1232,8 @@ mod tests {
         assert_eq!(signatures_required, shares.signature_share_threshold);
     }
 
-    /// A network that starts after v2 activation has no DKG shares, so
-    /// before the first rotation signers validate against the configured
-    /// bootstrap signer set.
+    /// Before the first key rotation, signers validate against the
+    /// configured bootstrap signer set.
     #[tokio::test]
     async fn v2_stacks_sign_request_uses_bootstrap_set_without_registry() {
         let activation_height = model::BitcoinBlockHeight::from(100_u64);
@@ -2078,8 +1282,6 @@ mod tests {
             context_window: 1,
             wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
             last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
             stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
             bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
         };
@@ -2098,41 +1300,6 @@ mod tests {
             .assert_valid_stacks_tx_sign_request(&request, &chain_tip, &origin)
             .await;
         std::assert_matches!(result, Err(Error::ValidationSignerSet(_)));
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn test_environment() -> testing::transaction_signer::TestEnvironment<
-        TestContext<
-            SharedStore,
-            WrappedMock<MockBitcoinInteract>,
-            WrappedMock<MockStacksInteract>,
-            WrappedMock<MockEmilyInteract>,
-        >,
-    > {
-        let test_model_parameters = testing::storage::model::Params {
-            num_bitcoin_blocks: 20,
-            num_stacks_blocks_per_bitcoin_block: 3,
-            num_deposit_requests_per_block: 5,
-            num_withdraw_requests_per_block: 5,
-            num_signers_per_request: 0,
-            consecutive_blocks: false,
-        };
-
-        let context = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.bootstrap_signatures_required = 3;
-            })
-            .build();
-
-        // TODO: fix tech debt #893 then raise threshold to 5
-        testing::transaction_signer::TestEnvironment {
-            context,
-            context_window: 6,
-            num_signers: 7,
-            test_model_parameters,
-        }
     }
 
     type MemorySigner = TxSignerEventLoop<
@@ -2250,262 +1417,6 @@ mod tests {
         ));
     }
 
-    #[ignore = "we have a test for this"]
-    #[tokio::test]
-    async fn should_be_able_to_participate_in_dkg() {
-        test_environment()
-            .assert_should_be_able_to_participate_in_dkg()
-            .await;
-    }
-    #[test_case(&[], None, 100, true; "no dkg, no min")]
-    #[test_case(&[], Some(100), 99, true; "no dkg, min not reached")]
-    #[test_case(&[], Some(100), 100, true; "no dkg, min reached")]
-    #[test_case(&[], Some(100), 101, true; "no dkg, min exceeded")]
-    #[test_case(&[(DkgSharesStatus::Unverified, 15)], None, 100, false; "unverified shares, no min")]
-    #[test_case(&[(DkgSharesStatus::Verified, 15)], None, 100, false; "verified shares, no min")]
-    #[test_case(&[(DkgSharesStatus::Failed, 15)], None, 100, true; "failed shares, no min")]
-    #[test_case(&[(DkgSharesStatus::Unverified, 15)], Some(100), 99, false; "unverified shares, min not reached")]
-    #[test_case(&[(DkgSharesStatus::Verified, 15)], Some(100), 99, false; "verified shares, min not reached")]
-    #[test_case(&[(DkgSharesStatus::Failed, 15)], Some(100), 99, true; "failed shares, min not reached")]
-    #[test_case(&[(DkgSharesStatus::Unverified, 15)], Some(100), 100, false; "unverified shares, min reached")]
-    #[test_case(&[(DkgSharesStatus::Verified, 15)], Some(100), 100, true; "verified shares, min reached")]
-    #[test_case(&[(DkgSharesStatus::Failed, 15)], Some(100), 100, true; "failed shares, min reached")]
-    #[test_case(
-        &[(DkgSharesStatus::Verified, 15), (DkgSharesStatus::Unverified, 99)],
-        Some(100), 101, false; "unverified shares before min, min reached")]
-    #[test_case(
-        &[(DkgSharesStatus::Verified, 15), (DkgSharesStatus::Verified, 99)],
-        Some(100), 101, true; "verified shares before min, min reached")]
-    #[test_case(
-        &[(DkgSharesStatus::Verified, 15), (DkgSharesStatus::Failed, 99)],
-        Some(100), 101, true; "failed shares before min, min reached")]
-    #[test_case(
-        &[(DkgSharesStatus::Verified, 15), (DkgSharesStatus::Unverified, 101)],
-        Some(100), 101, false; "unverified shares after min, min reached")]
-    #[test_case(
-        &[(DkgSharesStatus::Verified, 15), (DkgSharesStatus::Verified, 101)],
-        Some(100), 101, false; "verified shares after min, min reached")]
-    #[test_case(
-        &[(DkgSharesStatus::Verified, 15), (DkgSharesStatus::Failed, 101)],
-        Some(100), 101, true; "failed shares after min, min reached")]
-    #[test_case(&[(DkgSharesStatus::Verified, 100)], Some(100), 100, false; "verified shares matching min and chain tip")]
-    #[test_log::test(tokio::test)]
-    async fn test_assert_allow_dkg_begin(
-        dkg_shares: &[(DkgSharesStatus, u64)],
-        dkg_min_bitcoin_block_height: Option<u64>,
-        chain_tip_height: u64,
-        expect_dkg: bool,
-    ) {
-        let mut rng = get_rng();
-        let chain_tip_height = chain_tip_height.into();
-        let dkg_min_bitcoin_block_height =
-            dkg_min_bitcoin_block_height.map(model::BitcoinBlockHeight::from);
-        let context = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .with_v1_signing()
-            .modify_settings(|s| {
-                s.signer.dkg_min_bitcoin_block_height = dkg_min_bitcoin_block_height;
-            })
-            .build();
-
-        let storage = context.get_storage_mut();
-
-        for (dkg_status, dkg_height) in dkg_shares {
-            let shares = model::EncryptedDkgShares {
-                dkg_shares_status: *dkg_status,
-                started_at_bitcoin_block_height: (*dkg_height).into(),
-                ..Faker.fake_with_rng(&mut rng)
-            };
-            storage.write_encrypted_dkg_shares(&shares).await.unwrap();
-        }
-
-        // Dummy chain tip hash which will be used to fetch the block height
-        let bitcoin_chain_tip = model::BitcoinBlockRef {
-            block_height: chain_tip_height,
-            block_hash: Faker.fake_with_rng(&mut rng),
-        };
-
-        // Write a bitcoin block at the given height, simulating the chain tip.
-        storage
-            .write_bitcoin_block(&model::BitcoinBlock {
-                block_hash: bitcoin_chain_tip.block_hash,
-                block_height: bitcoin_chain_tip.block_height,
-                parent_hash: Faker.fake_with_rng(&mut rng),
-            })
-            .await
-            .unwrap();
-
-        let aggregate_key = Faker.fake_with_rng(&mut rng);
-        prevent_dkg_on_changed_signer_set_info(&context, aggregate_key);
-
-        // Test the case
-        let result = assert_allow_dkg_begin(&context, &bitcoin_chain_tip).await;
-
-        // Assert the result
-        match expect_dkg {
-            true => assert!(result.is_ok()),
-            false => assert!(matches!(result, Err(Error::DkgHasAlreadyRun))),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_handle_wsts_message_asserts_dkg_begin() {
-        let context = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.bootstrap_signatures_required = 1;
-            })
-            .build();
-
-        let storage = context.get_storage_mut();
-        let network = InMemoryNetwork::new();
-
-        // Write 1 DKG shares entry to the database, simulating that DKG has
-        // successfully run once.
-        let mut shares: model::EncryptedDkgShares = Faker.fake();
-        shares.dkg_shares_status = model::DkgSharesStatus::Verified;
-
-        storage.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-        // Dummy chain tip hash which will be used to fetch the block height.
-        let bitcoin_chain_tip = model::BitcoinBlockRef {
-            block_hash: Faker.fake(),
-            block_height: 100u64.into(),
-        };
-
-        // Write a bitcoin block at the given height, simulating the chain tip.
-        storage
-            .write_bitcoin_block(&model::BitcoinBlock {
-                block_height: 100u64.into(),
-                parent_hash: Faker.fake(),
-                block_hash: bitcoin_chain_tip.block_hash,
-            })
-            .await
-            .unwrap();
-
-        let aggregate_key = Faker.fake();
-        prevent_dkg_on_changed_signer_set_info(&context, aggregate_key);
-
-        // Create our signer instance.
-        let mut signer = TxSignerEventLoop {
-            context,
-            network: network.connect(),
-            signer_private_key: PrivateKey::new(&mut rand::rngs::OsRng),
-            context_window: 1,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        };
-
-        // Create a DkgBegin message to be handled by the signer.
-        let msg = message::WstsMessage {
-            id: WstsMessageId::Dkg(Faker.fake()),
-            inner: WstsNetMessage::DkgBegin(wsts::net::DkgBegin { dkg_id: 0 }),
-        };
-
-        // Create a chain tip report for the message.
-        let chain_tip_report = MsgChainTipReport {
-            sender_is_coordinator: true,
-            chain_tip_status: ChainTipStatus::Canonical,
-            chain_tip: bitcoin_chain_tip,
-        };
-
-        // Attempt to handle the DkgBegin message. This should fail using the
-        // default settings, as the default settings allow only one DKG round.
-        let result = signer
-            .handle_wsts_message(&msg, Faker.fake(), &chain_tip_report)
-            .await;
-
-        // Assert that the DkgBegin message was not allowed to proceed and
-        // that we receive the expected error.
-        assert!(matches!(result, Err(Error::DkgHasAlreadyRun)));
-    }
-
-    #[tokio::test]
-    async fn test_handle_wsts_message_non_canonical_dkg_begin() {
-        let context = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.bootstrap_signatures_required = 1;
-            })
-            .build();
-
-        let storage = context.get_storage_mut();
-        let network = InMemoryNetwork::new();
-
-        // Write 1 DKG shares entry to the database, simulating that DKG has
-        // successfully run once.
-        let mut shares: model::EncryptedDkgShares = Faker.fake();
-        shares.dkg_shares_status = model::DkgSharesStatus::Verified;
-
-        storage.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-        // Dummy chain tip hash which will be used to fetch the block height.
-        let bitcoin_chain_tip: model::BitcoinBlockHash = Faker.fake();
-
-        // Write a bitcoin block at the given height, simulating the chain tip.
-        storage
-            .write_bitcoin_block(&model::BitcoinBlock {
-                block_height: 100u64.into(),
-                parent_hash: Faker.fake(),
-                block_hash: bitcoin_chain_tip,
-            })
-            .await
-            .unwrap();
-
-        // Create our signer instance.
-        let mut signer = TxSignerEventLoop {
-            context,
-            network: network.connect(),
-            signer_private_key: PrivateKey::new(&mut rand::rngs::OsRng),
-            context_window: 1,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        };
-
-        // Create a DkgBegin message to be handled by the signer.
-        let msg = message::WstsMessage {
-            id: Txid::all_zeros().into(),
-            inner: WstsNetMessage::DkgBegin(wsts::net::DkgBegin { dkg_id: 0 }),
-        };
-
-        // Create a chain tip report for the message as if it was coming from a
-        // non canonical chain tip
-        let chain_tip_report = MsgChainTipReport {
-            sender_is_coordinator: true,
-            chain_tip_status: ChainTipStatus::NonCanonical,
-            chain_tip: Faker.fake(),
-        };
-
-        // We shouldn't get an error as we stop to process the message early
-        signer
-            .handle_wsts_message(&msg, Faker.fake(), &chain_tip_report)
-            .await
-            .expect("expected success");
-    }
-
-    #[test_case(
-        WstsNetMessage::DkgPrivateBegin(wsts::net::DkgPrivateBegin {
-            dkg_id: 0,
-            signer_ids: vec![],
-            key_ids: vec![],
-        }); "DkgPrivateBegin")]
-    #[test_case(
-        WstsNetMessage::DkgEndBegin(wsts::net::DkgEndBegin {
-            dkg_id: 0,
-            signer_ids: vec![],
-            key_ids: vec![],
-        }); "DkgEndBegin")]
     #[test_case(
         WstsNetMessage::NonceRequest(wsts::net::NonceRequest {
             dkg_id: 0,
@@ -2556,8 +1467,6 @@ mod tests {
             context_window: 1,
             wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
             last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
             stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
             bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
         };
@@ -2660,7 +1569,6 @@ mod tests {
                     private_key: kp.secret_key().into(),
                     signing_round_max_duration: Duration::from_secs(10),
                     bitcoin_presign_request_max_duration: Duration::from_secs(10),
-                    dkg_max_duration: Duration::from_secs(10),
                     is_epoch3: true,
                 };
 
@@ -2671,8 +1579,6 @@ mod tests {
                     wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
                     signer_private_key: kp.secret_key().into(),
                     last_presign_block: None,
-                    dkg_begin_pause: None,
-                    dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
                     stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
                     bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
                 };
@@ -2747,7 +1653,6 @@ mod tests {
                 private_key: kp.secret_key().into(),
                 signing_round_max_duration: Duration::from_secs(10),
                 bitcoin_presign_request_max_duration: Duration::from_secs(10),
-                dkg_max_duration: Duration::from_secs(10),
                 is_epoch3: true,
             };
 
@@ -2759,8 +1664,6 @@ mod tests {
                 wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
                 signer_private_key: kp.secret_key().into(),
                 last_presign_block: None,
-                dkg_begin_pause: None,
-                dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
                 stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
                 bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
             };

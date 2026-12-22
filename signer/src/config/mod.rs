@@ -62,16 +62,6 @@ const DEFAULT_MAINNET_V2_SIGNING_BLOCK_HEIGHT: BitcoinBlockHeight =
 /// The default testnet activation height for v2 signer UTXOs.
 const DEFAULT_TESTNET_V2_SIGNING_BLOCK_HEIGHT: BitcoinBlockHeight = BitcoinBlockHeight::new(245);
 
-/// The default mainnet Bitcoin height at which DKG is disabled.
-///
-/// This is the mainnet activation height of Stacks epoch 4.1.
-const DEFAULT_MAINNET_DKG_DISABLE_BLOCK_HEIGHT: BitcoinBlockHeight =
-    BitcoinBlockHeight::new(979_500);
-
-/// The default testnet Bitcoin height at which DKG is disabled.
-const DEFAULT_TESTNET_DKG_DISABLE_BLOCK_HEIGHT: BitcoinBlockHeight =
-    BitcoinBlockHeight::new(u64::MAX);
-
 /// The default mainnet activation height for even fee assessment.
 const DEFAULT_MAINNET_EVEN_FEES_BLOCK_HEIGHT: BitcoinBlockHeight = BitcoinBlockHeight::new(980_570);
 
@@ -415,11 +405,6 @@ pub struct SignerConfig {
     /// default for the configured network is used.
     #[serde(default)]
     pub even_fees_block_height: Option<BitcoinBlockHeight>,
-    /// Bitcoin height at which DKG is disabled and rotate-keys calls
-    /// switch to the v2 registry-key encoding. This must be greater than
-    /// or equal to the effective v2 signing block height.
-    #[serde(default)]
-    pub dkg_disable_block_height: Option<BitcoinBlockHeight>,
     /// The private key of the signer
     #[serde(deserialize_with = "private_key_deserializer")]
     pub private_key: PrivateKey,
@@ -470,14 +455,6 @@ pub struct SignerConfig {
     /// time out and start sending the requests to the signers.
     #[serde(deserialize_with = "duration_seconds_deserializer")]
     pub bitcoin_presign_request_max_duration: std::time::Duration,
-    /// The maximum duration of distributed key generation before the
-    /// coordinator will time out and return an error.
-    #[serde(deserialize_with = "duration_seconds_deserializer")]
-    pub dkg_max_duration: std::time::Duration,
-    /// The amount of time, in seconds, the signer should pause for after
-    /// receiving a DKG begin message before relaying to give the other
-    /// signers time to catch up.
-    pub dkg_begin_pause: Option<u64>,
     /// The minimum bitcoin block height for which the sbtc signers will
     /// backfill bitcoin blocks to.
     pub sbtc_bitcoin_start_height: Option<BitcoinBlockHeight>,
@@ -488,14 +465,6 @@ pub struct SignerConfig {
     /// arrives. The default here is controlled by the
     /// [`MAX_DEPOSITS_PER_BITCOIN_TX`] constant
     pub max_deposits_per_bitcoin_tx: NonZeroU16,
-    /// Configures a DKG re-run Bitcoin block height. If this is set and DKG has
-    /// already been run, the coordinator will attempt to re-run DKG after this
-    /// block height is met if there are no non-failed shares created after that
-    /// height. If DKG has never been run, this configuration has no effect.
-    pub dkg_min_bitcoin_block_height: Option<BitcoinBlockHeight>,
-    /// The number of bitcoin blocks after a DKG start where we attempt to
-    /// verify the shares. After this many blocks, we mark the shares as failed.
-    pub dkg_verification_window: u16,
     /// The maximum stacks fee in microSTX that the signer will accept for any stacks transaction.
     pub stacks_fees_max_ustx: NonZeroU64,
     /// The aggregate key constructed during the signers' first DKG. It was
@@ -514,16 +483,6 @@ impl Validatable for SignerConfig {
 
         if self.bootstrap_signing_set.len() > sbtc::MAX_SIGNERS {
             let err = SignerConfigError::TooManySigners(self.bootstrap_signing_set.len());
-            return Err(ConfigError::Message(err.to_string()));
-        }
-
-        let v2_signing_block_height = self.v2_signing_block_height();
-        let dkg_disable_block_height = self.dkg_disable_block_height();
-        if dkg_disable_block_height < v2_signing_block_height {
-            let err = SignerConfigError::DkgDisableHeightBeforeV2Signing {
-                dkg_disable_block_height: *dkg_disable_block_height,
-                v2_signing_block_height: *v2_signing_block_height,
-            };
             return Err(ConfigError::Message(err.to_string()));
         }
 
@@ -572,11 +531,6 @@ impl Validatable for SignerConfig {
 
         // All durations should be non-zero
         let zero = std::time::Duration::ZERO;
-        if cfg.signer.dkg_max_duration == zero {
-            return Err(ConfigError::Message(
-                SignerConfigError::ZeroDurationForbidden("dkg_max_duration").to_string(),
-            ));
-        }
         if cfg.signer.bitcoin_presign_request_max_duration == zero {
             return Err(ConfigError::Message(
                 SignerConfigError::ZeroDurationForbidden("bitcoin_presign_request_max_duration")
@@ -634,21 +588,6 @@ impl SignerConfig {
         } else {
             OpReturnVersion::V1
         }
-    }
-
-    /// Return the Bitcoin height at which DKG is disabled.
-    pub fn dkg_disable_block_height(&self) -> BitcoinBlockHeight {
-        let default = if self.network.is_mainnet() {
-            DEFAULT_MAINNET_DKG_DISABLE_BLOCK_HEIGHT
-        } else {
-            DEFAULT_TESTNET_DKG_DISABLE_BLOCK_HEIGHT
-        };
-        self.dkg_disable_block_height.unwrap_or(default)
-    }
-
-    /// Return whether DKG is disabled at the given Bitcoin block height.
-    pub fn is_dkg_disabled(&self, block_height: BitcoinBlockHeight) -> bool {
-        block_height >= self.dkg_disable_block_height()
     }
 
     /// Derive the configured v2 signer key set.
@@ -716,7 +655,6 @@ impl Settings {
         cfg_builder = cfg_builder.set_default("signer.context_window", 1000)?;
         cfg_builder = cfg_builder.set_default("signer.deposit_decisions_retry_window", 3)?;
         cfg_builder = cfg_builder.set_default("signer.withdrawal_decisions_retry_window", 3)?;
-        cfg_builder = cfg_builder.set_default("signer.dkg_max_duration", 120)?;
         cfg_builder = cfg_builder.set_default("signer.bitcoin_presign_request_max_duration", 30)?;
         cfg_builder = cfg_builder.set_default("signer.signer_round_max_duration", 30)?;
         cfg_builder = cfg_builder.set_default(
@@ -729,7 +667,6 @@ impl Settings {
             "emily.max_deposits_per_status",
             DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS.get(),
         )?;
-        cfg_builder = cfg_builder.set_default("signer.dkg_verification_window", 10)?;
         cfg_builder = cfg_builder.set_default("signer.stacks_fees_max_ustx", 1_500_000)?;
         cfg_builder = cfg_builder.set_default("bitcoin.chain_tip_polling_interval", 5)?;
         cfg_builder = cfg_builder.set_default("bitcoin.timeout", 10)?;
@@ -864,7 +801,6 @@ mod tests {
             NonZeroU16::new(DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX).unwrap()
         );
         assert!(!settings.signer.bootstrap_signing_set.is_empty());
-        assert!(settings.signer.dkg_begin_pause.is_none());
         assert_eq!(
             settings.signer.sbtc_bitcoin_start_height,
             Some(101u64.into())
@@ -882,16 +818,9 @@ mod tests {
             settings.signer.signer_round_max_duration,
             Duration::from_secs(30)
         );
-        assert_eq!(settings.signer.dkg_max_duration, Duration::from_secs(120));
-        assert_eq!(settings.signer.dkg_verification_window, 10);
-        assert_eq!(settings.signer.dkg_min_bitcoin_block_height, None);
         assert_eq!(
             settings.signer.even_fees_block_height(),
             DEFAULT_TESTNET_EVEN_FEES_BLOCK_HEIGHT
-        );
-        assert_eq!(
-            settings.signer.dkg_disable_block_height(),
-            DEFAULT_TESTNET_DKG_DISABLE_BLOCK_HEIGHT
         );
         assert_eq!(settings.emily.pagination_timeout, Duration::from_secs(10));
         assert_eq!(settings.emily.timeout, Duration::from_secs(10));
@@ -908,7 +837,6 @@ mod tests {
         set_var("SIGNER_SIGNER__CONTEXT_WINDOW", "600");
         set_var("SIGNER_SIGNER__BITCOIN_PRESIGN_REQUEST_MAX_DURATION", "60");
         set_var("SIGNER_SIGNER__SIGNER_ROUND_MAX_DURATION", "70");
-        set_var("SIGNER_SIGNER__DKG_MAX_DURATION", "80");
 
         let settings = Settings::new_from_default_config().unwrap();
 
@@ -921,7 +849,6 @@ mod tests {
             settings.signer.signer_round_max_duration,
             Duration::from_secs(70)
         );
-        assert_eq!(settings.signer.dkg_max_duration, Duration::from_secs(80));
     }
 
     #[test]
@@ -1068,21 +995,6 @@ mod tests {
         assert!(Settings::new_from_default_config().is_err());
     }
 
-    #[test]
-    fn default_config_toml_loads_dkg_min_bitcoin_block_height() {
-        clear_env();
-
-        let settings = Settings::new_from_default_config().unwrap();
-        assert_eq!(settings.signer.dkg_min_bitcoin_block_height, None);
-
-        set_var("SIGNER_SIGNER__DKG_MIN_BITCOIN_BLOCK_HEIGHT", "42");
-        let settings = Settings::new_from_default_config().unwrap();
-        assert_eq!(
-            settings.signer.dkg_min_bitcoin_block_height,
-            Some(42u64.into())
-        );
-    }
-
     /// The even-fees block height selects the OP_RETURN version at the
     /// boundary.
     #[test_case(99, OpReturnVersion::V1; "before the boundary")]
@@ -1095,6 +1007,34 @@ mod tests {
 
         let actual = settings.signer.op_return_version(chain_tip_height.into());
         assert_eq!(actual, expected);
+    }
+
+    /// Operators can upgrade without editing their config files, since we
+    /// ignore the parameters that we used for DKG.
+    #[test]
+    fn removed_dkg_parameters_are_ignored() {
+        clear_env();
+
+        let config_file = format!("{}.toml", crate::testing::DEFAULT_CONFIG_PATH.unwrap());
+        let default_config = std::fs::read_to_string(config_file).unwrap();
+        let mut config_toml = default_config.parse::<DocumentMut>().unwrap();
+        let signer_config = config_toml.get_mut("signer").unwrap();
+        for (parameter, value) in [
+            ("dkg_begin_pause", 10_i64),
+            ("dkg_disable_block_height", 245),
+            ("dkg_max_duration", 120),
+            ("dkg_min_bitcoin_block_height", 880_088),
+            ("dkg_verification_window", 10),
+        ] {
+            let signer_config = signer_config.as_table_mut().unwrap();
+            signer_config.insert(parameter, toml_edit::value(value));
+        }
+
+        let old_config = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        std::fs::write(old_config.path(), config_toml.to_string()).unwrap();
+        set_var("SIGNER_SIGNER__DKG_MAX_DURATION", "80");
+
+        Settings::new(Some(&old_config.path())).unwrap();
     }
 
     /// The even-fees block height can be configured independently
@@ -1110,18 +1050,6 @@ mod tests {
             settings.signer.even_fees_block_height(),
             settings.signer.v2_signing_block_height()
         );
-    }
-
-    #[test]
-    fn default_config_toml_loads_dkg_verification_window() {
-        clear_env();
-
-        let settings = Settings::new_from_default_config().unwrap();
-        assert_eq!(settings.signer.dkg_verification_window, 10);
-
-        set_var("SIGNER_SIGNER__DKG_VERIFICATION_WINDOW", "42");
-        let settings = Settings::new_from_default_config().unwrap();
-        assert_eq!(settings.signer.dkg_verification_window, 42);
     }
 
     #[test]
@@ -1419,7 +1347,6 @@ mod tests {
         remove_parameter("signer", "withdrawal_decisions_retry_window");
         remove_parameter("signer", "signer_round_max_duration");
         remove_parameter("signer", "bitcoin_presign_request_max_duration");
-        remove_parameter("signer", "dkg_max_duration");
         remove_parameter("signer", "max_deposits_per_bitcoin_tx");
 
         remove_parameter("bitcoin", "timeout");
@@ -1445,7 +1372,6 @@ mod tests {
             settings.signer.signer_round_max_duration,
             Duration::from_secs(30)
         );
-        assert_eq!(settings.signer.dkg_max_duration, Duration::from_secs(120));
 
         assert_eq!(settings.emily.pagination_timeout, Duration::from_secs(10));
 
@@ -1474,7 +1400,6 @@ mod tests {
         );
     }
 
-    #[test_case("dkg_max_duration" ; "dkg_max_duration")]
     #[test_case("bitcoin_presign_request_max_duration" ; "bitcoin_presign_request_max_duration")]
     #[test_case("signer_round_max_duration" ; "signer_round_max_duration")]
     #[test_case("stacks_fees_max_ustx" ; "stacks_fees_max_ustx")]
@@ -1538,45 +1463,12 @@ mod tests {
     }
 
     #[test]
-    fn dkg_disable_height_cannot_precede_v2_signing_height() {
-        clear_env();
-        let mut settings = Settings::new_from_default_config().unwrap();
-        settings.signer.v2_signing_block_height = Some(300_u64.into());
-        settings.signer.dkg_disable_block_height = Some(299_u64.into());
-
-        std::assert_matches!(
-            settings.validate().unwrap_err(),
-            ConfigError::Message(msg)
-                if msg == SignerConfigError::DkgDisableHeightBeforeV2Signing {
-                    dkg_disable_block_height: 299,
-                    v2_signing_block_height: 300,
-                }
-                .to_string()
-        );
-    }
-
-    #[test]
-    fn dkg_disable_height_can_equal_v2_signing_height() {
-        clear_env();
-        let mut settings = Settings::new_from_default_config().unwrap();
-        settings.signer.v2_signing_block_height = Some(300_u64.into());
-        settings.signer.dkg_disable_block_height = Some(300_u64.into());
-
-        settings.validate().unwrap();
-        assert_eq!(
-            settings.signer.dkg_disable_block_height(),
-            BitcoinBlockHeight::from(300_u64)
-        );
-    }
-
-    #[test]
     fn mainnet_uses_configured_activation_heights() {
         clear_env();
         let mut settings = Settings::new_from_default_config().unwrap();
         settings.signer.network = NetworkKind::Mainnet;
         settings.signer.v2_signing_block_height = Some(300_u64.into());
         settings.signer.even_fees_block_height = Some(350_u64.into());
-        settings.signer.dkg_disable_block_height = Some(400_u64.into());
 
         assert_eq!(
             settings.signer.v2_signing_block_height(),
@@ -1585,10 +1477,6 @@ mod tests {
         assert_eq!(
             settings.signer.even_fees_block_height(),
             BitcoinBlockHeight::from(350_u64)
-        );
-        assert_eq!(
-            settings.signer.dkg_disable_block_height(),
-            BitcoinBlockHeight::from(400_u64)
         );
     }
 
@@ -1605,10 +1493,6 @@ mod tests {
         assert_eq!(
             settings.signer.even_fees_block_height(),
             DEFAULT_MAINNET_EVEN_FEES_BLOCK_HEIGHT
-        );
-        assert_eq!(
-            settings.signer.dkg_disable_block_height(),
-            DEFAULT_MAINNET_DKG_DISABLE_BLOCK_HEIGHT
         );
     }
 
@@ -1717,15 +1601,6 @@ mod tests {
             settings.unwrap_err(),
             ConfigError::Message(msg) if msg == Error::DecodeHexBytes(hex_err).to_string()
         ));
-    }
-
-    #[test]
-    fn dkg_pause_env_variables_work() {
-        clear_env();
-
-        set_var("SIGNER_SIGNER__DKG_BEGIN_PAUSE", "1234");
-        let config = Settings::new_from_default_config().unwrap();
-        assert_eq!(config.signer.dkg_begin_pause, Some(1234));
     }
 
     #[test]

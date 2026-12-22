@@ -144,14 +144,6 @@ bitcoin_block_horizon = 3000
 # Environment: SIGNER_SIGNER__PROMETHEUS_EXPORTER_ENDPOINT
 prometheus_exporter_endpoint = "0.0.0.0:9184"
 
-# When defined, the signer will attempt to re-run DKG after the specified
-# Bitcoin block height. Please only use this parameter when instructed to by
-# the sBTC team.
-#
-# Required: false
-# Environment: SIGNER_SIGNER__DKG_MIN_BITCOIN_BLOCK_HEIGHT
-dkg_min_bitcoin_block_height = 880088
-
 # !! ==============================================================================
 # !! Stacks Event Observer Configuration
 # !!
