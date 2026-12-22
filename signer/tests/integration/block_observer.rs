@@ -10,20 +10,19 @@ use bitcoin::Address;
 use bitcoin::AddressType;
 use bitcoin::Amount;
 use bitcoin::OutPoint;
-use bitcoin::consensus::encode::serialize_hex;
 use bitcoincore_rpc::RpcApi as _;
 use blockstack_lib::chainstate::nakamoto::NakamotoBlock;
 use blockstack_lib::chainstate::nakamoto::NakamotoBlockHeader;
 use clarity::types::chainstate::StacksAddress;
 use clarity::vm::types::PrincipalData;
 use emily_client::apis::deposit_api;
-use emily_client::models::CreateDepositRequestBody;
 use fake::Fake as _;
 use fake::Faker;
 use rand::seq::SliceRandom as _;
+use sbtc::SignerKeySet;
 use sbtc::deposits::CreateDepositRequest;
 use sbtc::deposits::DepositInfo;
-use sbtc::deposits::DepositScriptInputs;
+use sbtc::deposits::DepositScriptInputsV2;
 use sbtc::deposits::ReclaimScriptInputs;
 use sbtc::testing::containers::TestContainersBuilder;
 use sbtc::testing::regtest::Faucet;
@@ -42,7 +41,6 @@ use signer::context::SbtcLimits;
 use signer::emily_client::EmilyInteract;
 use signer::error::Error;
 use signer::keys::PublicKey;
-use signer::keys::SignerScriptPubKey as _;
 use signer::stacks::api::SignerSetInfo;
 use signer::stacks::api::StacksEpochStatus;
 use signer::stacks::api::StacksInteract;
@@ -70,6 +68,7 @@ use signer::context::SignerSignal;
 use signer::stacks::api::StacksClient;
 use signer::storage::DbRead as _;
 use signer::testing;
+use signer::testing::btc::build_emily_request;
 use signer::testing::context::TestContext;
 use signer::testing::context::*;
 use signer::testing::get_rng;
@@ -87,7 +86,7 @@ use crate::setup::clean_emily_setup;
 use crate::setup::fetch_canonical_bitcoin_blockchain;
 use crate::setup::new_emily_setup;
 use crate::transaction_coordinator::mock_reqwests_status_code_error;
-use crate::utxo_construction::make_deposit_request;
+use crate::utxo_construction::make_v2_deposit_request;
 
 /// Wait for the arrival of the BitcoinBlockObserved signal for the given
 /// block hash, returning when the signal is received and panicking if not
@@ -147,12 +146,12 @@ async fn load_latest_deposit_requests_persists_requests_from_past(blocks_ago: u6
         SweepAmounts {
             amount: 100_000,
             max_fee: 100_000,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         },
         SweepAmounts {
             amount: 200_000,
             max_fee: 200_000,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         },
     ];
     let setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &amounts);
@@ -653,21 +652,18 @@ async fn block_observer_stores_donation_and_sbtc_utxos() {
     //
     // Make a donation to the address controlled by signers. In this case
     // there is only one signer in the signer set.
-    let signer = Recipient::new(AddressType::P2tr);
+    let signers = TestSignerSet::new_with_threshold(&mut rng, 1, 1);
+    let key_set = signers.v2_key_set();
 
-    // We need to have run DKG in order for the block observer to know
-    // which addresses to filter on.
-    let mut shares: EncryptedDkgShares = Faker.fake_with_rng(&mut rng);
-    shares.aggregate_key = signer.keypair.public_key().into();
-    shares.script_pubkey = shares.aggregate_key.signers_script_pubkey().into();
-    shares.dkg_shares_status = model::DkgSharesStatus::Verified;
-    db.write_encrypted_dkg_shares(&shares).await.unwrap();
+    // We need to have stored the signers' key set in order for the block
+    // observer to know which addresses to filter on.
+    db.write_signer_key_set(&key_set.clone().into())
+        .await
+        .unwrap();
 
     // Okay, now to make the actual donation. We send some funds to their
     // address.
-    let script_pub_key = shares.script_pubkey.deref();
-    let network = bitcoin::Network::Regtest;
-    let address = Address::from_script(script_pub_key, network).unwrap();
+    let address = signers.address_v2();
 
     let donation_amount = 100_000;
     let donation_outpoint = faucet.send_to(donation_amount, &address);
@@ -726,13 +722,12 @@ async fn block_observer_stores_donation_and_sbtc_utxos() {
 
     let deposit_amount = 2_500_000;
     let max_fee = deposit_amount / 2;
-    let signers_public_key = shares.aggregate_key.into();
-    let (deposit_tx, deposit_request, deposit_info) = make_deposit_request(
+    let (deposit_tx, deposit_request, deposit_info) = make_v2_deposit_request(
         &depositor,
         deposit_amount,
         depositor_utxo,
         max_fee,
-        signers_public_key,
+        &key_set,
     );
     rpc.send_raw_transaction(&deposit_tx).unwrap();
 
@@ -741,7 +736,7 @@ async fn block_observer_stores_donation_and_sbtc_utxos() {
         deposits: vec![deposit_request.clone()],
         withdrawals: Vec::new(),
         signer_state: SignerBtcState {
-            output_key_set: SignerUtxoKeySet::V1(signers_public_key),
+            output_key_set: SignerUtxoKeySet::V2(key_set),
             utxo: db.get_signer_utxo(&chain_tip).await.unwrap().unwrap(),
             op_return_version: OpReturnVersion::V1,
             fee_rate: 10.0,
@@ -760,7 +755,7 @@ async fn block_observer_stores_donation_and_sbtc_utxos() {
     let mut unsigned = transactions.pop().unwrap();
 
     // Add the signature and/or other required information to the witness data.
-    signer::testing::set_witness_data(&mut unsigned, signer.keypair);
+    signers.set_witness_data(&mut unsigned);
 
     // Does the network accept the transaction? It had better.
     rpc.send_raw_transaction(&unsigned.tx).unwrap();
@@ -768,15 +763,7 @@ async fn block_observer_stores_donation_and_sbtc_utxos() {
     // ** Step 5 **
     //
     // Inform emily about the deposit
-    let body = CreateDepositRequestBody {
-        bitcoin_tx_output_index: deposit_request.outpoint.vout,
-        bitcoin_txid: deposit_request.outpoint.txid.to_string(),
-        deposit_script: deposit_request.deposit_script.to_hex_string(),
-        reclaim_script: deposit_info.reclaim_script.to_hex_string(),
-        transaction_hex: serialize_hex(&deposit_tx),
-        recipient: None,
-        max_fee: None,
-    };
+    let body = build_emily_request(&deposit_info, &deposit_tx);
     deposit_api::create_deposit(emily_client.config(), body)
         .await
         .unwrap();
@@ -833,7 +820,7 @@ async fn block_observer_stores_donation_and_sbtc_utxos() {
 }
 
 /// Generates a random deposit request transaction with the input amount
-/// that is locked by the given aggregate key.
+/// that is locked by the given key set.
 ///
 /// Note: The deposit transaction will be in the mempool when this function
 /// returns.
@@ -841,7 +828,7 @@ fn generate_deposit_request<R: rand::Rng>(
     faucet: &Faucet,
     amount: u64,
     max_fee: Option<u64>,
-    signers_public_key: bitcoin::XOnlyPublicKey,
+    key_set: &SignerKeySet,
     rng: &mut R,
 ) -> (bitcoin::Transaction, DepositRequest, DepositInfo) {
     let depositor = Recipient::new_with_rng(AddressType::P2tr, rng);
@@ -852,7 +839,7 @@ fn generate_deposit_request<R: rand::Rng>(
     let max_fee = max_fee.unwrap_or(amount / 2);
 
     let (deposit_tx, deposit_request, deposit_info) =
-        make_deposit_request(&depositor, amount, utxo, max_fee, signers_public_key);
+        make_v2_deposit_request(&depositor, amount, utxo, max_fee, key_set);
 
     faucet.rpc.send_raw_transaction(&deposit_tx).unwrap();
     (deposit_tx, deposit_request, deposit_info)
@@ -891,17 +878,17 @@ async fn block_observer_picks_up_chained_unordered_sweeps() {
     let signer_outpoint = faucet.send_to(signers_amount, &signer.address);
     faucet.generate_block();
 
-    let new_signer = Recipient::new_with_rng(AddressType::P2tr, &mut rng);
-    let signers_public_key2 = PublicKey::from(new_signer.keypair.public_key()).into();
+    let new_signers = TestSignerSet::new(&mut rng);
+    let key_set = new_signers.v2_key_set();
 
     // Now lets make three deposit transactions, one for each sweep
     // transaction.
     let (_, mut deposit_request1, _) =
-        generate_deposit_request(faucet, 950_000, None, signers_public_key1, &mut rng);
+        generate_deposit_request(faucet, 950_000, None, &key_set, &mut rng);
     let (_, mut deposit_request2, _) =
-        generate_deposit_request(faucet, 875_000, None, signers_public_key2, &mut rng);
+        generate_deposit_request(faucet, 875_000, None, &key_set, &mut rng);
     let (_, mut deposit_request3, _) =
-        generate_deposit_request(faucet, 725_000, None, signers_public_key2, &mut rng);
+        generate_deposit_request(faucet, 725_000, None, &key_set, &mut rng);
 
     // We want to construct three sweep transactions in order to
     // demonstrate that the transactions are picked up, even in the case
@@ -914,7 +901,7 @@ async fn block_observer_picks_up_chained_unordered_sweeps() {
         deposits: vec![deposit_request1, deposit_request2, deposit_request3],
         withdrawals: Vec::new(),
         signer_state: SignerBtcState {
-            output_key_set: SignerUtxoKeySet::V1(signers_public_key2),
+            output_key_set: SignerUtxoKeySet::V2(key_set),
             utxo: SignerUtxo {
                 outpoint: signer_outpoint,
                 amount: signers_amount,
@@ -923,7 +910,7 @@ async fn block_observer_picks_up_chained_unordered_sweeps() {
             op_return_version: OpReturnVersion::V1,
             fee_rate: 2.0,
             // This ensures that the new signer UTXO is locked by the new
-            // aggregate key.
+            // key set.
             last_fees: None,
             magic_bytes: *b"T3",
         },
@@ -940,17 +927,18 @@ async fn block_observer_picks_up_chained_unordered_sweeps() {
     assert_eq!(transactions.len(), 3);
 
     // We depend on the fact that `construct_transactions` does not sort
-    // the items. In the first transaction, all inputs are locked by the
-    // second key, while the other ones are locked by the new aggregate
-    // key.
+    // the items. In the first transaction, the signers' UTXO is locked by
+    // the bootstrap aggregate key, while all the other inputs are locked
+    // by the new key set.
     //
     // TODO(1661): Technically the packager tries to sort things right now,
     // but all requests have the same number of votes against so the
     // current sorting implementation leaves the elements unchanged (we use
     // a stable sorting algorithm).
-    testing::set_witness_data(&mut transactions[0], signer.keypair);
-    testing::set_witness_data(&mut transactions[1], new_signer.keypair);
-    testing::set_witness_data(&mut transactions[2], new_signer.keypair);
+    let v2_keypairs = new_signers.v2_signing_keypairs();
+    for transaction in transactions.iter_mut() {
+        testing::set_witness_data_for_key_sets(transaction, &signer.keypair, &v2_keypairs);
+    }
 
     rpc.send_raw_transaction(&transactions[0].tx).unwrap();
     rpc.send_raw_transaction(&transactions[1].tx).unwrap();
@@ -1541,6 +1529,7 @@ async fn block_observer_updates_dkg_shares_after_observing_bitcoin_block() {
     let db = testing::storage::new_test_database().await;
     let verification_window = 5;
     let ctx = TestContext::builder()
+        .with_v1_signing()
         .modify_settings(|config| config.signer.dkg_verification_window = verification_window)
         .with_storage(db.clone())
         .with_bitcoin_client(bitcoin.get_client())
@@ -1829,20 +1818,18 @@ async fn block_observer_ignores_coinbase() {
     //
     // Create a coinbase tx sending funds to the signers. In this case there is
     // only one signer in the signer set.
-    let signer = Recipient::new(AddressType::P2tr);
+    let signers = TestSignerSet::new_with_threshold(&mut rng, 1, 1);
+    let key_set = signers.v2_key_set();
 
-    // We need to have run DKG in order for the block observer to know
-    // which addresses to filter on.
-    let mut shares: EncryptedDkgShares = Faker.fake_with_rng(&mut rng);
-    shares.aggregate_key = signer.keypair.public_key().into();
-    shares.script_pubkey = shares.aggregate_key.signers_script_pubkey().into();
-    shares.dkg_shares_status = model::DkgSharesStatus::Verified;
-    db.write_encrypted_dkg_shares(&shares).await.unwrap();
+    // We need to have stored the signers' key set in order for the block
+    // observer to know which addresses to filter on.
+    db.write_signer_key_set(&key_set.clone().into())
+        .await
+        .unwrap();
 
     // Okay, now to make the actual coinbase donation. We send some funds to
     // their address.
-    let script_pub_key = shares.script_pubkey.deref();
-    let address = Address::from_script(script_pub_key, bitcoin::Network::Regtest).unwrap();
+    let address = signers.address_v2();
 
     // We include also another donation to ensure we correctly process the block
     let donation_amount = 123_456;
@@ -1874,9 +1861,8 @@ async fn block_observer_ignores_coinbase() {
     let donation_outpoint_2 = faucet.send_to(donation_amount_2, &address);
 
     let max_fee = 100_042;
-    let signers_public_key = shares.aggregate_key.into();
     let (deposit_tx, deposit_request, deposit_info) =
-        make_coinbase_deposit_request(rpc, max_fee, signers_public_key);
+        make_coinbase_deposit_request(rpc, max_fee, &key_set);
 
     let chain_tip = get_canonical_chain_tip(rpc).hash;
     // `make_coinbase_deposit_request` will generate a block, ensure we process
@@ -1886,15 +1872,7 @@ async fn block_observer_ignores_coinbase() {
     // ** Step 5 **
     //
     // Inform emily about the deposit
-    let body = CreateDepositRequestBody {
-        bitcoin_tx_output_index: deposit_request.outpoint.vout,
-        bitcoin_txid: deposit_request.outpoint.txid.to_string(),
-        deposit_script: deposit_request.deposit_script.to_hex_string(),
-        reclaim_script: deposit_info.reclaim_script.to_hex_string(),
-        transaction_hex: serialize_hex(&deposit_tx),
-        recipient: None,
-        max_fee: None,
-    };
+    let body = build_emily_request(&deposit_info, &deposit_tx);
     deposit_api::create_deposit(emily_client.config(), body)
         .await
         .unwrap();
@@ -1932,8 +1910,8 @@ async fn block_observer_ignores_coinbase() {
         outpoint: deposit_request.outpoint,
         reclaim_script: deposit_info.reclaim_script,
         deposit_script: deposit_request.deposit_script.clone(),
-        recipient: None,
-        max_fee: None,
+        recipient: Some(deposit_info.recipient),
+        max_fee: Some(deposit_info.max_fee),
     };
     let bitcoin_client = ctx.get_bitcoin_client();
     let validate_result =
@@ -1950,17 +1928,20 @@ async fn block_observer_ignores_coinbase() {
 fn make_coinbase_deposit_request(
     rpc: &bitcoincore_rpc::Client,
     max_fee: u64,
-    signers_public_key: bitcoin::XOnlyPublicKey,
+    key_set: &SignerKeySet,
 ) -> (
     bitcoin::Transaction,
     signer::bitcoin::utxo::DepositRequest,
     sbtc::deposits::DepositInfo,
 ) {
-    let deposit_inputs = DepositScriptInputs {
-        signers_public_key,
+    let recipient = PrincipalData::from(StacksAddress::burn_address(false));
+    let deposit_inputs = DepositScriptInputsV2::new(
+        key_set.public_keys().clone(),
+        key_set.signatures_required(),
+        recipient.clone(),
         max_fee,
-        recipient: PrincipalData::from(StacksAddress::burn_address(false)),
-    };
+    )
+    .unwrap();
     let reclaim_inputs = ReclaimScriptInputs::try_new(50, bitcoin::ScriptBuf::new()).unwrap();
 
     let deposit_script = deposit_inputs.deposit_script();
@@ -1968,7 +1949,7 @@ fn make_coinbase_deposit_request(
     let reclaim_script_hash = TaprootScriptHash::from(&reclaim_script);
 
     let script_pub_key =
-        sbtc::deposits::to_script_pubkey(deposit_script.clone(), reclaim_script.clone());
+        sbtc::deposits::to_v2_script_pubkey(deposit_script.clone(), reclaim_script.clone());
     let address = Address::from_script(&script_pub_key, bitcoin::Network::Regtest).unwrap();
 
     let block_hash = rpc.generate_to_address(1, &address).unwrap()[0];
@@ -1989,7 +1970,10 @@ fn make_coinbase_deposit_request(
         amount: deposit_tx.output[0].value.to_sat(),
         deposit_script: deposit_script.clone(),
         reclaim_script_hash,
-        signers_public_key: signer::bitcoin::utxo::DepositSigningKey::V1(signers_public_key),
+        signers_public_key: signer::bitcoin::utxo::DepositSigningKey::V2 {
+            key_set: key_set.clone(),
+            recipient: recipient.clone().into(),
+        },
     };
     let info = sbtc::deposits::DepositInfo {
         outpoint: req.outpoint,
@@ -1997,8 +1981,8 @@ fn make_coinbase_deposit_request(
         amount: req.amount,
         deposit_script,
         reclaim_script,
-        signing_info: sbtc::deposits::DepositSigningInfo::V1 { public_key: signers_public_key },
-        recipient: deposit_inputs.recipient,
+        signing_info: sbtc::deposits::DepositSigningInfo::V2 { key_set: key_set.clone() },
+        recipient,
         lock_time: bitcoin::relative::LockTime::Blocks((reclaim_inputs.lock_time() as u16).into()),
     };
     (deposit_tx, req, info)
@@ -2064,33 +2048,23 @@ async fn block_observer_handles_deposits_with_high_max_fee() {
 
     // We do not care about the signers public key for deposits in the
     // block observer.
-    let signers_public_key = Faker.fake_with_rng::<PublicKey, _>(&mut rng).into();
+    let key_set = TestSignerSet::new(&mut rng).v2_key_set();
     let depositor_1 = Recipient::new(AddressType::P2tr);
     let amount_1 = 123_456;
     faucet.send_to(amount_1, &depositor_1.address);
 
     let max_fee_1 = i64::MAX as u64;
     // This broadcasts a deposit request transaction into the mempool.
-    let deposit_triplet_1 = generate_deposit_request(
-        faucet,
-        amount_1,
-        Some(max_fee_1),
-        signers_public_key,
-        &mut rng,
-    );
+    let deposit_triplet_1 =
+        generate_deposit_request(faucet, amount_1, Some(max_fee_1), &key_set, &mut rng);
 
     let depositor_2 = Recipient::new(AddressType::P2tr);
     let amount_2 = 654_321;
     faucet.send_to(amount_2, &depositor_2.address);
 
     let max_fee_2 = u64::MAX;
-    let deposit_triplet_2 = generate_deposit_request(
-        faucet,
-        amount_2,
-        Some(max_fee_2),
-        signers_public_key,
-        &mut rng,
-    );
+    let deposit_triplet_2 =
+        generate_deposit_request(faucet, amount_2, Some(max_fee_2), &key_set, &mut rng);
 
     let deposit_requests = [&deposit_triplet_1, &deposit_triplet_2]
         .iter()
@@ -2098,8 +2072,8 @@ async fn block_observer_handles_deposits_with_high_max_fee() {
             outpoint: request.outpoint,
             reclaim_script: info.reclaim_script.clone(),
             deposit_script: info.deposit_script.clone(),
-            recipient: None,
-            max_fee: None,
+            recipient: Some(info.recipient.clone()),
+            max_fee: Some(info.max_fee),
         })
         .collect::<Vec<_>>();
 
@@ -2161,10 +2135,7 @@ async fn block_observer_handles_deposits_with_high_max_fee() {
     let deposit = &deposits[0];
     assert_eq!(deposit.amount, amount_1);
     assert_eq!(deposit.max_fee, max_fee_1);
-    assert_eq!(
-        deposit.key_set_id,
-        model::KeySetId::V1(signers_public_key.into())
-    );
+    assert_eq!(deposit.key_set_id, model::KeySetId::from(key_set.id()));
 
     let deposit = &deposits[1];
     assert_eq!(deposit.amount, amount_2);
@@ -2178,8 +2149,8 @@ async fn block_observer_handles_deposits_with_high_max_fee() {
         outpoint: deposit_request.outpoint,
         reclaim_script: deposit_info.reclaim_script.clone(),
         deposit_script: deposit_info.deposit_script.clone(),
-        recipient: None,
-        max_fee: None,
+        recipient: Some(deposit_info.recipient.clone()),
+        max_fee: Some(deposit_info.max_fee),
     };
     let bitcoin_client = ctx.get_bitcoin_client();
     signer::block_observer::DepositRequestValidator::validate(&request, &bitcoin_client, false)

@@ -160,6 +160,7 @@ pub async fn start_signers(
             .with_bitcoin_client(bitcoin_client.clone())
             .with_emily_client(emily_client.clone())
             .with_stacks_client(stacks_client.clone())
+            .with_v1_signing()
             .modify_settings(|settings| {
                 settings.signer.private_key = kp.secret_key().into();
                 settings.signer.bootstrap_signing_set = public_keys.iter().cloned().collect();

@@ -451,7 +451,7 @@ async fn get_pending_deposit_requests_only_pending() {
     let amounts = SweepAmounts {
         amount: 123456,
         max_fee: 12345,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let signers = TestSignerSet::new(&mut rng);
     let setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
@@ -481,7 +481,7 @@ async fn get_pending_deposit_requests_only_pending() {
     assert!(pending_requests.is_empty());
 
     // Once its key set is stored, `get_pending_deposit_requests` returns it.
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
 
     let pending_requests = db
         .get_pending_deposit_requests(&chain_tip, 1000, &signer_public_key, u16::MAX)
@@ -1112,7 +1112,7 @@ async fn should_not_return_swept_deposits_as_pending_accepted() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
     setup.submit_sweep_tx(faucet);
@@ -1128,8 +1128,8 @@ async fn should_not_return_swept_deposits_as_pending_accepted() {
     // headers.
     crate::setup::backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     setup.store_stacks_genesis_block(&db).await;
-    // Storing the DKG shares stores the deposit's key set.
-    setup.store_dkg_shares(&db).await;
+    // Deposits are only pending once their key set is stored.
+    setup.store_key_set(&db).await;
 
     // This isn't technically required right now, but the deposit
     // transaction is supposed to be there, so future versions of our query
@@ -2974,7 +2974,7 @@ async fn get_swept_deposit_requests_returns_swept_deposit_requests() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
     setup.submit_sweep_tx(faucet);
@@ -3310,7 +3310,7 @@ async fn get_swept_deposit_requests_does_not_return_unswept_deposit_requests() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
     setup.submit_sweep_tx(faucet);
@@ -3373,7 +3373,7 @@ async fn get_swept_deposit_requests_does_not_return_deposit_requests_with_respon
         let amounts = SweepAmounts {
             amount,
             max_fee: amount / 2,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         };
         let client = bitcoin.get_client();
         let mut setup = TestSweepSetup2::new_setup(signers, client, faucet, &[amounts]);
@@ -3826,7 +3826,7 @@ async fn get_swept_deposit_requests_response_tx_reorged() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
     setup.submit_sweep_tx(faucet);
@@ -3937,7 +3937,7 @@ async fn get_swept_deposit_requests_boundary() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
     setup.submit_sweep_tx(faucet);
@@ -7136,7 +7136,7 @@ async fn is_withdrawal_inflight_catches_withdrawals_with_rows_in_table() {
 
     // This is needed for the part of the query that fetches the signers'
     // UTXO.
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
 
     // This donation is currently the signers' UTXO, which is needed in the
     // `is_withdrawal_inflight` implementation.
@@ -7213,7 +7213,7 @@ async fn is_withdrawal_inflight_catches_withdrawals_in_package() {
 
     // This is needed for the part of the query that fetches the signers'
     // UTXO.
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
     // This donation is currently the signers' UTXO, which is needed in the
     // `is_withdrawal_inflight` implementation.
     setup.store_donation(&db).await;

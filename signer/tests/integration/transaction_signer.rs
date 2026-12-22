@@ -68,6 +68,7 @@ use wsts::net::Message as WstsNetMessage;
 use wsts::net::NonceRequest;
 
 use crate::containers::BitcoinContainerExt as _;
+use crate::setup::SignerUtxoVersions;
 use crate::setup::SweepAmounts;
 use crate::setup::SweepRequestKind;
 use crate::setup::TestSignerSet;
@@ -101,23 +102,24 @@ async fn signing_set_validation_check_for_stacks_transactions() {
     let rpc = bitcoin.rpc();
     let faucet = &bitcoin.get_faucet();
 
+    let signers = TestSignerSet::new_with_threshold(&mut rng, 7, 2);
     let mut ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_bitcoin_client(bitcoin.get_client())
         .with_mocked_emily_client()
         .with_mocked_stacks_client()
         .modify_settings(|settings| {
-            settings.signer.bootstrap_signatures_required = 2;
+            settings.signer.bootstrap_signing_set = signers.keys.iter().copied().collect();
+            settings.signer.bootstrap_signatures_required = signers.signatures_required;
         })
         .build();
 
     // This confirms a deposit transaction, and has a nice helper function
     // for storing a real deposit.
-    let signers = TestSignerSet::new_with_threshold(&mut rng, 7, 2);
     let amounts = SweepAmounts {
         amount: 10_000,
         max_fee: 5_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
     setup.submit_sweep_tx(faucet);
@@ -212,13 +214,15 @@ async fn signer_rejects_stacks_txns_with_too_high_a_fee(
     let rpc = bitcoin.rpc();
     let faucet = &bitcoin.get_faucet();
 
+    let signers = TestSignerSet::new_with_threshold(&mut rng, 7, 2);
     let mut ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_bitcoin_client(bitcoin.get_client())
         .with_mocked_emily_client()
         .with_mocked_stacks_client()
         .modify_settings(|settings| {
-            settings.signer.bootstrap_signatures_required = 2;
+            settings.signer.bootstrap_signing_set = signers.keys.iter().copied().collect();
+            settings.signer.bootstrap_signatures_required = signers.signatures_required;
         })
         .build();
 
@@ -228,11 +232,10 @@ async fn signer_rejects_stacks_txns_with_too_high_a_fee(
 
     // This confirms a deposit transaction, and has a nice helper function
     // for storing a real deposit.
-    let signers = TestSignerSet::new_with_threshold(&mut rng, 7, 2);
     let amounts = SweepAmounts {
         amount: 10_000,
         max_fee: 5_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
     setup.submit_sweep_tx(faucet);
@@ -317,13 +320,15 @@ async fn signer_rejects_multiple_attempts_in_tenure() {
     let rpc = bitcoin.rpc();
     let faucet = &bitcoin.get_faucet();
 
+    let signers = TestSignerSet::new_with_threshold(&mut rng, 7, 2);
     let mut ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_bitcoin_client(bitcoin.get_client())
         .with_mocked_emily_client()
         .with_mocked_stacks_client()
         .modify_settings(|settings| {
-            settings.signer.bootstrap_signatures_required = 2;
+            settings.signer.bootstrap_signing_set = signers.keys.iter().copied().collect();
+            settings.signer.bootstrap_signatures_required = signers.signatures_required;
         })
         .build();
 
@@ -333,11 +338,10 @@ async fn signer_rejects_multiple_attempts_in_tenure() {
 
     // This confirms a deposit transaction, and has a nice helper function
     // for storing a real deposit.
-    let signers = TestSignerSet::new_with_threshold(&mut rng, 7, 2);
     let amounts = SweepAmounts {
         amount: 10_000,
         max_fee: 5_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
     setup.submit_sweep_tx(faucet);
@@ -470,7 +474,7 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
     let amounts = SweepAmounts {
         amount: 10_000,
         max_fee: 5_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
     setup.submit_sweep_tx(faucet);
@@ -495,21 +499,20 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
     backfill_bitcoin_blocks(&db, rpc, &chain_tip.block_hash).await;
     let bitcoin_block = db.get_bitcoin_block(&chain_tip.block_hash).await.unwrap();
 
-    let public_aggregate_key = setup.signers.aggregate_key();
+    let signers_script_pubkey = setup.signers.script_pubkey(KeySetVersion::V2);
 
-    // // Fill the signer's UTXO in the database
-    fill_signers_utxo(&db, bitcoin_block.unwrap(), &public_aggregate_key, &mut rng).await;
+    // Fill the signer's UTXO in the database
+    fill_signers_utxo(&db, bitcoin_block.unwrap(), signers_script_pubkey, &mut rng).await;
 
     // Store the necessary data for passing validation
     setup.store_stacks_genesis_block(&db).await;
     setup.store_deposit_txs(&db).await;
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
     setup.store_rotate_keys_event(&db).await;
     setup.store_deposit_request(&db).await;
     setup.store_deposit_decisions(&db).await;
 
-    let shares = db.get_latest_encrypted_dkg_shares().await.unwrap().unwrap();
-    let signer_set_info = SignerSetInfo::from(shares);
+    let signer_set_info = setup.signers.signer_set_info();
     let stacks_chain_tip = db
         .get_stacks_chain_tip(&chain_tip.block_hash)
         .await
@@ -550,7 +553,7 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
     };
 
     let sbtc_state = signer::bitcoin::utxo::SignerBtcState {
-        output_key_set: setup.signers.utxo_key_set(KeySetVersion::V1),
+        output_key_set: setup.signers.utxo_key_set(KeySetVersion::V2),
         utxo: ctx
             .get_storage()
             .get_signer_utxo(&chain_tip.block_hash)
@@ -632,6 +635,7 @@ async fn presign_requests_with_dkg_shares_status(status: DkgSharesStatus, is_ok:
     let ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_mocked_clients()
+        .with_v1_signing()
         .modify_settings(|settings| {
             settings.signer.bootstrap_signatures_required = 2;
         })
@@ -651,7 +655,19 @@ async fn presign_requests_with_dkg_shares_status(status: DkgSharesStatus, is_ok:
         max_fee: 10000,
         kind: SweepRequestKind::DepositV1,
     };
-    let setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
+    // This test is about DKG shares, so everything is locked by the v1
+    // aggregate key.
+    let versions = SignerUtxoVersions {
+        signer_utxo: KeySetVersion::V1,
+        signer_output: KeySetVersion::V1,
+    };
+    let setup = TestSweepSetup2::new_setup_with_key_sets(
+        signers,
+        bitcoin.get_client(),
+        faucet,
+        &[amounts],
+        versions,
+    );
 
     let block_header = rpc
         .get_block_header_info(&setup.deposit_block_hash)
@@ -748,13 +764,13 @@ pub async fn presign_request_ignore_request_if_already_processed_this_block() {
     let faucet = &bitcoin.get_faucet();
 
     let signers = TestSignerSet::new(&mut rng);
-    // Create a test setup object so that we can easily create proper DKG
-    // shares in the database. Note that calling TestSweepSetup2::new_setup
+    // Create a test setup object so that we can easily store the signers'
+    // key set in the database. Note that calling TestSweepSetup2::new_setup
     // creates two bitcoin blocks.
     let amounts = SweepAmounts {
         amount: 100000,
         max_fee: 10000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
 
@@ -767,22 +783,17 @@ pub async fn presign_request_ignore_request_if_already_processed_this_block() {
     };
 
     // Store the necessary data for passing validation
-    let aggregate_key = setup.signers.aggregate_key();
-
     backfill_bitcoin_blocks(&db, rpc, &setup.deposit_block_hash).await;
 
     setup.store_stacks_genesis_block(&db).await;
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
     setup.store_rotate_keys_event(&db).await;
     setup.store_donation(&db).await;
     setup.store_deposit_txs(&db).await;
     setup.store_deposit_request(&db).await;
     setup.store_deposit_decisions(&db).await;
 
-    set_verification_status(&db, aggregate_key, DkgSharesStatus::Verified).await;
-
-    let shares = db.get_latest_encrypted_dkg_shares().await.unwrap().unwrap();
-    let signer_set_info = SignerSetInfo::from(shares);
+    let signer_set_info = setup.signers.signer_set_info();
     let stacks_chain_tip = db
         .get_stacks_chain_tip(&chain_tip.block_hash)
         .await
@@ -803,7 +814,7 @@ pub async fn presign_request_ignore_request_if_already_processed_this_block() {
         context_window: 10000,
         wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
         // We use this private key because it needs to be associated with
-        // one of the public keys that we stored in the DKG shares table.
+        // one of the public keys in the signer set.
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
         dkg_begin_pause: None,
@@ -827,7 +838,7 @@ pub async fn presign_request_ignore_request_if_already_processed_this_block() {
         .handle_bitcoin_pre_sign_request(&sbtc_context, &chain_tip)
         .await;
 
-    // We are processing this block with verified shares and thus it should be ok.
+    // We are processing this block for the first time and thus it should be ok.
     assert!(result.is_ok());
 
     // Check that we store information that we processed this block
@@ -966,7 +977,7 @@ async fn presign_rows_only_written_for_valid_transactions(request_counts: Vec<Tx
         .map(|max_fee| SweepAmounts {
             amount: 100_000,
             max_fee,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         });
     let withdrawals = request_counts
         .iter()
@@ -991,12 +1002,10 @@ async fn presign_rows_only_written_for_valid_transactions(request_counts: Vec<Tx
         block_height: block_header.height.into(),
     };
 
-    let aggregate_key = setup.signers.aggregate_key();
-
     backfill_bitcoin_blocks(&db, rpc, &setup.deposit_block_hash).await;
 
     setup.store_stacks_genesis_block(&db).await;
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
     setup.store_rotate_keys_event(&db).await;
     setup.store_donation(&db).await;
     setup.store_deposit_txs(&db).await;
@@ -1005,10 +1014,7 @@ async fn presign_rows_only_written_for_valid_transactions(request_counts: Vec<Tx
     setup.store_withdrawal_requests(&db).await;
     setup.store_withdrawal_decisions(&db).await;
 
-    set_verification_status(&db, aggregate_key, DkgSharesStatus::Verified).await;
-
-    let shares = db.get_latest_encrypted_dkg_shares().await.unwrap().unwrap();
-    let signer_set_info = SignerSetInfo::from(shares);
+    let signer_set_info = setup.signers.signer_set_info();
     let stacks_chain_tip = db
         .get_stacks_chain_tip(&chain_tip.block_hash)
         .await
@@ -1032,7 +1038,7 @@ async fn presign_rows_only_written_for_valid_transactions(request_counts: Vec<Tx
         context_window: 10000,
         wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
         // We use this private key because it needs to be associated with
-        // one of the public keys that we stored in the DKG shares table.
+        // one of the public keys in the signer set.
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
         dkg_begin_pause: None,
@@ -1545,6 +1551,7 @@ async fn max_one_state_machine_per_bitcoin_block_hash_for_dkg() {
     let ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_mocked_clients()
+        .with_v1_signing()
         .modify_settings(|settings| {
             settings.signer.bootstrap_signatures_required = 2;
         })

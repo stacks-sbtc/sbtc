@@ -604,7 +604,7 @@ async fn get_utxo_info_confirmed_unspent_mempool_only_and_spent() {
     let amounts = [SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     }];
     // When this object is created, it creates a deposit transaction and
     // confirms it in a block.

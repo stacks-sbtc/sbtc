@@ -3005,6 +3005,7 @@ mod tests {
         let ctx = TestContext::builder()
             .with_in_memory_storage()
             .with_mocked_clients()
+            .with_v1_signing()
             .modify_settings(|settings| {
                 settings.signer.bootstrap_signatures_required = 1;
                 settings.signer.bootstrap_signing_set =
@@ -3364,6 +3365,7 @@ mod tests {
         let context = TestContext::builder()
             .with_in_memory_storage()
             .with_mocked_clients()
+            .with_v1_signing()
             .modify_settings(|s| {
                 s.signer.dkg_min_bitcoin_block_height = dkg_min_bitcoin_block_height;
             })
