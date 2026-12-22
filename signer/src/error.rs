@@ -9,8 +9,6 @@ use crate::bitcoin::validation::WithdrawalCapContext;
 use crate::blocklist_client::BlocklistClientError;
 use crate::codec;
 use crate::emily_client::EmilyClientError;
-use crate::keys::PublicKey;
-use crate::keys::PublicKeyXOnly;
 use crate::stacks::contracts::DepositValidationError;
 use crate::stacks::contracts::RotateKeysValidationError;
 use crate::stacks::contracts::StxTransferErrorMsg;
@@ -22,7 +20,6 @@ use crate::storage::model::SigHash;
 use crate::storage::model::StacksBlockHash;
 use crate::storage::model::StacksTxId;
 use crate::transaction_signer::StacksSignRequestId;
-use crate::wsts_state_machine::StateMachineId;
 
 /// Top-level signer error
 #[derive(Debug, thiserror::Error)]
@@ -320,20 +317,6 @@ pub enum Error {
     #[error("invalid x-only public key: {0}")]
     InvalidXOnlyPublicKey(#[source] secp256k1::Error),
 
-    /// This happens when we tweak our public key by a scalar, and the
-    /// result is an invalid public key. I think It is very unlikely that
-    /// we will see this one by chance, since the probability that this
-    /// happens is something like: 1 / (2^256 - 2^32^ - 977), where the
-    /// denominator is the order of the secp256k1 curve. This is because
-    /// for a given public key, the there is only one tweak that will lead
-    /// to an invalid public key.
-    #[error("invalid tweak? seriously? {0}")]
-    InvalidPublicKeyTweak(#[source] secp256k1::Error),
-
-    /// This happens when a tweak produced by [`XOnlyPublicKey::add_tweak`] was computed incorrectly.
-    #[error("Tweak was computed incorrectly.")]
-    InvalidPublicKeyTweakCheck,
-
     /// This occurs when converting a byte slice to our internal public key
     /// type, which is a thin wrapper around the secp256k1::SecretKey.
     #[error("invalid private key: {0}")]
@@ -508,18 +491,6 @@ pub enum Error {
     #[error("missing block")]
     MissingBlock,
 
-    /// Missing dkg shares
-    #[error("missing dkg shares for the given aggregate key: {0}")]
-    MissingDkgShares(crate::keys::PublicKeyXOnly),
-
-    /// Missing public key
-    #[error("missing public key")]
-    MissingPublicKey,
-
-    /// Missing state machine
-    #[error("missing state machine: {0}")]
-    MissingStateMachine(Box<StateMachineId>),
-
     /// Missing key rotation
     #[error("missing key rotation")]
     MissingKeyRotation,
@@ -579,19 +550,6 @@ pub enum Error {
     #[error("type conversion error")]
     TypeConversion,
 
-    /// An error thrown by `wsts::util::encrypt`, which encryptes the WSTS
-    /// signer state machine's state before storing it in the database.
-    #[error("could not encrypt the signer state for storage {0}; aggregate key {1}")]
-    WstsEncrypt(#[source] wsts::errors::EncryptionError, PublicKey),
-
-    /// Got an error when decrypting DKG shares from the database
-    #[error("could not decrypt the signer state from storage {0}; aggregate key {1}")]
-    WstsDecrypt(#[source] wsts::errors::EncryptionError, PublicKeyXOnly),
-
-    /// Invalid configuration
-    #[error("invalid configuration")]
-    InvalidConfiguration,
-
     /// We throw this when signer produced txid and coordinator produced txid differ.
     #[error(
         "signer and coordinator txid mismatch. Signer produced txid {0}, but coordinator sent txid {1}"
@@ -620,11 +578,6 @@ pub enum Error {
     #[error("unexpected public key from signature. key {0}; digest: {1}")]
     UnknownPublicKey(crate::keys::PublicKey, secp256k1::Message),
 
-    /// This is thrown when there is a deposit that parses correctly but
-    /// the public key in the deposit script is not known to the signer.
-    #[error("unknown x-only public key in deposit outpoint: {0}, public key {1}")]
-    UnknownAggregateKey(bitcoin::OutPoint, secp256k1::XOnlyPublicKey),
-
     /// The error for when the request to sign a withdrawal-accept
     /// transaction fails at the validation step.
     #[error("withdrawal accept validation error: {0}")]
@@ -634,14 +587,6 @@ pub enum Error {
     /// transaction fails at the validation step.
     #[error("withdrawal reject validation error: {0}")]
     WithdrawalRejectValidation(#[source] Box<WithdrawalRejectValidationError>),
-
-    /// WSTS error.
-    #[error("WSTS error: {0}")]
-    Wsts(#[source] wsts::state_machine::signer::Error),
-
-    /// WSTS coordinator error.
-    #[error("WSTS coordinator error: {0}")]
-    WstsCoordinator(#[source] Box<wsts::state_machine::coordinator::Error>),
 
     /// No chain tip found.
     #[error("no bitcoin chain tip")]
@@ -798,12 +743,5 @@ pub enum Error {
 impl From<std::convert::Infallible> for Error {
     fn from(value: std::convert::Infallible) -> Self {
         match value {}
-    }
-}
-
-impl Error {
-    /// Convert a coordinator error to an `error::Error`
-    pub fn wsts_coordinator(err: wsts::state_machine::coordinator::Error) -> Self {
-        Error::WstsCoordinator(Box::new(err))
     }
 }

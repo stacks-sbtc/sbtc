@@ -29,7 +29,6 @@ use crate::block_observer::Deposit;
 use crate::error::Error;
 use crate::keys::PublicKey;
 use crate::keys::PublicKeyXOnly;
-use crate::stacks::api::SignerSetInfo;
 
 /// The size of a registry key in bytes.
 const REGISTRY_KEY_SIZE: usize = 33;
@@ -783,62 +782,7 @@ impl SweptWithdrawalRequest {
     }
 }
 
-/// Persisted DKG shares
-///
-/// This struct represents the output of a successful run of distributed
-/// key generation (DKG) that was run by a set of signers.
-#[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord, sqlx::FromRow)]
-#[cfg_attr(feature = "testing", derive(fake::Dummy))]
-pub struct EncryptedDkgShares {
-    /// The aggregate key for these shares
-    pub aggregate_key: PublicKey,
-    /// The tweaked aggregate key for these shares
-    pub tweaked_aggregate_key: PublicKey,
-    /// The `scriptPubKey` for the aggregate public key.
-    pub script_pubkey: ScriptPubKey,
-    /// The encrypted DKG shares
-    pub encrypted_private_shares: Bytes,
-    /// The public DKG shares
-    pub public_shares: Bytes,
-    /// The set of public keys that were a party to the DKG.
-    pub signer_set_public_keys: Vec<PublicKey>,
-    /// The threshold number of signature shares required to generate a
-    /// Schnorr signature.
-    ///
-    /// In WSTS each signer may contribute a fixed portion of a single
-    /// signature. This value specifies the total number of portions
-    /// (shares) that are needed in order to construct a signature.
-    #[sqlx(try_from = "i32")]
-    pub signature_share_threshold: u16,
-    /// The current status of the DKG shares.
-    pub dkg_shares_status: DkgSharesStatus,
-    /// The block hash of the chain tip of the canonical bitcoin blockchain
-    /// when the DKG round associated with these shares started.
-    pub started_at_bitcoin_block_hash: BitcoinBlockHash,
-    /// The block height of the chain tip of the canonical bitcoin blockchain
-    /// when the DKG round associated with these shares started.
-    pub started_at_bitcoin_block_height: BitcoinBlockHeight,
-}
-
-impl EncryptedDkgShares {
-    /// Return the public keys of the signers that participated in the DKG
-    /// associated with these shares.
-    pub fn signer_set_public_keys(&self) -> BTreeSet<PublicKey> {
-        self.signer_set_public_keys.iter().copied().collect()
-    }
-}
-
-impl From<EncryptedDkgShares> for SignerSetInfo {
-    fn from(value: EncryptedDkgShares) -> Self {
-        SignerSetInfo {
-            aggregate_key: value.aggregate_key.into(),
-            signer_set: value.signer_set_public_keys(),
-            signatures_required: value.signature_share_threshold,
-        }
-    }
-}
-
-/// Persisted public DKG shares from other signers
+/// A key rotation event emitted by the sbtc-registry smart contract.
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord, sqlx::FromRow)]
 #[cfg_attr(feature = "testing", derive(fake::Dummy))]
 pub struct KeyRotationEvent {
@@ -915,20 +859,6 @@ impl From<SignerVotes> for BitArray<[u8; 16]> {
     fn from(votes: SignerVotes) -> BitArray<[u8; 16]> {
         Self::from(&votes)
     }
-}
-
-/// The possible states for DKG shares.
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, sqlx::Type)]
-#[sqlx(type_name = "dkg_shares_status", rename_all = "snake_case")]
-#[cfg_attr(feature = "testing", derive(fake::Dummy))]
-pub enum DkgSharesStatus {
-    /// The DKG shares have not passed or failed verification.
-    Unverified,
-    /// The DKG shares have passed verification.
-    Verified,
-    /// The DKG shares have failed verification or the shares have not
-    /// passed verification within our configured window.
-    Failed,
 }
 
 /// The types of Bitcoin transaction input or outputs that the signer may

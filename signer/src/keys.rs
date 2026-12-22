@@ -32,7 +32,6 @@ use std::ops::Deref;
 use std::str::FromStr;
 
 use bitcoin::ScriptBuf;
-use bitcoin::TapTweakHash;
 use secp256k1::SECP256K1;
 use serde::Deserialize;
 use serde::Serialize;
@@ -424,55 +423,24 @@ impl PrivateKey {
 }
 
 /// This trait is used to provide a unifying interface for converting
-/// different public key types to the `scriptPubKey` and the tweaked public
-/// key associated with the signers. We represent the `scriptPubkey` using
-/// rust-bitcoin's ScriptBuf type.
+/// different public key types to the `scriptPubKey` associated with the
+/// signers. We represent the `scriptPubkey` using rust-bitcoin's ScriptBuf
+/// type.
 pub trait SignerScriptPubKey: Sized {
     /// Convert this type to the `scriptPubkey` used by the signers to lock
     /// their UTXO.
     fn signers_script_pubkey(&self) -> ScriptBuf;
-    /// Construct the signers tweaked public key.
-    fn signers_tweaked_pubkey(&self) -> Result<PublicKey, Error>;
 }
 
 impl SignerScriptPubKey for PublicKey {
     fn signers_script_pubkey(&self) -> ScriptBuf {
         secp256k1::XOnlyPublicKey::from(self).signers_script_pubkey()
     }
-    /// Construct the signers tweaked public key.
-    ///
-    /// The implementation below is the same as the first step in the
-    /// [`ScriptBuf::new_p2tr`] implementation, which we know does what we
-    /// want.
-    fn signers_tweaked_pubkey(&self) -> Result<PublicKey, Error> {
-        let internal_key = secp256k1::XOnlyPublicKey::from(self);
-        let tweak = TapTweakHash::from_key_and_tweak(internal_key, None).to_scalar();
-        self.0
-            .add_exp_tweak(SECP256K1, &tweak)
-            .map(PublicKey)
-            .map_err(Error::InvalidPublicKeyTweak)
-    }
 }
 
 impl SignerScriptPubKey for secp256k1::XOnlyPublicKey {
     fn signers_script_pubkey(&self) -> ScriptBuf {
         ScriptBuf::new_p2tr(SECP256K1, *self, None)
-    }
-    /// The [`secp256k1::XOnlyPublicKey`] type has a tap_tweak public
-    /// function that panics when adding the tweak leads to an invalid
-    /// public key. Although it is extremely unlikely for the resulting
-    /// public key to be invalid by chance, we still bubble this one up.
-    fn signers_tweaked_pubkey(&self) -> Result<PublicKey, Error> {
-        let tweak = TapTweakHash::from_key_and_tweak(*self, None).to_scalar();
-        let (output_key, parity) = self
-            .add_tweak(SECP256K1, &tweak)
-            .map_err(Error::InvalidPublicKeyTweak)?;
-
-        if !self.tweak_add_check(SECP256K1, &output_key, parity, tweak) {
-            return Err(Error::InvalidPublicKeyTweakCheck);
-        }
-        let pk = secp256k1::PublicKey::from_x_only_public_key(output_key, parity);
-        Ok(PublicKey(pk))
     }
 }
 
@@ -669,24 +637,5 @@ mod tests {
             public_key.signers_script_pubkey(),
             x_part.signers_script_pubkey()
         );
-    }
-
-    #[test]
-    fn tap_tweak_equivalence() {
-        let private_key = PrivateKey::new(&mut OsRng);
-        let mut public_key = PublicKey::from_private_key(&private_key);
-        // If we are given a public key that is `odd` then negate it to
-        // make it even. This is what happens under the hood in
-        // `wsts::compute::tweaked_public_key`.
-        if public_key.0.x_only_public_key().1 == Parity::Odd {
-            public_key = public_key.0.negate(SECP256K1).into();
-        }
-        let tweaked_aggregate_key1 = wsts::compute::tweaked_public_key(&public_key.into(), None);
-        let tweaked_aggregate_key2 = public_key.signers_tweaked_pubkey().unwrap();
-
-        let tweaked_aggregate_key1_bytes = tweaked_aggregate_key1.x().to_bytes();
-        let tweaked_aggregate_key2_bytes =
-            tweaked_aggregate_key2.0.x_only_public_key().0.serialize();
-        assert_eq!(tweaked_aggregate_key1_bytes, tweaked_aggregate_key2_bytes);
     }
 }

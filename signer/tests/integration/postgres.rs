@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::io::Read as _;
 use std::ops::Deref as _;
 use std::slice;
-use std::time::Duration;
 
 use assert_matches::assert_matches;
 use bitcoin::hashes::Hash as _;
@@ -31,7 +30,6 @@ use signer::context::SbtcLimits;
 use signer::stacks::api::StacksBlockHeader;
 use signer::stacks::api::TenureBlockHeaders;
 use signer::storage::model::BitcoinBlockHeight;
-use signer::storage::model::DkgSharesStatus;
 use signer::storage::model::KeyRotationEvent;
 use signer::storage::model::SweptWithdrawalRequest;
 use signer::storage::model::WithdrawalRequest;
@@ -67,7 +65,6 @@ use signer::storage::model::BitcoinTxId;
 use signer::storage::model::BitcoinTxSigHash;
 use signer::storage::model::BitcoinWithdrawalOutput;
 use signer::storage::model::CompletedDepositEvent;
-use signer::storage::model::EncryptedDkgShares;
 use signer::storage::model::QualifiedRequestId;
 use signer::storage::model::ScriptPubKey;
 use signer::storage::model::StacksBlock;
@@ -91,7 +88,6 @@ use signer::DEPOSIT_LOCKTIME_BLOCK_BUFFER;
 use signer::testing::context::*;
 use signer::testing::get_rng;
 use test_case::test_case;
-use test_log::test;
 
 use crate::containers::BitcoinContainerExt as _;
 use crate::setup::SweepAmounts;
@@ -2303,10 +2299,8 @@ async fn block_in_canonical_bitcoin_blockchain_in_other_block_chain() {
     signer::testing::storage::drop_db(pg_store).await;
 }
 
-/// Check that `is_signer_script_pub_key` correctly returns whether a
-/// scriptPubKey value exists in the dkg_shares table.
-/// A donation to a v2 key set has no DKG shares or signers output behind
-/// it, so the key set itself must mark its scriptPubKey as the signers'.
+/// A donation to a v2 key set has no signers output behind it, so the key
+/// set itself must mark its scriptPubKey as the signers'.
 #[tokio::test]
 async fn is_signer_script_pub_key_checks_signer_key_sets() {
     let db = testing::storage::new_test_database().await;
@@ -2342,30 +2336,23 @@ async fn is_signer_script_pub_key_checks_signer_key_sets() {
     signer::testing::storage::drop_db(db).await;
 }
 
+/// Check that `is_signer_script_pub_key` recognizes the scriptPubKey of a
+/// v1 key set. The signers no longer use these, but they still need to
+/// recognize the transactions that spent to and from them.
 #[tokio::test]
-async fn is_signer_script_pub_key_checks_dkg_shares_for_script_pubkeys() {
+async fn is_signer_script_pub_key_recognizes_v1_key_sets() {
     let db = testing::storage::new_test_database().await;
     let mem = storage::memory::Store::new_shared();
 
     let mut rng = get_rng();
 
-    // Okay let's put a row in the dkg_shares table.
+    // Okay let's put a row in the signer_key_sets table.
     let aggregate_key: PublicKey = fake::Faker.fake_with_rng(&mut rng);
     let script_pubkey: ScriptPubKey = aggregate_key.signers_script_pubkey().into();
-    let shares = EncryptedDkgShares {
-        script_pubkey: script_pubkey.clone(),
-        tweaked_aggregate_key: aggregate_key.signers_tweaked_pubkey().unwrap(),
-        encrypted_private_shares: Vec::new(),
-        public_shares: Vec::new(),
-        aggregate_key,
-        signer_set_public_keys: vec![fake::Faker.fake_with_rng(&mut rng)],
-        signature_share_threshold: 1,
-        dkg_shares_status: Faker.fake_with_rng(&mut rng),
-        started_at_bitcoin_block_hash: fake::Faker.fake_with_rng(&mut rng),
-        started_at_bitcoin_block_height: fake::Faker.fake_with_rng(&mut rng),
-    };
-    db.write_encrypted_dkg_shares(&shares).await.unwrap();
-    mem.write_encrypted_dkg_shares(&shares).await.unwrap();
+    let signer_set = generate_signer_set_public_keys(&mut rng, 3);
+    let key_set = v1_key_set(aggregate_key, &signer_set, 2);
+    db.write_signer_key_set(&key_set).await.unwrap();
+    mem.write_signer_key_set(&key_set).await.unwrap();
 
     // Now we have a row in their with our scriptPubKey, let's make sure
     // that the query accurately reports that.
@@ -2385,7 +2372,7 @@ async fn is_signer_script_pub_key_checks_dkg_shares_for_script_pubkeys() {
 }
 
 /// Check that `is_signer_script_pub_key` correctly returns whether a
-/// scriptPubKey value exists in the dkg_shares table.
+/// scriptPubKey value is the scriptPubKey of a signers' output.
 #[tokio::test]
 async fn is_signer_script_pub_key_checks_bitcoin_tx_outputs_for_script_pubkeys() {
     let db = testing::storage::new_test_database().await;
@@ -2535,199 +2522,6 @@ async fn get_signers_script_pubkeys_also_uses_bitcoin_tx_outputs() {
     assert!(keys.contains(&tx_output.script_pubkey));
 
     testing::storage::drop_db(db).await;
-}
-
-/// The [`DbRead::get_last_encrypted_dkg_shares`] function is supposed to
-/// fetch the last encrypted DKG shares stored in the database.
-#[tokio::test]
-async fn get_last_encrypted_dkg_shares_gets_most_recent_shares() {
-    let db = testing::storage::new_test_database().await;
-
-    let mut rng = get_rng();
-
-    // We have an empty database, so we don't have any DKG shares there.
-    let no_shares = db.get_latest_encrypted_dkg_shares().await.unwrap();
-    assert!(no_shares.is_none());
-
-    // Let's create some random DKG shares and store them in the database.
-    // When we fetch the last one, there is only one to get, so nothing
-    // surprising yet.
-    let shares: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-    let stored_shares = db.get_latest_encrypted_dkg_shares().await.unwrap();
-    assert_eq!(stored_shares.as_ref(), Some(&shares));
-
-    // Now let's pretend that we somehow insert into the database some
-    // shares with a timestamp that is in the past. Manually setting the
-    // timestamp to be something in the past isn't possible in our current
-    // codebase (and should probably never be possible), so this is just
-    // for testing purposes.
-    let shares0: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    db.write_encrypted_dkg_shares(&shares0).await.unwrap();
-
-    tokio::time::sleep(Duration::from_millis(5)).await;
-
-    let shares1: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    db.write_encrypted_dkg_shares(&shares1).await.unwrap();
-
-    tokio::time::sleep(Duration::from_millis(5)).await;
-
-    let shares2: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    db.write_encrypted_dkg_shares(&shares2).await.unwrap();
-
-    // So when we try to get the last DKG shares this time, we'll get the
-    // same ones as last time since they are the most recent.
-    let some_shares = db.get_latest_encrypted_dkg_shares().await.unwrap();
-    assert_eq!(some_shares.as_ref(), Some(&shares2));
-
-    signer::testing::storage::drop_db(db).await;
-}
-
-/// The [`DbRead::get_latest_verified_dkg_shares`] function is supposed to
-/// fetch the last encrypted DKG shares with status 'verified' from in the
-/// database.
-#[tokio::test]
-async fn get_last_verified_dkg_shares_does_whats_advertised() {
-    let db = testing::storage::new_test_database().await;
-
-    let mut rng = get_rng();
-
-    // We have an empty database, so we don't have any DKG shares there.
-    let no_shares = db.get_latest_encrypted_dkg_shares().await.unwrap();
-    assert!(no_shares.is_none());
-
-    let no_shares = db.get_latest_verified_dkg_shares().await.unwrap();
-    assert!(no_shares.is_none());
-
-    // Let's create some random DKG shares and store them in the database.
-    // When we fetch the last one, there is only one to get, so nothing
-    // surprising yet.
-    let mut shares: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    shares.dkg_shares_status = model::DkgSharesStatus::Failed;
-    db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-    let stored_shares = db.get_latest_encrypted_dkg_shares().await.unwrap();
-    assert_eq!(stored_shares.as_ref(), Some(&shares));
-
-    // But these shares are not verified so nothing still
-    let no_shares = db.get_latest_verified_dkg_shares().await.unwrap();
-    assert!(no_shares.is_none());
-
-    let mut shares: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    shares.dkg_shares_status = model::DkgSharesStatus::Unverified;
-    db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-    let stored_shares = db.get_latest_encrypted_dkg_shares().await.unwrap();
-    assert_eq!(stored_shares.as_ref(), Some(&shares));
-
-    // None of these shares are verified so nothing still
-    let no_shares = db.get_latest_verified_dkg_shares().await.unwrap();
-    assert!(no_shares.is_none());
-
-    let mut shares: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    shares.dkg_shares_status = model::DkgSharesStatus::Verified;
-    db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-    let stored_shares = db.get_latest_encrypted_dkg_shares().await.unwrap();
-    assert_eq!(stored_shares.as_ref(), Some(&shares));
-
-    // Finally some verified shares.
-    let verified_shares = db.get_latest_verified_dkg_shares().await.unwrap();
-    assert_eq!(verified_shares.as_ref(), Some(&shares));
-
-    // Now let's add in some more verified shares to make sure that we get
-    // the latest ones.
-    let mut shares0: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    shares0.dkg_shares_status = model::DkgSharesStatus::Verified;
-    db.write_encrypted_dkg_shares(&shares0).await.unwrap();
-
-    tokio::time::sleep(Duration::from_millis(5)).await;
-
-    let mut shares1: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    shares1.dkg_shares_status = model::DkgSharesStatus::Verified;
-    db.write_encrypted_dkg_shares(&shares1).await.unwrap();
-
-    tokio::time::sleep(Duration::from_millis(5)).await;
-
-    let mut shares2: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    shares2.dkg_shares_status = model::DkgSharesStatus::Verified;
-    db.write_encrypted_dkg_shares(&shares2).await.unwrap();
-
-    // So when we try to get the last verified DKG shares this time, we'll
-    // get the most recent ones.
-    let some_shares = db.get_latest_verified_dkg_shares().await.unwrap();
-    assert_eq!(some_shares.as_ref(), Some(&shares2));
-
-    signer::testing::storage::drop_db(db).await;
-}
-
-/// The [`DbRead::get_latest_non_failed_dkg_shares`] function is supposed to
-/// fetch the last encrypted DKG shares with status not 'failed' from the
-/// database.
-#[tokio::test]
-async fn get_latest_non_failed_dkg_shares_does_whats_advertised() {
-    let db = testing::storage::new_test_database().await;
-
-    let mut rng = get_rng();
-
-    // We have an empty database, so we don't have any DKG shares there.
-    let no_shares = db.get_latest_encrypted_dkg_shares().await.unwrap();
-    assert!(no_shares.is_none());
-
-    let no_shares = db.get_latest_non_failed_dkg_shares().await.unwrap();
-    assert!(no_shares.is_none());
-
-    // Add some failed shares
-    let mut shares: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    shares.dkg_shares_status = model::DkgSharesStatus::Failed;
-    db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-    let stored_shares = db.get_latest_encrypted_dkg_shares().await.unwrap();
-    assert_eq!(stored_shares.as_ref(), Some(&shares));
-
-    let no_shares = db.get_latest_non_failed_dkg_shares().await.unwrap();
-    assert!(no_shares.is_none());
-
-    // Now some unverified shares
-    let mut shares: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    shares.dkg_shares_status = model::DkgSharesStatus::Unverified;
-    db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-    let stored_shares = db.get_latest_encrypted_dkg_shares().await.unwrap();
-    assert_eq!(stored_shares.as_ref(), Some(&shares));
-
-    let unverified_shares = db.get_latest_non_failed_dkg_shares().await.unwrap();
-    assert_eq!(unverified_shares.as_ref(), Some(&shares));
-
-    // And now some verified shares
-    let mut shares: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    shares.dkg_shares_status = model::DkgSharesStatus::Verified;
-    db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-    let stored_shares = db.get_latest_encrypted_dkg_shares().await.unwrap();
-    assert_eq!(stored_shares.as_ref(), Some(&shares));
-
-    let verified_shares = db.get_latest_non_failed_dkg_shares().await.unwrap();
-    assert_eq!(verified_shares.as_ref(), Some(&shares));
-
-    // Now we add some failed again, we should still get the previous one
-    let mut shares_tmp: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    shares_tmp.dkg_shares_status = model::DkgSharesStatus::Failed;
-    db.write_encrypted_dkg_shares(&shares_tmp).await.unwrap();
-
-    let some_shares = db.get_latest_non_failed_dkg_shares().await.unwrap();
-    assert_eq!(some_shares.as_ref(), Some(&shares));
-
-    // And finally some unverified again
-    let mut shares: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    shares.dkg_shares_status = model::DkgSharesStatus::Unverified;
-    db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-    let some_shares = db.get_latest_non_failed_dkg_shares().await.unwrap();
-    assert_eq!(some_shares.as_ref(), Some(&shares));
-
-    signer::testing::storage::drop_db(db).await;
 }
 
 /// The [`DbRead::deposit_request_exists`] function is return true we have
@@ -6374,202 +6168,6 @@ async fn compare_in_memory_stacks_chain_tip() {
     );
 
     signer::testing::storage::drop_db(pg_store).await;
-}
-
-#[tokio::test]
-async fn write_and_get_dkg_shares_is_pending() {
-    let db = testing::storage::new_test_database().await;
-
-    let insert = EncryptedDkgShares {
-        aggregate_key: fake::Faker.fake(),
-        tweaked_aggregate_key: fake::Faker.fake(),
-        encrypted_private_shares: vec![],
-        script_pubkey: fake::Faker.fake(),
-        public_shares: vec![],
-        signer_set_public_keys: vec![],
-        signature_share_threshold: 1,
-        dkg_shares_status: DkgSharesStatus::Unverified,
-        ..fake::Faker.fake()
-    };
-
-    db.write_encrypted_dkg_shares(&insert).await.unwrap();
-
-    let select = db
-        .get_encrypted_dkg_shares(insert.aggregate_key)
-        .await
-        .expect("database error")
-        .expect("no shares found");
-
-    assert_eq!(insert, select);
-
-    signer::testing::storage::drop_db(db).await;
-}
-
-#[test(tokio::test)]
-async fn verify_dkg_shares_succeeds() {
-    let db = testing::storage::new_test_database().await;
-
-    // We start with a pending entry.
-    let insert = EncryptedDkgShares {
-        dkg_shares_status: DkgSharesStatus::Unverified,
-        ..Faker.fake()
-    };
-
-    // Write the dkg_shares entry.
-    db.write_encrypted_dkg_shares(&insert).await.unwrap();
-
-    // Now to verify the shares.
-    let result = db.verify_dkg_shares(insert.aggregate_key).await.unwrap();
-    assert!(result, "verify failed, when it should succeed");
-
-    // Get the dkg_shares entry.
-    let select = db
-        .get_encrypted_dkg_shares(insert.aggregate_key)
-        .await
-        .expect("database error")
-        .expect("no shares found");
-
-    // Assert that the status is now verified and that the block hash and height
-    // are correct, and that the rest of the fields remain the same.
-    let compare = EncryptedDkgShares {
-        dkg_shares_status: DkgSharesStatus::Verified,
-        ..insert.clone()
-    };
-    assert_eq!(select, compare);
-
-    signer::testing::storage::drop_db(db).await;
-}
-
-#[tokio::test]
-async fn revoke_dkg_shares_succeeds() {
-    let db = testing::storage::new_test_database().await;
-
-    // We start with a pending entry.
-    let insert = EncryptedDkgShares {
-        dkg_shares_status: DkgSharesStatus::Unverified,
-        ..Faker.fake()
-    };
-
-    // Write the dkg_shares entry.
-    db.write_encrypted_dkg_shares(&insert).await.unwrap();
-
-    // Now try to fail the keys.
-    let result = db.revoke_dkg_shares(insert.aggregate_key).await.unwrap();
-    assert!(result, "revoke failed, when it should succeed");
-
-    // Get the dkg_shares entry we just inserted.
-    let select = db
-        .get_encrypted_dkg_shares(insert.aggregate_key)
-        .await
-        .expect("database error")
-        .expect("no shares found");
-
-    // Assert that the status is now revoked and that the rest of the fields
-    // remain the same.
-    let compare = EncryptedDkgShares {
-        dkg_shares_status: DkgSharesStatus::Failed,
-        ..insert.clone()
-    };
-    assert_eq!(select, compare);
-
-    signer::testing::storage::drop_db(db).await;
-}
-
-/// This test checks that DKG shares verification status follows a one-way state transition:
-///
-/// 1. Unverified -> Verified: Once shares are verified, they cannot be revoked
-/// 2. Unverified -> Failed: Once shares are marked as failed, they cannot be verified
-///
-/// The test verifies both transition paths:
-/// - Unverified -> Verified -> (attempt revoke, stays Verified)
-/// - Unverified -> Failed -> (attempt verify, stays Failed)
-#[tokio::test]
-async fn verification_status_one_way_street() {
-    let db = testing::storage::new_test_database().await;
-
-    // We start with a pending entry.
-    let insert = EncryptedDkgShares {
-        dkg_shares_status: DkgSharesStatus::Unverified,
-        ..Faker.fake()
-    };
-
-    // Write the dkg_shares entry.
-    db.write_encrypted_dkg_shares(&insert).await.unwrap();
-
-    // Now try to verify.
-    let result = db.verify_dkg_shares(insert.aggregate_key).await.unwrap();
-    assert!(result, "verify failed, when it should succeed");
-
-    let select1 = db
-        .get_encrypted_dkg_shares(insert.aggregate_key)
-        .await
-        .expect("database error")
-        .expect("no shares found");
-
-    assert_eq!(select1.dkg_shares_status, DkgSharesStatus::Verified);
-
-    // Now try to revoke. This shouldn't have any effect because we have
-    // verified the shares already.
-    let result = db.revoke_dkg_shares(insert.aggregate_key).await.unwrap();
-    assert!(!result, "revoking succeeded, when it should fail");
-
-    // Get the dkg_shares entry we just inserted.
-    let select2 = db
-        .get_encrypted_dkg_shares(insert.aggregate_key)
-        .await
-        .expect("database error")
-        .expect("no shares found");
-
-    let compare = EncryptedDkgShares {
-        dkg_shares_status: DkgSharesStatus::Verified,
-        ..insert
-    };
-
-    assert_eq!(select1, select2);
-    assert_eq!(select1, compare);
-
-    // We start with a pending entry.
-    let insert = EncryptedDkgShares {
-        dkg_shares_status: DkgSharesStatus::Unverified,
-        ..Faker.fake()
-    };
-
-    // Write the dkg_shares entry.
-    db.write_encrypted_dkg_shares(&insert).await.unwrap();
-
-    // Now try to revoke.
-    let result = db.revoke_dkg_shares(insert.aggregate_key).await.unwrap();
-    assert!(result, "revoke failed, when it should succeed");
-
-    let select1 = db
-        .get_encrypted_dkg_shares(insert.aggregate_key)
-        .await
-        .expect("database error")
-        .expect("no shares found");
-
-    assert_eq!(select1.dkg_shares_status, DkgSharesStatus::Failed);
-
-    // Now try to verify them. This should be a no-op, since the keys have
-    // already been marked as failed.
-    let result = db.verify_dkg_shares(insert.aggregate_key).await.unwrap();
-    assert!(!result, "verify succeeded, when it should fail");
-
-    // Get the dkg_shares entry we just inserted.
-    let select2 = db
-        .get_encrypted_dkg_shares(insert.aggregate_key)
-        .await
-        .expect("database error")
-        .expect("no shares found");
-
-    let compare = EncryptedDkgShares {
-        dkg_shares_status: DkgSharesStatus::Failed,
-        ..insert
-    };
-
-    assert_eq!(select1, select2);
-    assert_eq!(select1, compare);
-
-    signer::testing::storage::drop_db(db).await;
 }
 
 /// Return a stacks block that is anchored to the bitcoin block with the

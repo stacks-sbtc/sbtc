@@ -4029,7 +4029,7 @@ mod get_eligible_pending_withdrawal_requests {
     }
 
     /// Helper function to set up the database with bitcoin and stacks chains,
-    /// a set of signers and their DKG shares.
+    /// and a set of signers.
     async fn test_setup(
         db: &PgStore,
         chains_length: u64,

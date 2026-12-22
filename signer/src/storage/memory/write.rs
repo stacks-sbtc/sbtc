@@ -2,14 +2,11 @@ use libp2p::PeerId;
 
 use crate::{
     error::Error,
-    keys::{PublicKey, PublicKeyXOnly},
+    keys::PublicKey,
     stacks::api::TenureBlockHeaders,
     storage::{
         DbWrite,
-        model::{
-            self, CompletedDepositEvent, DkgSharesStatus, WithdrawalAcceptEvent,
-            WithdrawalRejectEvent,
-        },
+        model::{self, CompletedDepositEvent, WithdrawalAcceptEvent, WithdrawalRejectEvent},
     },
 };
 
@@ -199,36 +196,6 @@ impl DbWrite for SharedStore {
         Ok(())
     }
 
-    async fn write_encrypted_dkg_shares(
-        &self,
-        shares: &model::EncryptedDkgShares,
-    ) -> Result<(), Error> {
-        let mut store = self.lock().await;
-        store.version += 1;
-
-        let created_at = time::OffsetDateTime::now_utc();
-        store
-            .encrypted_dkg_shares
-            .insert(shares.aggregate_key.into(), (created_at, shares.clone()));
-        let key_set = model::SignerKeySet {
-            key_set_id: PublicKeyXOnly::from(shares.aggregate_key).into(),
-            version: model::KeySetVersion::V1,
-            script_pubkey: shares.script_pubkey.clone(),
-            public_keys: shares
-                .signer_set_public_keys
-                .iter()
-                .map(|key| model::KeySetVersion::V1.member_key(key))
-                .collect(),
-            signatures_required: shares.signature_share_threshold,
-        };
-        store
-            .signer_key_sets
-            .entry(key_set.key_set_id)
-            .or_insert((created_at, key_set));
-
-        Ok(())
-    }
-
     async fn write_rotate_keys_transaction(
         &self,
         key_rotation: &model::KeyRotationEvent,
@@ -350,38 +317,6 @@ impl DbWrite for SharedStore {
                 .or_insert_with(|| sighash.clone());
         });
         Ok(())
-    }
-
-    async fn revoke_dkg_shares<X>(&self, aggregate_key: X) -> Result<bool, Error>
-    where
-        X: Into<PublicKeyXOnly> + Send,
-    {
-        let mut store = self.lock().await;
-        store.version += 1;
-
-        if let Some((_, shares)) = store.encrypted_dkg_shares.get_mut(&aggregate_key.into())
-            && shares.dkg_shares_status == DkgSharesStatus::Unverified
-        {
-            shares.dkg_shares_status = DkgSharesStatus::Failed;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    async fn verify_dkg_shares<X>(&self, aggregate_key: X) -> Result<bool, Error>
-    where
-        X: Into<PublicKeyXOnly> + Send,
-    {
-        let mut store = self.lock().await;
-        store.version += 1;
-
-        if let Some((_, shares)) = store.encrypted_dkg_shares.get_mut(&aggregate_key.into())
-            && shares.dkg_shares_status == DkgSharesStatus::Unverified
-        {
-            shares.dkg_shares_status = DkgSharesStatus::Verified;
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     async fn update_peer_connection(
@@ -514,13 +449,6 @@ impl DbWrite for InMemoryTransaction {
         self.store.write_stacks_block_headers(headers).await
     }
 
-    async fn write_encrypted_dkg_shares(
-        &self,
-        shares: &model::EncryptedDkgShares,
-    ) -> Result<(), Error> {
-        self.store.write_encrypted_dkg_shares(shares).await
-    }
-
     async fn write_rotate_keys_transaction(
         &self,
         key_rotation: &model::KeyRotationEvent,
@@ -578,20 +506,6 @@ impl DbWrite for InMemoryTransaction {
         self.store
             .write_bitcoin_withdrawals_outputs(withdrawals_outputs)
             .await
-    }
-
-    async fn revoke_dkg_shares<X>(&self, aggregate_key: X) -> Result<bool, Error>
-    where
-        X: Into<PublicKeyXOnly> + Send,
-    {
-        self.store.revoke_dkg_shares(aggregate_key).await
-    }
-
-    async fn verify_dkg_shares<X>(&self, aggregate_key: X) -> Result<bool, Error>
-    where
-        X: Into<PublicKeyXOnly> + Send,
-    {
-        self.store.verify_dkg_shares(aggregate_key).await
     }
 
     async fn update_peer_connection(

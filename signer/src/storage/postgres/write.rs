@@ -1,7 +1,7 @@
 use super::{PgStore, PgTransaction};
 use crate::{
     error::Error,
-    keys::{PublicKey, PublicKeyXOnly},
+    keys::PublicKey,
     stacks::api::TenureBlockHeaders,
     storage::{
         DbWrite,
@@ -489,70 +489,6 @@ impl PgWrite {
         Ok(())
     }
 
-    async fn write_encrypted_dkg_shares<'e, E>(
-        executor: &'e mut E,
-        shares: &model::EncryptedDkgShares,
-    ) -> Result<(), Error>
-    where
-        &'e mut E: sqlx::PgExecutor<'e>,
-    {
-        let started_at_bitcoin_block_height = i64::try_from(shares.started_at_bitcoin_block_height)
-            .map_err(Error::ConversionDatabaseInt)?;
-        let key_set_id = model::KeySetId::from(PublicKeyXOnly::from(shares.aggregate_key));
-        let signer_public_keys: Vec<PublicKeyXOnly> = shares
-            .signer_set_public_keys
-            .iter()
-            .map(|key| model::KeySetVersion::V1.member_key(key))
-            .collect();
-
-        sqlx::query(
-            r#"
-            WITH inserted_dkg AS (
-              INSERT INTO sbtc_signer.dkg_shares (
-                aggregate_key
-              , tweaked_aggregate_key
-              , encrypted_private_shares
-              , public_shares
-              , script_pubkey
-              , signer_set_public_keys
-              , signature_share_threshold
-              , dkg_shares_status
-              , started_at_bitcoin_block_hash
-              , started_at_bitcoin_block_height
-              )
-              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-              ON CONFLICT DO NOTHING
-            )
-            INSERT INTO sbtc_signer.signer_key_sets (
-                key_set_id
-              , script_version
-              , script_pubkey
-              , signer_public_keys
-              , signatures_required
-            ) VALUES ($11, 'v1', $12, $13, $14)
-            ON CONFLICT (key_set_id) DO NOTHING"#,
-        )
-        .bind(shares.aggregate_key)
-        .bind(shares.tweaked_aggregate_key)
-        .bind(&shares.encrypted_private_shares)
-        .bind(&shares.public_shares)
-        .bind(&shares.script_pubkey)
-        .bind(&shares.signer_set_public_keys)
-        .bind(i32::from(shares.signature_share_threshold))
-        .bind(shares.dkg_shares_status)
-        .bind(shares.started_at_bitcoin_block_hash)
-        .bind(started_at_bitcoin_block_height)
-        .bind(key_set_id)
-        .bind(&shares.script_pubkey)
-        .bind(&signer_public_keys)
-        .bind(i32::from(shares.signature_share_threshold))
-        .execute(executor)
-        .await
-        .map_err(Error::SqlxQuery)?;
-
-        Ok(())
-    }
-
     async fn write_rotate_keys_transaction<'e, E>(
         executor: &'e mut E,
         key_rotation: &model::KeyRotationEvent,
@@ -976,52 +912,6 @@ impl PgWrite {
         Ok(())
     }
 
-    async fn revoke_dkg_shares<'e, X, E>(
-        executor: &'e mut E,
-        aggregate_key: X,
-    ) -> Result<bool, Error>
-    where
-        X: Into<PublicKeyXOnly>,
-        &'e mut E: sqlx::PgExecutor<'e>,
-    {
-        sqlx::query(
-            r#"
-            UPDATE sbtc_signer.dkg_shares
-            SET dkg_shares_status = 'failed'
-            WHERE substring(aggregate_key FROM 2) = $1
-              AND dkg_shares_status = 'unverified'; -- only allow failing pending entries
-            "#,
-        )
-        .bind(aggregate_key.into())
-        .execute(executor)
-        .await
-        .map(|res| res.rows_affected() > 0)
-        .map_err(Error::SqlxQuery)
-    }
-
-    async fn verify_dkg_shares<'e, X, E>(
-        executor: &'e mut E,
-        aggregate_key: X,
-    ) -> Result<bool, Error>
-    where
-        X: Into<PublicKeyXOnly>,
-        &'e mut E: sqlx::PgExecutor<'e>,
-    {
-        sqlx::query(
-            r#"
-            UPDATE sbtc_signer.dkg_shares
-            SET dkg_shares_status = 'verified'
-            WHERE substring(aggregate_key FROM 2) = $1
-              AND dkg_shares_status = 'unverified'; -- only allow verifying pending entries
-            "#,
-        )
-        .bind(aggregate_key.into())
-        .execute(executor)
-        .await
-        .map(|res| res.rows_affected() > 0)
-        .map_err(Error::SqlxQuery)
-    }
-
     async fn update_peer_connection<'e, E>(
         executor: &'e mut E,
         pub_key: &PublicKey,
@@ -1187,13 +1077,6 @@ impl DbWrite for PgStore {
         PgWrite::write_stacks_block_headers(self.get_connection().await?.as_mut(), headers).await
     }
 
-    async fn write_encrypted_dkg_shares(
-        &self,
-        shares: &model::EncryptedDkgShares,
-    ) -> Result<(), Error> {
-        PgWrite::write_encrypted_dkg_shares(self.get_connection().await?.as_mut(), shares).await
-    }
-
     async fn write_rotate_keys_transaction(
         &self,
         key_rotation: &model::KeyRotationEvent,
@@ -1254,20 +1137,6 @@ impl DbWrite for PgStore {
             withdrawal_outputs,
         )
         .await
-    }
-
-    async fn revoke_dkg_shares<X>(&self, aggregate_key: X) -> Result<bool, Error>
-    where
-        X: Into<PublicKeyXOnly>,
-    {
-        PgWrite::revoke_dkg_shares(self.get_connection().await?.as_mut(), aggregate_key).await
-    }
-
-    async fn verify_dkg_shares<X>(&self, aggregate_key: X) -> Result<bool, Error>
-    where
-        X: Into<PublicKeyXOnly>,
-    {
-        PgWrite::verify_dkg_shares(self.get_connection().await?.as_mut(), aggregate_key).await
     }
 
     async fn update_peer_connection(
@@ -1368,14 +1237,6 @@ impl DbWrite for PgTransaction<'_> {
         PgWrite::write_stacks_block_headers(tx.as_mut(), headers).await
     }
 
-    async fn write_encrypted_dkg_shares(
-        &self,
-        shares: &model::EncryptedDkgShares,
-    ) -> Result<(), Error> {
-        let mut tx = self.tx.lock().await;
-        PgWrite::write_encrypted_dkg_shares(tx.as_mut(), shares).await
-    }
-
     async fn write_rotate_keys_transaction(
         &self,
         key_rotation: &model::KeyRotationEvent,
@@ -1440,22 +1301,6 @@ impl DbWrite for PgTransaction<'_> {
     ) -> Result<(), Error> {
         let mut tx = self.tx.lock().await;
         PgWrite::write_bitcoin_withdrawals_outputs(tx.as_mut(), withdrawals_outputs).await
-    }
-
-    async fn revoke_dkg_shares<X>(&self, aggregate_key: X) -> Result<bool, Error>
-    where
-        X: Into<crate::keys::PublicKeyXOnly>,
-    {
-        let mut tx = self.tx.lock().await;
-        PgWrite::revoke_dkg_shares(tx.as_mut(), aggregate_key).await
-    }
-
-    async fn verify_dkg_shares<X>(&self, aggregate_key: X) -> Result<bool, Error>
-    where
-        X: Into<crate::keys::PublicKeyXOnly>,
-    {
-        let mut tx = self.tx.lock().await;
-        PgWrite::verify_dkg_shares(tx.as_mut(), aggregate_key).await
     }
 
     async fn update_peer_connection(

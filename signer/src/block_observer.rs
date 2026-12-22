@@ -951,7 +951,6 @@ mod tests {
     use crate::storage;
     use crate::storage::model::BitcoinBlockHash;
     use crate::storage::model::BitcoinBlockHeight;
-    use crate::storage::model::DkgSharesStatus;
     use crate::testing::block_observer::TestHarness;
     use crate::testing::context::*;
     use crate::testing::get_rng;
@@ -1725,8 +1724,8 @@ mod tests {
         let block_hash = BlockHash::from_byte_array([1u8; 32]);
         // We're going to do the following:
         // 1. pretend that the below bytes represent the signers
-        //    `scriptPubKey`. We store it in our datastore along with some
-        //    "DKG shares".
+        //    `scriptPubKey`. We store it in our datastore as part of a
+        //    key set.
         // 2. We then create two transactions, one spending to our
         //    scriptPubKey and another not spending to it.
         // 3. We try "extracting" a block with one transaction that does
@@ -1739,20 +1738,12 @@ mod tests {
 
         // We start by storing our `scriptPubKey`.
         let storage = storage::memory::Store::new_shared();
-        let aggregate_key = PublicKey::dummy_with_rng(&fake::Faker, &mut rng);
-        let shares = model::EncryptedDkgShares {
-            aggregate_key,
-            tweaked_aggregate_key: aggregate_key.signers_tweaked_pubkey().unwrap(),
+        let public_key = PublicKey::dummy_with_rng(&fake::Faker, &mut rng);
+        let key_set = model::SignerKeySet {
             script_pubkey: signers_script_pubkey.clone(),
-            encrypted_private_shares: Vec::new(),
-            public_shares: Vec::new(),
-            signer_set_public_keys: vec![aggregate_key],
-            signature_share_threshold: 1,
-            dkg_shares_status: DkgSharesStatus::Unverified,
-            started_at_bitcoin_block_hash: block_hash.into(),
-            started_at_bitcoin_block_height: 1u64.into(),
+            ..v2_key_set(&[public_key], 1).into()
         };
-        storage.write_encrypted_dkg_shares(&shares).await.unwrap();
+        storage.write_signer_key_set(&key_set).await.unwrap();
 
         // Now let's create two transactions, one spending to the signers
         // and another not spending to the signers. We use

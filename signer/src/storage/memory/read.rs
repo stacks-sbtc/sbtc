@@ -9,10 +9,10 @@ use crate::{
         validation::{DepositRequestReport, WithdrawalRequestReport},
     },
     error::Error,
-    keys::{PublicKey, PublicKeyXOnly},
+    keys::PublicKey,
     storage::{
         DbRead,
-        model::{self, BitcoinBlockHeight, DkgSharesStatus, StacksBlockHash},
+        model::{self, BitcoinBlockHeight, StacksBlockHash},
         util::get_utxo,
     },
 };
@@ -406,69 +406,6 @@ impl DbRead for SharedStore {
         Ok(self.lock().await.stacks_blocks.contains_key(block_id))
     }
 
-    async fn get_encrypted_dkg_shares<X>(
-        &self,
-        aggregate_key: X,
-    ) -> Result<Option<model::EncryptedDkgShares>, Error>
-    where
-        X: Into<PublicKeyXOnly> + Send,
-    {
-        Ok(self
-            .lock()
-            .await
-            .encrypted_dkg_shares
-            .get(&aggregate_key.into())
-            .map(|(_, shares)| shares.clone()))
-    }
-
-    async fn get_latest_encrypted_dkg_shares(
-        &self,
-    ) -> Result<Option<model::EncryptedDkgShares>, Error> {
-        Ok(self
-            .lock()
-            .await
-            .encrypted_dkg_shares
-            .values()
-            .max_by_key(|(time, _)| time)
-            .map(|(_, shares)| shares.clone()))
-    }
-
-    async fn get_latest_verified_dkg_shares(
-        &self,
-    ) -> Result<Option<model::EncryptedDkgShares>, Error> {
-        Ok(self
-            .lock()
-            .await
-            .encrypted_dkg_shares
-            .values()
-            .filter(|(_, shares)| shares.dkg_shares_status == DkgSharesStatus::Verified)
-            .max_by_key(|(time, _)| time)
-            .map(|(_, shares)| shares.clone()))
-    }
-
-    async fn get_latest_non_failed_dkg_shares(
-        &self,
-    ) -> Result<Option<model::EncryptedDkgShares>, Error> {
-        Ok(self
-            .lock()
-            .await
-            .encrypted_dkg_shares
-            .values()
-            .filter(|(_, shares)| shares.dkg_shares_status != DkgSharesStatus::Failed)
-            .max_by_key(|(time, _)| time)
-            .map(|(_, shares)| shares.clone()))
-    }
-
-    async fn get_encrypted_dkg_shares_count(&self) -> Result<u32, Error> {
-        Ok(self
-            .lock()
-            .await
-            .encrypted_dkg_shares
-            .values()
-            .filter(|(_, shares)| shares.dkg_shares_status != DkgSharesStatus::Failed)
-            .count() as u32)
-    }
-
     async fn get_last_key_rotation(
         &self,
         chain_tip: &model::BitcoinBlockHash,
@@ -687,11 +624,6 @@ impl DbRead for SharedStore {
 
     async fn is_signer_script_pub_key(&self, script: &model::ScriptPubKey) -> Result<bool, Error> {
         let store = self.lock().await;
-        let is_known_dkg_shares = store
-            .encrypted_dkg_shares
-            .values()
-            .any(|(_, share)| &share.script_pubkey == script);
-
         let is_known_key_set = store
             .signer_key_sets
             .values()
@@ -704,7 +636,7 @@ impl DbRead for SharedStore {
             .filter(|output| output.output_type == model::TxOutputType::SignersOutput)
             .any(|output| &output.script_pubkey == script);
 
-        Ok(is_known_dkg_shares || is_known_key_set || is_known_signer_output)
+        Ok(is_known_key_set || is_known_signer_output)
     }
 
     async fn is_withdrawal_inflight(
@@ -1156,38 +1088,6 @@ impl DbRead for InMemoryTransaction {
 
     async fn stacks_block_exists(&self, block_id: &StacksBlockHash) -> Result<bool, Error> {
         self.store.stacks_block_exists(block_id).await
-    }
-
-    async fn get_encrypted_dkg_shares<X>(
-        &self,
-        aggregate_key: X,
-    ) -> Result<Option<model::EncryptedDkgShares>, Error>
-    where
-        X: Into<PublicKeyXOnly> + Send,
-    {
-        self.store.get_encrypted_dkg_shares(aggregate_key).await
-    }
-
-    async fn get_latest_encrypted_dkg_shares(
-        &self,
-    ) -> Result<Option<model::EncryptedDkgShares>, Error> {
-        self.store.get_latest_encrypted_dkg_shares().await
-    }
-
-    async fn get_latest_verified_dkg_shares(
-        &self,
-    ) -> Result<Option<model::EncryptedDkgShares>, Error> {
-        self.store.get_latest_verified_dkg_shares().await
-    }
-
-    async fn get_latest_non_failed_dkg_shares(
-        &self,
-    ) -> Result<Option<model::EncryptedDkgShares>, Error> {
-        self.store.get_latest_non_failed_dkg_shares().await
-    }
-
-    async fn get_encrypted_dkg_shares_count(&self) -> Result<u32, Error> {
-        self.store.get_encrypted_dkg_shares_count().await
     }
 
     async fn get_last_key_rotation(
