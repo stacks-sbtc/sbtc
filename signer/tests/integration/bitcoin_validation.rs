@@ -141,7 +141,7 @@ async fn one_tx_per_request_set(
     let amounts = [SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     }];
 
     let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &amounts);
@@ -149,7 +149,7 @@ async fn one_tx_per_request_set(
     backfill_bitcoin_blocks(&db, rpc, &setup.deposit_block_hash).await;
 
     setup.store_stacks_genesis_block(&db).await;
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
     setup.store_donation(&db).await;
     setup.store_deposit_txs(&db).await;
     setup.store_deposit_request(&db).await;
@@ -255,12 +255,12 @@ async fn one_invalid_deposit_invalidates_tx() {
         SweepAmounts {
             amount: 1_000_000,
             max_fee: low_fee,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         },
         SweepAmounts {
             amount: 1_000_000,
             max_fee: 500_000,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         },
     ];
 
@@ -271,7 +271,7 @@ async fn one_invalid_deposit_invalidates_tx() {
     backfill_bitcoin_blocks(&db, rpc, &setup.deposit_block_hash).await;
 
     setup.store_stacks_genesis_block(&db).await;
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
     setup.store_donation(&db).await;
     setup.store_deposit_txs(&db).await;
     setup.store_deposit_request(&db).await;
@@ -365,7 +365,7 @@ async fn one_invalid_deposit_invalidates_tx() {
     SweepAmounts {
         amount: 700_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     },
     SweepAmounts {
         amount: 1_000_000,
@@ -394,7 +394,7 @@ async fn one_invalid_deposit_invalidates_tx() {
     SweepAmounts {
         amount: 123_456,
         max_fee: 50_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     },
     SweepAmounts {
         amount: 1_000_000,
@@ -435,7 +435,7 @@ async fn withdrawals_and_deposits_can_pass_validation(amounts: Vec<SweepAmounts>
     backfill_bitcoin_blocks(&db, rpc, &setup.deposit_block_hash).await;
 
     setup.store_stacks_genesis_block(&db).await;
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
     setup.store_donation(&db).await;
     setup.store_deposit_txs(&db).await;
     setup.store_deposit_request(&db).await;
@@ -554,7 +554,7 @@ async fn swept_withdrawals_fail_validation() {
     backfill_bitcoin_blocks(&db, rpc, &setup.deposit_block_hash).await;
 
     setup.store_stacks_genesis_block(&db).await;
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
     setup.store_donation(&db).await;
     setup.store_deposit_txs(&db).await;
     setup.store_deposit_request(&db).await;
@@ -671,12 +671,12 @@ async fn cannot_sign_deposit_is_ok() {
         SweepAmounts {
             amount: 700_000,
             max_fee: 500_000,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         },
         SweepAmounts {
             amount: 1_000_000,
             max_fee: 500_000,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         },
     ];
 
@@ -693,7 +693,7 @@ async fn cannot_sign_deposit_is_ok() {
     backfill_bitcoin_blocks(&db, rpc, &setup.deposit_block_hash).await;
 
     setup.store_stacks_genesis_block(&db).await;
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
     setup.store_donation(&db).await;
     setup.store_deposit_txs(&db).await;
     setup.store_deposit_request(&db).await;
@@ -850,12 +850,12 @@ async fn sighashes_match_from_sbtc_requests_object() {
         SweepAmounts {
             amount: 700_000,
             max_fee: 500_000,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         },
         SweepAmounts {
             amount: 1_000_000,
             max_fee: 500_000,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         },
     ];
 
@@ -864,7 +864,7 @@ async fn sighashes_match_from_sbtc_requests_object() {
     backfill_bitcoin_blocks(&db, rpc, &setup.deposit_block_hash).await;
 
     setup.store_stacks_genesis_block(&db).await;
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
     setup.store_donation(&db).await;
     setup.store_deposit_txs(&db).await;
     setup.store_deposit_request(&db).await;
@@ -997,22 +997,22 @@ async fn outcome_is_independent_of_input_order() {
         SweepAmounts {
             amount: 1_500_000,
             max_fee: 500_000,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         },
         SweepAmounts {
             amount: 700_000,
             max_fee: 500_000,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         },
         SweepAmounts {
             amount: 1_000_000,
             max_fee: 500_000,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         },
         SweepAmounts {
             amount: 2_000_000,
             max_fee: 500_000,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         },
     ];
 
@@ -1021,7 +1021,7 @@ async fn outcome_is_independent_of_input_order() {
     backfill_bitcoin_blocks(&db, rpc, &setup.deposit_block_hash).await;
 
     setup.store_stacks_genesis_block(&db).await;
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
     setup.store_donation(&db).await;
     setup.store_deposit_txs(&db).await;
     setup.store_deposit_request(&db).await;
@@ -1095,7 +1095,7 @@ async fn even_fee_sweep_settles_requests_equally(num_deposits: usize, num_withdr
     // The max fees are well above what the even fee rule asks of each
     // request at the test fee rate, so every request makes it into the
     // sweep.
-    let deposits = std::iter::repeat_n(SweepRequestKind::DepositV1, num_deposits);
+    let deposits = std::iter::repeat_n(SweepRequestKind::DepositV2, num_deposits);
     let withdrawals = std::iter::repeat_n(SweepRequestKind::Withdrawal, num_withdrawals);
     let amounts: Vec<SweepAmounts> = deposits
         .chain(withdrawals)
@@ -1127,9 +1127,9 @@ async fn even_fee_sweep_settles_requests_equally(num_deposits: usize, num_withdr
     setup.store_sweep_tx(&db).await;
     setup.store_bitcoin_withdrawals_outputs(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the requests and how the signers voted on them. Storing the
     // withdrawal requests also stores the stacks blocks, including the

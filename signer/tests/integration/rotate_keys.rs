@@ -459,6 +459,7 @@ async fn rotate_key_validation_happy_path() {
     let ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_mocked_clients()
+        .with_v1_signing()
         .build();
 
     let setup = TestRotateKeySetup::new(&db, 2, 3, &mut rng).await;
@@ -509,6 +510,7 @@ async fn rotate_key_validation_no_dkg() {
     let ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_mocked_clients()
+        .with_v1_signing()
         .build();
 
     let setup = TestRotateKeySetup::new(&db, 2, 3, &mut rng).await;
@@ -641,6 +643,7 @@ async fn rotate_key_validation_wrong_aggregate_key() {
     let ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_mocked_clients()
+        .with_v1_signing()
         .build();
 
     let setup = TestRotateKeySetup::new(&db, 2, 3, &mut rng).await;
@@ -691,6 +694,7 @@ async fn rotate_key_validation_wrong_signatures_required() {
     let ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_mocked_clients()
+        .with_v1_signing()
         .build();
 
     let setup = TestRotateKeySetup::new(&db, 2, 3, &mut rng).await;
@@ -746,6 +750,7 @@ async fn rotate_key_validation_replay() {
     let ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_mocked_clients()
+        .with_v1_signing()
         .build();
 
     let setup = TestRotateKeySetup::new(&db, 2, 3, &mut rng).await;
@@ -812,6 +817,7 @@ async fn rotate_key_validation_not_verfied() {
     let ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_mocked_clients()
+        .with_v1_signing()
         .build();
 
     let setup = TestRotateKeySetup::new(&db, 2, 3, &mut rng).await;

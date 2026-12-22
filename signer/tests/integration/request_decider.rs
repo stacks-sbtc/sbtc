@@ -4,7 +4,6 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use bitcoin::consensus::encode::serialize_hex;
 use fake::Fake as _;
 use fake::Faker;
 use mockito::Server;
@@ -13,7 +12,6 @@ use signer::bitcoin::rpc::BitcoinCoreClient;
 use url::Url;
 
 use emily_client::apis::deposit_api;
-use emily_client::models::CreateDepositRequestBody;
 use signer::bitcoin::MockBitcoinInteract;
 use signer::blocklist_client::BlocklistClient;
 use signer::config::DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS;
@@ -30,6 +28,7 @@ use signer::stacks::api::MockStacksInteract;
 use signer::storage::DbRead as _;
 use signer::storage::postgres::PgStore;
 use signer::testing;
+use signer::testing::btc::build_emily_request;
 use signer::testing::context::*;
 use signer::testing::get_rng;
 use signer::testing::request_decider::TestEnvironment;
@@ -159,7 +158,7 @@ async fn handle_pending_deposit_request_address_script_pub_key() {
     let amounts = SweepAmounts {
         amount: 10_000,
         max_fee: 5_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -183,8 +182,8 @@ async fn handle_pending_deposit_request_address_script_pub_key() {
 
     // When we run TxSignerEventLoop::handle_pending_deposit_request, we
     // check if the current signer is in the signing set. For this check we
-    // need a row in the dkg_shares table.
-    setup.store_dkg_shares(&db).await;
+    // need the signers' key set.
+    setup.store_key_set(&db).await;
 
     let signer_public_key = setup.signers.aggregate_key();
     let mut requests = db
@@ -257,7 +256,7 @@ async fn handle_pending_deposit_request_not_in_signing_set() {
     let amounts = SweepAmounts {
         amount: 10_000,
         max_fee: 5_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -282,7 +281,7 @@ async fn handle_pending_deposit_request_not_in_signing_set() {
     // When we run RequestDeciderEventLoop::handle_pending_deposit_request, we
     // check if the current signer is in the signing set and this adds a
     // signing set.
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
 
     let signer_public_key = setup.signers.aggregate_key();
     let mut requests = db
@@ -376,7 +375,7 @@ async fn persist_received_deposit_decision_fetches_missing_deposit_requests() {
     let amounts = [SweepAmounts {
         amount: 10000,
         max_fee: 10000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     }];
     let setup =
         TestSweepSetup2::new_setup(signers, BitcoinCoreClient::new_regtest(), faucet, &amounts);
@@ -420,15 +419,8 @@ async fn persist_received_deposit_decision_fetches_missing_deposit_requests() {
     assert!(votes.is_empty());
 
     // Now let's tell emily about the deposit request
-    let body = CreateDepositRequestBody {
-        bitcoin_tx_output_index: setup.deposits[0].0.outpoint.vout,
-        bitcoin_txid: setup.deposits[0].0.outpoint.txid.to_string(),
-        deposit_script: setup.deposits[0].0.deposit_script.to_hex_string(),
-        reclaim_script: setup.deposits[0].0.reclaim_script.to_hex_string(),
-        transaction_hex: serialize_hex(&setup.deposits[0].2.tx),
-        recipient: None,
-        max_fee: None,
-    };
+    let (deposit_info, _, deposit_tx_info) = &setup.deposits[0];
+    let body = build_emily_request(deposit_info, &deposit_tx_info.tx);
     let _ = deposit_api::create_deposit(emily_client.config(), body)
         .await
         .unwrap();
@@ -489,7 +481,7 @@ async fn blocklist_client_retry(num_failures: u8, failing_iters: u8) {
     let amounts = SweepAmounts {
         amount: 10_000,
         max_fee: 5_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -522,8 +514,8 @@ async fn blocklist_client_retry(num_failures: u8, failing_iters: u8) {
     setup.store_deposit_txs(&db).await;
 
     // We check if the current signer is in the signing set. For this check we
-    // need a row in the dkg_shares table.
-    setup.store_dkg_shares(&db).await;
+    // need the signers' key set.
+    setup.store_key_set(&db).await;
 
     let signer_public_key = setup.signers.aggregate_key();
     let mut requests = db
@@ -643,7 +635,7 @@ async fn do_not_procceed_with_blocked_addresses(is_withdrawal: bool, is_blocked:
         SweepAmounts {
             amount: 10_000,
             max_fee: 5_000,
-            kind: SweepRequestKind::DepositV1,
+            kind: SweepRequestKind::DepositV2,
         },
         SweepAmounts {
             amount: 10_000,
@@ -671,7 +663,7 @@ async fn do_not_procceed_with_blocked_addresses(is_withdrawal: bool, is_blocked:
     setup.store_stacks_genesis_block(&db).await;
 
     if is_withdrawal {
-        // For withdrawals we can store only request and dkg shares
+        // For withdrawals we can store only request and key set
         setup.store_withdrawal_requests(&db).await;
     } else {
         // We need to store the deposit request because of the foreign key
@@ -682,8 +674,8 @@ async fn do_not_procceed_with_blocked_addresses(is_withdrawal: bool, is_blocked:
         setup.store_deposit_txs(&db).await;
     }
     // We check if the current signer is in the signing set. For this check we
-    // need a row in the dkg_shares table.
-    setup.store_dkg_shares(&db).await;
+    // need the signers' key set.
+    setup.store_key_set(&db).await;
 
     let stacks_chain_tip = db.get_stacks_chain_tip(&chain_tip).await.unwrap().unwrap();
     ctx.state()

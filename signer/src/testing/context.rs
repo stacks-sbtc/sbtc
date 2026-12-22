@@ -645,11 +645,10 @@ impl Default for ContextConfig<(), (), (), ()> {
     fn default() -> Self {
         let mut settings =
             Settings::new_from_default_config().expect("failed to load default config");
-        // Test chains are often past the default testnet activation height,
-        // either because they use random block heights or because the
-        // regtest chain starts high. Tests use v1 unless they opt into v2
-        // by setting an activation height.
-        settings.signer.v2_signing_block_height = Some(u64::MAX.into());
+        // Tests use v2 signing with DKG disabled at all block heights,
+        // unless they opt out using `ConfigureSettings::with_v1_signing`.
+        settings.signer.v2_signing_block_height = Some(0u64.into());
+        settings.signer.dkg_disable_block_height = Some(0u64.into());
         Self {
             settings,
             storage: (),
@@ -713,6 +712,16 @@ where
         let mut config = self.get_config();
         f(&mut config.settings);
         ContextBuilder { config }
+    }
+
+    /// Use v1 signing, with DKG enabled, at all block heights.
+    ///
+    /// Only tests of DKG, or of signing for v1 inputs, should need this.
+    fn with_v1_signing(self) -> ContextBuilder<Storage, Bitcoin, Stacks, Emily> {
+        self.modify_settings(|settings| {
+            settings.signer.v2_signing_block_height = Some(u64::MAX.into());
+            settings.signer.dkg_disable_block_height = Some(u64::MAX.into());
+        })
     }
 
     /// Helper for configuring the context's settings with the specified signer

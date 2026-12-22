@@ -40,7 +40,7 @@ use signer::bitcoin::utxo::TxDeconstructor as _;
 use signer::bitcoin::utxo::WithdrawalRequest;
 use signer::config::Settings;
 use signer::context::SbtcLimits;
-use signer::keys::SignerScriptPubKey as _;
+use signer::storage::model::KeySetVersion;
 use signer::storage::model::TaprootScriptHash;
 use stacks_common::types::chainstate::StacksAddress;
 
@@ -48,6 +48,8 @@ use regtest::Recipient;
 use sbtc::deposits::DepositSigningInfo;
 use sbtc::testing::regtest;
 use sbtc::testing::regtest::AsUtxo;
+
+use crate::setup::TestSignerSet;
 
 pub static REQUEST_IDS: AtomicU64 = AtomicU64::new(0);
 const MIN_CHANGE_OUTPUT: u64 = 546;
@@ -306,16 +308,16 @@ mod serial {
         let (rpc, faucet) = regtest::initialize_blockchain();
         let fee = regtest::BITCOIN_CORE_FALLBACK_FEE.to_sat();
 
-        let signer = Recipient::new(AddressType::P2tr);
+        let signers = TestSignerSet::new(&mut OsRng);
         let depositor = Recipient::new(AddressType::P2tr);
-        let signers_public_key = signer.keypair.x_only_public_key().0;
+        let key_set = signers.v2_key_set();
 
         // Start off with some initial UTXOs to work with.
-        faucet.send_to(100_000_000, &signer.address);
+        faucet.send_to(100_000_000, &signers.address_v2());
         faucet.send_to(50_000_000, &depositor.address);
         faucet.generate_blocks(1);
 
-        assert_eq!(signer.get_balance(rpc).to_sat(), 100_000_000);
+        assert_eq!(signers.get_balance(rpc).to_sat(), 100_000_000);
         assert_eq!(depositor.get_balance(rpc).to_sat(), 50_000_000);
 
         // Now lets make a deposit transaction and submit it
@@ -323,12 +325,12 @@ mod serial {
         let deposit_amount = 25_000_000;
         let max_fee = deposit_amount / 2;
 
-        let (deposit_tx, deposit_request, _) = make_deposit_request(
+        let (deposit_tx, deposit_request, _) = make_v2_deposit_request(
             &depositor,
             deposit_amount,
             depositor_utxo,
             max_fee,
-            signers_public_key,
+            &key_set,
         );
         rpc.send_raw_transaction(&deposit_tx).unwrap();
         faucet.generate_blocks(1);
@@ -339,22 +341,22 @@ mod serial {
         // We deposited the transaction to the signer, but it's not clear to the
         // wallet tracking the signer's address that the deposit is associated
         // with the signer since it's hidden within the merkle tree.
-        assert_eq!(signer.get_balance(rpc).to_sat(), 100_000_000);
+        assert_eq!(signers.get_balance(rpc).to_sat(), 100_000_000);
 
         // Okay now we try to peg-in the deposit by making a transaction. Let's
         // start by getting the signer's sole UTXO.
-        let signer_utxo = signer.get_utxos(rpc, None).pop().unwrap();
+        let signer_utxo = signers.get_utxos(rpc, KeySetVersion::V2).pop().unwrap();
 
         // Now build the struct with the outstanding peg-in and peg-out requests.
         let requests = SbtcRequests {
             deposits: vec![deposit_request],
             withdrawals: Vec::new(),
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(signers_public_key),
+                output_key_set: SignerUtxoKeySet::V2(key_set.clone()),
                 utxo: SignerUtxo {
                     outpoint: OutPoint::new(signer_utxo.txid, signer_utxo.vout),
                     amount: signer_utxo.amount.to_sat(),
-                    key_set: SignerUtxoKeySet::V1(signers_public_key),
+                    key_set: SignerUtxoKeySet::V2(key_set.clone()),
                 },
                 fee_rate: 10.0,
                 last_fees: None,
@@ -375,14 +377,14 @@ mod serial {
         let mut unsigned = transactions.pop().unwrap();
 
         // Add the signature and/or other required information to the witness data.
-        signer::testing::set_witness_data(&mut unsigned, signer.keypair);
+        signers.set_witness_data(&mut unsigned);
 
         // The moment of truth, does the network accept the transaction?
         rpc.send_raw_transaction(&unsigned.tx).unwrap();
         faucet.generate_block();
 
         // The signer's balance should now reflect the deposit.
-        let signers_balance = signer.get_balance(rpc);
+        let signers_balance = signers.get_balance(rpc);
 
         more_asserts::assert_gt!(signers_balance.to_sat(), 124_000_000);
         more_asserts::assert_lt!(signers_balance.to_sat(), 125_000_000);
@@ -394,14 +396,14 @@ mod serial {
 
         let (rpc, faucet) = regtest::initialize_blockchain();
         let fallback_fee = regtest::BITCOIN_CORE_FALLBACK_FEE.to_sat();
-        let signer = Recipient::new(AddressType::P2tr);
-        let signers_public_key = signer.keypair.x_only_public_key().0;
+        let signers = TestSignerSet::new(&mut OsRng);
+        let key_set = signers.v2_key_set();
 
         // Start off with some initial UTXOs to work with.
-        faucet.send_to(100_000_000, &signer.address);
+        faucet.send_to(100_000_000, &signers.address_v2());
         faucet.generate_block();
 
-        assert_eq!(signer.get_balance(rpc).to_sat(), 100_000_000);
+        assert_eq!(signers.get_balance(rpc).to_sat(), 100_000_000);
 
         // Now lets make a withdrawal request. This recipient shouldn't
         // have any coins to their name.
@@ -410,18 +412,18 @@ mod serial {
 
         // Okay now we try to peg-out the withdrawal by making a transaction. Let's
         // start by getting the signer's sole UTXO.
-        let signer_utxo = signer.get_utxos(rpc, None).pop().unwrap();
+        let signer_utxo = signers.get_utxos(rpc, KeySetVersion::V2).pop().unwrap();
 
         // Now build the struct with the outstanding peg-in and peg-out requests.
         let requests = SbtcRequests {
             deposits: Vec::new(),
             withdrawals: vec![withdrawal_request.clone()],
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(signers_public_key),
+                output_key_set: SignerUtxoKeySet::V2(key_set.clone()),
                 utxo: SignerUtxo {
                     outpoint: OutPoint::new(signer_utxo.txid, signer_utxo.vout),
                     amount: signer_utxo.amount.to_sat(),
-                    key_set: SignerUtxoKeySet::V1(signers_public_key),
+                    key_set: SignerUtxoKeySet::V2(key_set.clone()),
                 },
                 fee_rate: FEE_RATE,
                 last_fees: None,
@@ -442,7 +444,7 @@ mod serial {
         let mut unsigned = transactions.pop().unwrap();
 
         // Add the signature and/or other required information to the witness data.
-        signer::testing::set_witness_data(&mut unsigned, signer.keypair);
+        signers.set_witness_data(&mut unsigned);
 
         // Ship it
         rpc.send_raw_transaction(&unsigned.tx).unwrap();
@@ -450,7 +452,7 @@ mod serial {
 
         // The signer's balance should now reflect the withdrawal.
         // Note that the signer started with 1 BTC.
-        let signers_balance = signer.get_balance(rpc).to_sat();
+        let signers_balance = signers.get_balance(rpc).to_sat();
 
         assert_eq!(
             signers_balance,
@@ -520,13 +522,13 @@ mod serial {
         const FEE_RATE: f64 = 10.0;
 
         let (rpc, faucet) = regtest::initialize_blockchain();
-        let signer = Recipient::new(AddressType::P2tr);
-        let signers_public_key = signer.keypair.x_only_public_key().0;
+        let signers = TestSignerSet::new(&mut OsRng);
+        let key_set = signers.v2_key_set();
         let depositor = Recipient::new(AddressType::P2tr);
 
         // Start off with some initial UTXOs to work with.
         let signers_funds = 100_000_000 * (1 + withdrawal_numbers);
-        faucet.send_to(signers_funds, &signer.address);
+        faucet.send_to(signers_funds, &signers.address_v2());
         faucet.send_to(50_000_000, &depositor.address);
         faucet.generate_block();
 
@@ -536,17 +538,17 @@ mod serial {
         let deposit_amount = 25_000_000;
         let max_fee = deposit_amount / 2;
 
-        let (deposit_tx, deposit_request, _) = make_deposit_request(
+        let (deposit_tx, deposit_request, _) = make_v2_deposit_request(
             &depositor,
             deposit_amount,
             depositor_utxo,
             max_fee,
-            signers_public_key,
+            &key_set,
         );
         rpc.send_raw_transaction(&deposit_tx).unwrap();
         faucet.generate_blocks(1);
 
-        let signer_utxo = signer.get_utxos(rpc, None).pop().unwrap();
+        let signer_utxo = signers.get_utxos(rpc, KeySetVersion::V2).pop().unwrap();
 
         // Now lets make some withdrawal requests
         let mut withdrawal_requests = vec![];
@@ -564,11 +566,11 @@ mod serial {
             deposits: vec![deposit_request],
             withdrawals: withdrawal_requests.clone(),
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(signers_public_key),
+                output_key_set: SignerUtxoKeySet::V2(key_set.clone()),
                 utxo: SignerUtxo {
                     outpoint: OutPoint::new(signer_utxo.txid, signer_utxo.vout),
                     amount: signer_utxo.amount.to_sat(),
-                    key_set: SignerUtxoKeySet::V1(signers_public_key),
+                    key_set: SignerUtxoKeySet::V2(key_set.clone()),
                 },
                 fee_rate: FEE_RATE,
                 last_fees: None,
@@ -589,14 +591,14 @@ mod serial {
         let mut unsigned = transactions.pop().unwrap();
 
         // Add the signature and/or other required information to the witness data.
-        signer::testing::set_witness_data(&mut unsigned, signer.keypair);
+        signers.set_witness_data(&mut unsigned);
 
         // Ship it
         rpc.send_raw_transaction(&unsigned.tx).unwrap();
         let sweep_block_hash = faucet.generate_block();
 
         // The signer's balance should now reflect the withdrawal.
-        let signers_balance = signer.get_balance(rpc).to_sat();
+        let signers_balance = signers.get_balance(rpc).to_sat();
         assert_eq!(
             signers_balance,
             signers_funds
@@ -620,7 +622,7 @@ mod serial {
             .unwrap()
             .unwrap();
 
-        let signer_script_pubkeys = HashSet::from([signers_public_key.signers_script_pubkey()]);
+        let signer_script_pubkeys = HashSet::from([key_set.script_pubkey()]);
         let (_, withdrawal_outputs) = tx_info.to_outputs(&signer_script_pubkeys).unwrap();
 
         // Sanity check: we got a output for each request

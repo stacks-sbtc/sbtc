@@ -4,6 +4,7 @@ use std::ops::Deref as _;
 use std::str::FromStr as _;
 use std::time::Duration;
 
+use bitcoin::Address;
 use bitcoin::AddressType;
 use bitcoin::Amount;
 use bitcoin::OutPoint;
@@ -12,6 +13,7 @@ use bitcoin::XOnlyPublicKey;
 use bitcoincore_rpc::Client;
 use bitcoincore_rpc::RpcApi as _;
 use bitcoincore_rpc::json::ScanTxOutRequest;
+use bitcoincore_rpc::json::Utxo;
 use blockstack_lib::types::chainstate::StacksAddress;
 use clarity::types::chainstate::StacksBlockId;
 use clarity::vm::types::PrincipalData;
@@ -41,6 +43,7 @@ use signer::bitcoin::utxo::SignerBtcState;
 use signer::bitcoin::utxo::SignerUtxo;
 use signer::bitcoin::utxo::SignerUtxoKeySet;
 use signer::bitcoin::utxo::TxDeconstructor as _;
+use signer::bitcoin::utxo::UnsignedTransaction;
 use signer::bitcoin::validation::WithdrawalValidationResult;
 use signer::block_observer;
 use signer::block_observer::Deposit;
@@ -54,6 +57,7 @@ use signer::keys::PrivateKey;
 use signer::keys::PublicKey;
 use signer::keys::SignerScriptPubKey as _;
 use signer::stacks::api::MockStacksInteract;
+use signer::stacks::api::SignerSetInfo;
 use signer::stacks::wallet::SignerWallet;
 use signer::storage::DbRead as _;
 use signer::storage::DbWrite as _;
@@ -74,6 +78,7 @@ use signer::storage::postgres::PgStore;
 use signer::testing::context::TestContext;
 use signer::testing::context::*;
 use signer::testing::dummy::Unit;
+use signer::testing::set_witness_data_for_key_sets;
 use testing_emily_client::apis::configuration::ApiKey as TestingEmilyApiKey;
 use testing_emily_client::apis::configuration::Configuration as TestingEmilyApiConfiguration;
 
@@ -148,7 +153,7 @@ pub async fn fetch_canonical_bitcoin_blockchain(db: &PgStore, rpc: &Client) -> B
 pub async fn fill_signers_utxo<R: rand::RngCore + ?Sized>(
     db: &PgStore,
     bitcoin_block: model::BitcoinBlock,
-    aggregate_key: &PublicKey,
+    signers_script_pubkey: ScriptBuf,
     mut rng: &mut R,
 ) {
     // Create a Bitcoin transaction simulating holding a simulated signer
@@ -158,7 +163,7 @@ pub async fn fill_signers_utxo<R: rand::RngCore + ?Sized>(
         0,
         bitcoin::TxOut {
             value: bitcoin::Amount::from_btc(5.0).unwrap(),
-            script_pubkey: aggregate_key.signers_script_pubkey(),
+            script_pubkey: signers_script_pubkey.clone(),
         },
     );
     let signer_utxo_txid = signer_utxo_tx.compute_txid();
@@ -172,7 +177,7 @@ pub async fn fill_signers_utxo<R: rand::RngCore + ?Sized>(
     let utxo_output = model::TxOutput {
         txid: signer_utxo_txid.into(),
         output_type: model::TxOutputType::Donation,
-        script_pubkey: aggregate_key.signers_script_pubkey().into(),
+        script_pubkey: signers_script_pubkey.into(),
         ..Faker.fake_with_rng(&mut rng)
     };
 
@@ -311,8 +316,48 @@ impl TestSignerSet {
         }
     }
 
+    /// Return the address of a signers' UTXO locked by the v2 key set.
+    pub fn address_v2(&self) -> Address {
+        let script_pubkey = self.script_pubkey(KeySetVersion::V2);
+        Address::from_script(&script_pubkey, bitcoin::Network::Regtest).unwrap()
+    }
+
+    /// Return the UTXOs locked by the key set of the given version.
+    pub fn get_utxos(&self, rpc: &Client, version: KeySetVersion) -> Vec<Utxo> {
+        let script_pubkey = self.script_pubkey(version);
+        let descriptor = format!("raw({})", script_pubkey.to_hex_string());
+        rpc.scan_tx_out_set_blocking(&[ScanTxOutRequest::Single(descriptor)])
+            .unwrap()
+            .unspents
+    }
+
+    /// Return the total amount of the UTXOs locked by the v2 key set.
+    pub fn get_balance(&self, rpc: &Client) -> Amount {
+        self.get_utxos(rpc, KeySetVersion::V2)
+            .into_iter()
+            .map(|utxo| utxo.amount)
+            .sum()
+    }
+
+    /// Sign every input of the given transaction with this signer set's
+    /// keys and set its witness data.
+    pub fn set_witness_data(&self, unsigned: &mut UnsignedTransaction) {
+        let v2_keypairs = self.v2_signing_keypairs();
+        set_witness_data_for_key_sets(unsigned, &self.signer.keypair, &v2_keypairs);
+    }
+
     pub fn aggregate_key(&self) -> PublicKey {
         self.signer.keypair.public_key().into()
+    }
+
+    /// Return what the signers' state holds when this is the signer set in
+    /// the registry.
+    pub fn signer_set_info(&self) -> SignerSetInfo {
+        SignerSetInfo {
+            aggregate_key: self.aggregate_key().into(),
+            signer_set: self.keys.iter().copied().collect(),
+            signatures_required: self.signatures_required,
+        }
     }
 
     pub fn private_key(&self) -> PrivateKey {
@@ -496,8 +541,9 @@ impl TestSweepSetup2 {
     ///    the "signer" from (1), while v2 inputs are signed with the signer
     ///    set's `keypairs`.
     ///
-    /// The signers' UTXOs are locked by the v1 aggregate key. Use
-    /// [`Self::new_setup_with_key_sets`] to lock them with the v2 key set.
+    /// The signers' UTXOs are locked by the v2 key set. Use
+    /// [`Self::new_setup_with_key_sets`] to lock them with the v1 aggregate
+    /// key.
     pub fn new_setup(
         signers: TestSignerSet,
         client: BitcoinCoreClient,
@@ -505,8 +551,8 @@ impl TestSweepSetup2 {
         amounts: &[SweepAmounts],
     ) -> Self {
         let versions = SignerUtxoVersions {
-            signer_utxo: KeySetVersion::V1,
-            signer_output: KeySetVersion::V1,
+            signer_utxo: KeySetVersion::V2,
+            signer_output: KeySetVersion::V2,
         };
         Self::new_setup_with_key_sets(signers, client, faucet, amounts, versions)
     }
@@ -692,13 +738,9 @@ impl TestSweepSetup2 {
     ///
     /// This function uses [`BlockObserver::extract_sbtc_transactions`] to
     /// properly extract and store the donation into the database. It only
-    /// picks up outputs locked by key sets in the database, so for a v1
-    /// donation, call [`Self::store_dkg_shares`] first.
+    /// picks up outputs locked by key sets in the database, so call
+    /// [`Self::store_key_set`] first.
     pub async fn store_donation(&self, db: &PgStore) {
-        if self.signer_utxo_version == KeySetVersion::V2 {
-            self.store_v2_key_set(db).await;
-        }
-
         let context = TestContext::builder()
             .with_storage(db.clone())
             .with_bitcoin_client(self.client.clone())
@@ -745,14 +787,8 @@ impl TestSweepSetup2 {
         let rpc = self.client.inner_client();
         // Okay now we try to peg-in the deposit by making a transaction.
         // Let's start by getting the signer's sole UTXO.
-        let script_pubkey = self.signers.script_pubkey(self.signer_utxo_version);
-        let descriptor = format!("raw({})", script_pubkey.to_hex_string());
-        let signer_utxo = rpc
-            .scan_tx_out_set_blocking(&[ScanTxOutRequest::Single(descriptor)])
-            .unwrap()
-            .unspents
-            .pop()
-            .unwrap();
+        let mut signer_utxos = self.signers.get_utxos(rpc, self.signer_utxo_version);
+        let signer_utxo = signer_utxos.pop().unwrap();
 
         let outpoint = OutPoint::new(signer_utxo.txid, signer_utxo.vout);
         let txids = self.client.get_tx_spending_prevout(&outpoint).unwrap();
@@ -807,11 +843,7 @@ impl TestSweepSetup2 {
             let mut unsigned = transactions.pop().unwrap();
             // Add the signature and/or other required information to the
             // witness data.
-            signer::testing::set_witness_data_for_key_sets(
-                &mut unsigned,
-                &self.signers.signer.keypair,
-                &self.signers.v2_signing_keypairs(),
-            );
+            self.signers.set_witness_data(&mut unsigned);
             rpc.send_raw_transaction(&unsigned.tx).unwrap();
             // Return the txid and the sweep transaction.
             unsigned.tx.compute_txid()
@@ -941,11 +973,6 @@ impl TestSweepSetup2 {
     pub async fn store_sweep_tx(&self, db: &PgStore) {
         let sweep = self.sweep_tx_info.as_ref().expect("no sweep tx info set");
 
-        let versions = [self.signer_utxo_version, self.signer_output_version];
-        if versions.contains(&KeySetVersion::V2) {
-            self.store_v2_key_set(db).await;
-        }
-
         let bitcoin_tx_ref = BitcoinTxRef {
             txid: sweep.tx_info.compute_txid().into(),
             block_hash: sweep.block_hash,
@@ -972,16 +999,6 @@ impl TestSweepSetup2 {
 
     /// Store the deposit request in the database.
     pub async fn store_deposit_request(&self, db: &PgStore) {
-        let has_v2_deposits = self.deposits.iter().any(|(_, request, _)| {
-            matches!(
-                request.signers_public_key,
-                utxo::DepositSigningKey::V2 { .. }
-            )
-        });
-        if has_v2_deposits {
-            self.store_v2_key_set(db).await;
-        }
-
         for (info, _, tx_info) in self.deposits.iter() {
             let deposit = Deposit {
                 tx_info: tx_info.clone(),
@@ -1115,10 +1132,9 @@ impl TestSweepSetup2 {
         db.write_encrypted_dkg_shares(&shares).await.unwrap();
     }
 
-    /// Store the signer set's v2 key set in the database. This is the v2
-    /// counterpart of [`Self::store_dkg_shares`], but the store functions
-    /// that write v2 data call it, so tests don't need to.
-    async fn store_v2_key_set(&self, db: &PgStore) {
+    /// Store the signer set's v2 key set in the database, so that we have a
+    /// record of the scriptPubKey that the signers control.
+    pub async fn store_key_set(&self, db: &PgStore) {
         let key_set = model::SignerKeySet::from(self.signers.v2_key_set());
         db.write_signer_key_set(&key_set).await.unwrap();
     }

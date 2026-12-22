@@ -11,7 +11,6 @@ use signer::stacks::contracts::DepositErrorMsg;
 use signer::stacks::contracts::ReqContext;
 use signer::storage::model::BitcoinBlockRef;
 use signer::storage::model::BitcoinTxId;
-use signer::storage::model::KeySetVersion;
 use signer::storage::model::StacksPrincipal;
 use signer::testing;
 use signer::testing::context::*;
@@ -20,7 +19,6 @@ use signer::testing::get_rng;
 use fake::Fake as _;
 use signer::DEPOSIT_DUST_LIMIT;
 
-use crate::setup::SignerUtxoVersions;
 use crate::setup::SweepAmounts;
 use crate::setup::SweepRequestKind;
 use crate::setup::TestSignerSet;
@@ -98,112 +96,29 @@ pub fn make_complete_deposit_for(
     (complete_deposit_tx, req_ctx)
 }
 
+/// Check that the `CompleteDepositV1::validate` function accepts a proper
+/// complete-deposit contract call.
 #[tokio::test]
 async fn complete_deposit_validation_happy_path() {
     // Normal: this generates the blockchain as well as deposit request
     // transactions and a transaction sweeping in the deposited funds.
-    // This is just setup and should be essentially the same between tests.
-    let db = testing::storage::new_test_database().await;
-    let mut rng = get_rng();
-    let (rpc, faucet) = regtest::initialize_blockchain();
-    let signers = TestSignerSet::new(&mut rng);
-    let amounts = SweepAmounts {
-        amount: 1_000_000,
-        max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
-    };
-    let mut setup = TestSweepSetup2::new_setup(
-        signers,
-        BitcoinCoreClient::new_regtest(),
-        faucet,
-        &[amounts],
-    );
-    setup.submit_sweep_tx(faucet);
-
-    // Normal: the signers' block observer should be getting new block
-    // events from bitcoin-core. We haven't hooked up our block observer,
-    // so we need to manually update the database with new bitcoin block
-    // headers and at least one stacks block.
-    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
-    // Normal: This stores a genesis stacks block anchored to the bitcoin
-    // blockchain identified by setup.sweep_block_hash.
-    setup.store_stacks_genesis_block(&db).await;
-
-    // Normal: we take the deposit transaction as is from the test setup
-    // and store it in the database. This is necessary for when we fetch
-    // outstanding unfulfilled deposit requests.
-    setup.store_deposit_txs(&db).await;
-
-    // Normal: we take the sweep transaction as is from the test setup and
-    // store it in the database.
-    setup.store_sweep_tx(&db).await;
-
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
-
-    // Normal: the request and how the signers voted needs to be added to
-    // the database. Here the bitmap in the deposit request object
-    // corresponds to how the signers voted.
-    setup.store_deposit_request(&db).await;
-    setup.store_deposit_decisions(&db).await;
-
-    // Normal: create a properly formed complete-deposit transaction object
-    // and the corresponding request context.
-    let (complete_deposit_tx, req_ctx) = make_complete_deposit(&setup);
-
-    // Create a context object for reaching out to the database and bitcoin
-    // core. This will create a bitcoin core client that connects to the
-    // bitcoin-core at the [bitcoin].endpoints[0] endpoint from the default
-    // toml config file.
-    let mut ctx = TestContext::builder()
-        .with_storage(db.clone())
-        .with_first_bitcoin_core_client()
-        .with_mocked_stacks_client()
-        .with_mocked_emily_client()
-        .build();
-
-    // Normal: the request is not completed in the smart contract.
-    set_deposit_incomplete(&mut ctx).await;
-
-    // Check to see if validation passes.
-    complete_deposit_tx.validate(&ctx, &req_ctx).await.unwrap();
-
-    testing::storage::drop_db(db).await;
-}
-
-/// Check that the `CompleteDepositV1::validate` function accepts a
-/// complete-deposit contract call for a v2 deposit.
-///
-/// This is `complete_deposit_validation_happy_path`, except that the
-/// signers' UTXOs and the deposit are locked by an 11-of-15 v2 key set,
-/// so there is no DKG or WSTS involved.
-#[tokio::test]
-async fn complete_deposit_validation_v2_happy_path() {
-    // Normal: this generates the blockchain as well as deposit request
-    // transactions and a transaction sweeping in the deposited funds.
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
     let (rpc, faucet) = regtest::initialize_blockchain();
 
-    // Different: everything is locked by an 11-of-15 v2 key set, like
-    // the signer set on mainnet.
+    // Everything is locked by an 11-of-15 v2 key set, like the signer set
+    // on mainnet.
     let signers = TestSignerSet::new_with_threshold(&mut rng, 15, 11);
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
         kind: SweepRequestKind::DepositV2,
     };
-    let versions = SignerUtxoVersions {
-        signer_utxo: KeySetVersion::V2,
-        signer_output: KeySetVersion::V2,
-    };
-    let mut setup = TestSweepSetup2::new_setup_with_key_sets(
+    let mut setup = TestSweepSetup2::new_setup(
         signers,
         BitcoinCoreClient::new_regtest(),
         faucet,
         &[amounts],
-        versions,
     );
 
     // Normal: the signers' block observer should be getting new block
@@ -224,6 +139,10 @@ async fn complete_deposit_validation_v2_happy_path() {
     setup.submit_sweep_tx(faucet);
     backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     setup.store_sweep_tx(&db).await;
+
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the deposit request object
@@ -268,11 +187,11 @@ async fn complete_deposit_validation_v2_happy_path() {
 
 /// For this test we check that the `CompleteDepositV1::validate` function
 /// correctly validates a complete deposit contract call when the signer
-/// was not part of the signing set, so no DKG shares, but has information
+/// was not part of the signing set, so no key set, but has information
 /// about the sweep transaction nonetheless because it has been following
 /// the sweeps using the bootstrap aggregate key.
 #[tokio::test]
-async fn complete_deposit_validation_signer_no_dkg_shares() {
+async fn complete_deposit_validation_signer_no_key_set() {
     // Normal: this generates the blockchain as well as deposit request
     // transactions and a transaction sweeping in the deposited funds.
     let db = testing::storage::new_test_database().await;
@@ -282,7 +201,7 @@ async fn complete_deposit_validation_signer_no_dkg_shares() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -310,7 +229,7 @@ async fn complete_deposit_validation_signer_no_dkg_shares() {
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
-    // Different: we normally add a row in the dkg_shares table so that we
+    // Different: we normally store the signers' key set so that we
     // have a record of the scriptPubKey that the signers control. Here we
     // exclude it, so it looks like the first UTXO in the transaction is
     // not controlled by the signers.
@@ -359,7 +278,7 @@ async fn complete_deposit_validation_deployer_mismatch() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -387,9 +306,9 @@ async fn complete_deposit_validation_deployer_mismatch() {
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the deposit request object
@@ -440,7 +359,7 @@ async fn complete_deposit_validation_missing_deposit_request() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -468,9 +387,9 @@ async fn complete_deposit_validation_missing_deposit_request() {
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Different: We do not store the deposit request and the associated
     // decisions in the database.
@@ -515,7 +434,7 @@ async fn complete_deposit_validation_recipient_mismatch() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -543,9 +462,9 @@ async fn complete_deposit_validation_recipient_mismatch() {
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the deposit request object
@@ -621,7 +540,7 @@ async fn complete_deposit_validation_fee_too_low() {
     let amounts = SweepAmounts {
         amount: 50000,
         max_fee: 80_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -655,9 +574,9 @@ async fn complete_deposit_validation_fee_too_low() {
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the deposit request object
@@ -766,7 +685,7 @@ async fn complete_deposit_validation_fee_too_high() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -794,9 +713,9 @@ async fn complete_deposit_validation_fee_too_high() {
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Different: the actual assessed fee cannot be greater than the
     // max-fee, so here we adjust the max fee to pretend what would happen
@@ -852,7 +771,7 @@ async fn complete_deposit_validation_sweep_tx_missing() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -880,9 +799,9 @@ async fn complete_deposit_validation_sweep_tx_missing() {
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the deposit request object
@@ -935,7 +854,7 @@ async fn complete_deposit_validation_sweep_reorged() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -963,9 +882,9 @@ async fn complete_deposit_validation_sweep_reorged() {
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the deposit request object
@@ -1028,7 +947,7 @@ async fn complete_deposit_validation_deposit_not_in_sweep() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -1056,9 +975,9 @@ async fn complete_deposit_validation_deposit_not_in_sweep() {
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the deposit request object
@@ -1120,7 +1039,7 @@ where
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -1148,9 +1067,9 @@ where
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the deposit request object
@@ -1205,7 +1124,7 @@ async fn complete_deposit_validation_deposit_invalid_sweep() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -1233,7 +1152,7 @@ async fn complete_deposit_validation_deposit_invalid_sweep() {
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
-    // Different: we normally add a row in the dkg_shares table so that we
+    // Different: we normally store the signers' key set so that we
     // have a record of the scriptPubKey that the signers control. Here we
     // exclude it, so it looks like the first UTXO in the transaction is
     // not controlled by the signers.
@@ -1291,7 +1210,7 @@ async fn complete_deposit_validation_request_completed() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(
         signers,
@@ -1319,9 +1238,9 @@ async fn complete_deposit_validation_request_completed() {
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the deposit request object

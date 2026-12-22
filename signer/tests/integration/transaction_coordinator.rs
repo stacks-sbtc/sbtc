@@ -402,7 +402,7 @@ async fn process_complete_deposit() {
     let amounts = SweepAmounts {
         amount: 1_000_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     };
     let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
     setup.submit_sweep_tx(faucet);
@@ -410,7 +410,7 @@ async fn process_complete_deposit() {
     backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     setup.store_deposit_txs(&db).await;
     setup.store_sweep_tx(&db).await;
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
     setup.store_deposit_request(&db).await;
     setup.store_deposit_decisions(&db).await;
 
@@ -786,6 +786,7 @@ async fn deploy_smart_contracts_coordinator() {
             .with_bitcoin_client(bitcoin.get_client())
             .with_emily_client(emily_client.clone())
             .with_mocked_stacks_client()
+            .with_v1_signing()
             .build();
 
         backfill_bitcoin_blocks(&db, rpc, &chain_tip_info.hash).await;
@@ -997,6 +998,7 @@ async fn run_dkg_from_scratch() {
         let ctx = TestContext::builder()
             .with_storage(db.clone())
             .with_mocked_clients()
+            .with_v1_signing()
             .modify_settings(|config| {
                 config.signer.private_key = kp.secret_key().into();
             })
@@ -1236,6 +1238,7 @@ async fn run_dkg_if_signer_set_changes(scenario: RunDkgSignerSetScenario, expect
     let ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_mocked_clients()
+        .with_v1_signing()
         .modify_settings(|settings| {
             // DKG only runs before v2 activation, and the chain tip below
             // has a random height.
@@ -1328,6 +1331,7 @@ async fn skip_dkg_if_latest_shares_unverified(
     let ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_mocked_clients()
+        .with_v1_signing()
         .modify_settings(|settings| {
             // We want to run DKG twice, so ensure the min height doesn't
             // prevent it.
@@ -1411,6 +1415,7 @@ async fn run_subsequent_dkg() {
         let ctx = TestContext::builder()
             .with_storage(db.clone())
             .with_mocked_clients()
+            .with_v1_signing()
             .modify_settings(|settings| {
                 settings.signer.dkg_min_bitcoin_block_height = Some(10u64.into());
             })
@@ -1684,6 +1689,7 @@ async fn pseudo_random_dkg() {
             .with_bitcoin_client(bitcoin.get_client())
             .with_emily_client(emily_client.clone())
             .with_mocked_stacks_client()
+            .with_v1_signing()
             .modify_settings(|settings| {
                 // We have at least one block, this will not prevent another DKG
                 settings.signer.dkg_min_bitcoin_block_height = Some(1u64.into());
@@ -2113,6 +2119,7 @@ async fn sign_bitcoin_transaction() {
             .with_bitcoin_client(bitcoin.get_client())
             .with_emily_client(emily_client.clone())
             .with_mocked_stacks_client()
+            .with_v1_signing()
             .modify_settings(|settings| {
                 settings.signer.bitcoin_processing_delay = Duration::from_millis(200);
             })
@@ -2446,6 +2453,7 @@ async fn sign_bitcoin_transaction_multiple_locking_keys() {
             .with_bitcoin_client(bitcoin.get_client())
             .with_emily_client(emily_client.clone())
             .with_mocked_stacks_client()
+            .with_v1_signing()
             .modify_settings(|settings| {
                 settings.signer.dkg_min_bitcoin_block_height = Some(dkg_run_two_height.into());
                 settings.signer.bitcoin_processing_delay = Duration::from_secs(1);
@@ -2963,6 +2971,7 @@ async fn wsts_ids_set_during_dkg_and_signing_rounds() {
             .with_bitcoin_client(bitcoin.get_client())
             .with_emily_client(emily_client.clone())
             .with_mocked_stacks_client()
+            .with_v1_signing()
             .modify_settings(|settings| {
                 settings.signer.bitcoin_processing_delay = Duration::from_millis(200);
             })
@@ -3323,6 +3332,7 @@ async fn skip_signer_activites_after_key_rotation() {
             .with_bitcoin_client(bitcoin.get_client())
             .with_emily_client(emily_client.clone())
             .with_mocked_stacks_client()
+            .with_v1_signing()
             .modify_settings(|settings| {
                 settings.signer.dkg_min_bitcoin_block_height = Some(dkg_run_two_height.into());
                 settings.signer.bitcoin_processing_delay = Duration::from_millis(200);
@@ -4906,6 +4916,7 @@ async fn sign_bitcoin_transaction_withdrawals() {
             .with_bitcoin_client(bitcoin.get_client())
             .with_emily_client(emily_client.clone())
             .with_mocked_stacks_client()
+            .with_v1_signing()
             .modify_settings(|settings| {
                 settings.signer.bitcoin_processing_delay = Duration::from_millis(200);
             })
@@ -5763,7 +5774,7 @@ async fn coordinator_skip_onchain_completed_deposits(
     let amounts = [SweepAmounts {
         amount: 700_000,
         max_fee: 500_000,
-        kind: SweepRequestKind::DepositV1,
+        kind: SweepRequestKind::DepositV2,
     }];
     let mut setup =
         TestSweepSetup2::new_setup(signers.clone(), bitcoin.get_client(), faucet, &amounts);
@@ -5773,7 +5784,7 @@ async fn coordinator_skip_onchain_completed_deposits(
     fetch_canonical_bitcoin_blockchain(&db, rpc).await;
 
     setup.store_stacks_genesis_block(&db).await;
-    setup.store_dkg_shares(&db).await;
+    setup.store_key_set(&db).await;
     setup.store_donation(&db).await;
     setup.store_deposit_txs(&db).await;
     if long_contract_name {
@@ -6193,6 +6204,7 @@ async fn should_handle_dkg_coordination_failure() {
     let context = TestContext::builder()
         .with_storage(db.clone())
         .with_mocked_clients()
+        .with_v1_signing()
         .modify_settings(|settings| {
             // We make the bootstrap signing set only contain the current
             // signer so that the current signer is always the coordinator.
@@ -6915,7 +6927,13 @@ async fn construct_and_sign_bitcoin_sbtc_transactions_fee_logic(
     let (aggregate_key, _) = run_dkg(&context, &mut rng, &mut testing_signer_set).await;
 
     // Ensure we have a signers UTXO
-    fill_signers_utxo(&db, bitcoin_block.clone(), &aggregate_key, &mut rng).await;
+    fill_signers_utxo(
+        &db,
+        bitcoin_block.clone(),
+        aggregate_key.signers_script_pubkey(),
+        &mut rng,
+    )
+    .await;
 
     // We do not want the coordinator to think that we need to run DKG
     // because it "detects" that the signer set has changed.

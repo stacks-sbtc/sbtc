@@ -139,9 +139,9 @@ async fn accept_withdrawal_validation_happy_path() {
     setup.store_sweep_tx(&db).await;
     setup.store_bitcoin_withdrawals_outputs(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the withdrawal request object
@@ -170,11 +170,11 @@ async fn accept_withdrawal_validation_happy_path() {
 
 /// For this test we check that the `AcceptWithdrawalV1::validate` function
 /// correctly validates a complete withdrawal contract call when the signer
-/// was not part of the signing set, so no DKG shares, but has information
+/// was not part of the signing set, so no key set, but has information
 /// about the sweep transaction nonetheless because it has been following
 /// the sweeps using the bootstrap aggregate key.
 #[tokio::test]
-async fn accept_withdrawal_validation_withdrawal_signer_no_dkg_shares() {
+async fn accept_withdrawal_validation_withdrawal_signer_no_key_set() {
     // Normal: this generates the blockchain as well as a transaction
     // sweeping out the funds for a withdrawal request.
     let db = testing::storage::new_test_database().await;
@@ -203,7 +203,7 @@ async fn accept_withdrawal_validation_withdrawal_signer_no_dkg_shares() {
     setup.store_sweep_tx(&db).await;
     setup.store_bitcoin_withdrawals_outputs(&db).await;
 
-    // Different: we normally add a row in the dkg_shares table so that we
+    // Different: we normally store the signers' key set so that we
     // have a record of the scriptPubKey that the signers control. Here we
     // exclude it, so it looks like the first UTXO in the transaction is
     // not controlled by the signers.
@@ -270,9 +270,9 @@ async fn accept_withdrawal_validation_deployer_mismatch() {
     setup.store_sweep_tx(&db).await;
     setup.store_bitcoin_withdrawals_outputs(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the withdrawal request object
@@ -341,9 +341,9 @@ async fn accept_withdrawal_validation_missing_withdrawal_request() {
     setup.store_sweep_tx(&db).await;
     setup.store_bitcoin_withdrawals_outputs(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the withdrawal request object
@@ -413,9 +413,9 @@ async fn accept_withdrawal_validation_recipient_mismatch() {
     setup.store_sweep_tx(&db).await;
     setup.store_bitcoin_withdrawals_outputs(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Different: the sweep transaction has already taken place, but our
     // records of the recipient does not match the actual recipient on
@@ -485,9 +485,9 @@ async fn accept_withdrawal_validation_invalid_amount() {
     setup.store_sweep_tx(&db).await;
     setup.store_bitcoin_withdrawals_outputs(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Different: the request amount and the amount on chain do not match.
     setup.withdrawals[0].request.amount += 1;
@@ -555,9 +555,9 @@ async fn accept_withdrawal_validation_invalid_fee() {
     setup.store_sweep_tx(&db).await;
     setup.store_bitcoin_withdrawals_outputs(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Different: The fee cannot exceed the max fee. As usual, we still
     // need to store the withdrawal request and how the signers voted.
@@ -634,9 +634,9 @@ async fn accept_withdrawal_validation_sweep_tx_missing() {
     setup.store_sweep_tx(&db).await;
     setup.store_bitcoin_withdrawals_outputs(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the withdrawal request object
@@ -708,9 +708,9 @@ async fn accept_withdrawal_validation_sweep_reorged() {
     setup.store_sweep_tx(&db).await;
     setup.store_bitcoin_withdrawals_outputs(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the withdrawal request object
@@ -791,9 +791,9 @@ async fn accept_withdrawal_validation_withdrawal_not_in_sweep() {
     setup.store_sweep_tx(&db).await;
     setup.store_bitcoin_withdrawals_outputs(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the withdrawal request object
@@ -867,9 +867,9 @@ async fn accept_withdrawal_validation_withdrawal_incorrect_fee() {
     setup.store_sweep_tx(&db).await;
     setup.store_bitcoin_withdrawals_outputs(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the withdrawal request object
@@ -938,7 +938,7 @@ async fn accept_withdrawal_validation_withdrawal_invalid_sweep() {
     setup.store_sweep_tx(&db).await;
     setup.store_bitcoin_withdrawals_outputs(&db).await;
 
-    // Different: we normally add a row in the dkg_shares table so that we
+    // Different: we normally store the signers' key set so that we
     // have a record of the scriptPubKey that the signers control. Here we
     // exclude it, so it looks like the first UTXO in the transaction is
     // not controlled by the signers.
@@ -1015,9 +1015,9 @@ async fn accept_withdrawal_validation_request_completed() {
     setup.store_sweep_tx(&db).await;
     setup.store_bitcoin_withdrawals_outputs(&db).await;
 
-    // Normal: we need to store a row in the dkg_shares table so that we
-    // have a record of the scriptPubKey that the signers control.
-    setup.store_dkg_shares(&db).await;
+    // Normal: we need to store the signers' key set so that we have a
+    // record of the scriptPubKey that the signers control.
+    setup.store_key_set(&db).await;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the withdrawal request object
