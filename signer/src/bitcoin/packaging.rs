@@ -676,6 +676,8 @@ mod tests {
     use prost::Message as _;
     use rand::Rng;
     use rand::prelude::SliceRandom as _;
+    use rand::rngs::StdRng;
+    use sbtc::SignerKeySet;
     use signer::testing::get_rng;
     use std::sync::atomic::AtomicU64;
     use test_case::test_case;
@@ -882,6 +884,16 @@ mod tests {
             } else {
                 WITHDRAWAL_PRESIGN_WEIGHT
             }
+        }
+    }
+
+    /// Return the signing key of a v2 deposit that is locked by a random
+    /// 1-of-1 key set.
+    fn deposit_signing_key(rng: &mut StdRng) -> DepositSigningKey {
+        let public_key: PublicKey = fake::Faker.fake_with_rng(rng);
+        DepositSigningKey::V2 {
+            key_set: SignerKeySet::new([public_key.into()], 1).unwrap(),
+            recipient: fake::Faker.fake_with_rng(rng),
         }
     }
 
@@ -1466,8 +1478,7 @@ mod tests {
     fn deposit_presign_weight_matches_proto_encoding() {
         let mut rng = get_rng();
 
-        let secret_key = secp256k1::SecretKey::new(&mut rng);
-        let signers_public_key = secret_key.x_only_public_key(secp256k1::SECP256K1).0;
+        let deposit_signing_key = deposit_signing_key(&mut rng);
 
         for _ in 0..10 {
             let deposit = DepositRequest {
@@ -1478,7 +1489,7 @@ mod tests {
                 amount: 100_000,
                 deposit_script: bitcoin::ScriptBuf::new(),
                 reclaim_script_hash: TaprootScriptHash::zeros(),
-                signers_public_key: DepositSigningKey::V1(signers_public_key),
+                signers_public_key: deposit_signing_key.clone(),
             };
 
             let proto_outpoint = proto::OutPoint::from(deposit.outpoint);
@@ -1619,8 +1630,7 @@ mod tests {
 
         // Generate a large mix of random deposits and withdrawals.
         // Use enough items to stress the packager and fill multiple bags.
-        let secret_key = secp256k1::SecretKey::new(&mut rng);
-        let signers_public_key = secret_key.x_only_public_key(secp256k1::SECP256K1).0;
+        let deposit_signing_key = deposit_signing_key(&mut rng);
 
         let deposits: Vec<DepositRequest> = (0..num_deposits)
             .map(|_| DepositRequest {
@@ -1631,7 +1641,7 @@ mod tests {
                 amount: 100_000,
                 deposit_script: bitcoin::ScriptBuf::new(),
                 reclaim_script_hash: TaprootScriptHash::zeros(),
-                signers_public_key: DepositSigningKey::V1(signers_public_key),
+                signers_public_key: deposit_signing_key.clone(),
             })
             .collect();
 

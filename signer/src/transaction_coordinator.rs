@@ -2812,15 +2812,15 @@ mod tests {
         };
 
         let chain_tip: model::BitcoinBlockHash = Faker.fake_with_rng(&mut rng);
-        let x_only = secp256k1::XOnlyPublicKey::from(ctx.config().signer.public_key());
+        let key_set = ctx.config().signer.v2_signer_key_set().unwrap();
         let signer_btc_state = SignerBtcState {
             utxo: SignerUtxo {
                 outpoint: bitcoin::OutPoint::null(),
                 amount: 1_000_000,
-                key_set: SignerUtxoKeySet::V1(x_only),
+                key_set: SignerUtxoKeySet::V2(key_set.clone()),
             },
             fee_rate: 1.0,
-            output_key_set: SignerUtxoKeySet::V1(x_only),
+            output_key_set: SignerUtxoKeySet::V2(key_set),
             last_fees: None,
             magic_bytes: *b"T3",
             op_return_version: OpReturnVersion::V1,
