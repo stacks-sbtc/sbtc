@@ -113,43 +113,19 @@ pub fn set_var<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(key: K, val
         std::env::set_var(key, value);
     }
 }
-/// A helper function for correctly setting witness data
-pub fn set_witness_data(unsigned: &mut UnsignedTransaction, keypair: secp256k1::Keypair) {
-    let sighash_type = TapSighashType::All;
-    let sighashes = unsigned.construct_digests().unwrap();
 
-    let signer_msg = secp256k1::Message::from(sighashes.signers);
-    let tweaked = keypair.tap_tweak(SECP256K1, None);
-    let signature = SECP256K1.sign_schnorr(&signer_msg, &tweaked.to_inner());
-    let signature = bitcoin::taproot::Signature { signature, sighash_type };
-    let signer_witness = Witness::p2tr_key_spend(&signature);
-
-    let deposit_witness = sighashes.deposits.into_iter().map(|(deposit, sighash)| {
-        let deposit_msg = secp256k1::Message::from(sighash);
-        let signature = SECP256K1.sign_schnorr(&deposit_msg, &keypair);
-        let signature = bitcoin::taproot::Signature { signature, sighash_type };
-        deposit.construct_v1_witness_data(signature)
-    });
-
-    let witness_data: Vec<Witness> = std::iter::once(signer_witness)
-        .chain(deposit_witness)
-        .collect();
-
-    unsigned
-        .tx
-        .input
-        .iter_mut()
-        .zip(witness_data)
-        .for_each(|(tx_in, witness)| {
-            tx_in.witness = witness;
-        });
+/// Sign every input of the given transaction with the given keypair and
+/// set its witness data. All of the inputs must be v1 inputs.
+pub fn set_witness_data(unsigned: &mut UnsignedTransaction, keypair: Keypair) {
+    set_witness_data_for_key_sets(unsigned, &keypair, &BTreeMap::new());
 }
 
 /// Sign every input of the given transaction and set its witness data.
 ///
-/// v1 inputs are signed by `v1_keypair`, as in [`set_witness_data`]. v2
-/// inputs are signed through a [`SignatureCollector`] by the last
-/// threshold-many keys of their key set that are in `v2_keypairs`.
+/// v1 inputs are signed by `v1_keypair`, which stands in for the WSTS
+/// aggregate key. v2 inputs are signed through a [`SignatureCollector`] by
+/// the last threshold-many keys of their key set that are in
+/// `v2_keypairs`.
 ///
 /// # Notes
 ///

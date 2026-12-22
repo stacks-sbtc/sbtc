@@ -28,7 +28,19 @@ message StacksTransactionSignRequest {
     RotateKeys rotate_keys = 8;
     // Ssmart contract deployment
     SmartContract smart_contract = 9;
+    // An STX transfer from a previous signer principal
+    StxTransfer stx_transfer = 10;
   }
+}
+
+// An STX transfer from a previous signer principal to the current one.
+message StxTransfer {
+  // The previous signer principal sending the STX.
+  stacks.StacksAddress origin = 1;
+  // The current signer principal receiving the STX.
+  stacks.StacksAddress recipient = 2;
+  // The amount of microSTX to transfer.
+  uint64 amount = 3;
 }
 
 enum SmartContract {

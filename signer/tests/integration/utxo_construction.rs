@@ -27,9 +27,11 @@ use sbtc::deposits::DepositScriptInputs;
 use sbtc::deposits::DepositScriptInputsV2;
 use sbtc::deposits::ReclaimScriptInputs;
 use signer::DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX;
+use signer::bitcoin::op_return::OpReturnVersion;
 use signer::bitcoin::rpc::BitcoinCoreClient;
 use signer::bitcoin::utxo::DepositRequest;
 use signer::bitcoin::utxo::DepositSigningKey;
+use signer::bitcoin::utxo::InputSigners;
 use signer::bitcoin::utxo::SbtcRequests;
 use signer::bitcoin::utxo::SignerBtcState;
 use signer::bitcoin::utxo::SignerUtxo;
@@ -156,6 +158,7 @@ where
         outpoint: dep.outpoint,
         max_fee: dep.max_fee,
         signer_bitmap: BitArray::ZERO,
+        input_signers: InputSigners::unconstrained(),
         amount: dep.amount,
         deposit_script: dep.deposit_script.clone(),
         reclaim_script_hash: TaprootScriptHash::from(&dep.reclaim_script),
@@ -354,10 +357,12 @@ mod serial {
                 },
                 fee_rate: 10.0,
                 last_fees: None,
+                op_return_version: OpReturnVersion::V1,
                 magic_bytes: *b"T3",
             },
             accept_threshold: 4,
             num_signers: 7,
+            signer_utxo_signers: InputSigners::unconstrained(),
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
         };
@@ -419,10 +424,12 @@ mod serial {
                 },
                 fee_rate: FEE_RATE,
                 last_fees: None,
+                op_return_version: OpReturnVersion::V1,
                 magic_bytes: *b"T3",
             },
             accept_threshold: 4,
             num_signers: 7,
+            signer_utxo_signers: InputSigners::unconstrained(),
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
         };
@@ -564,10 +571,12 @@ mod serial {
                 },
                 fee_rate: FEE_RATE,
                 last_fees: None,
+                op_return_version: OpReturnVersion::V1,
                 magic_bytes: *b"T3",
             },
             accept_threshold: 4,
             num_signers: 7,
+            signer_utxo_signers: InputSigners::unconstrained(),
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
         };

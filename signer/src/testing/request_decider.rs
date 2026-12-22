@@ -414,7 +414,12 @@ where
         let chain_tip = chain_tip_ref.block_hash;
         let signer_public_key = signer_set.first().unwrap();
         let pending_deposits_count = db
-            .get_pending_deposit_requests(&chain_tip, self.context_window, signer_public_key)
+            .get_pending_deposit_requests(
+                &chain_tip,
+                self.context_window,
+                signer_public_key,
+                u16::MAX,
+            )
             .await
             .unwrap()
             .len();

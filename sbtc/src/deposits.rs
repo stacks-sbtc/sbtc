@@ -23,6 +23,7 @@ use bitcoin::taproot::NodeInfo;
 use bitcoin::taproot::TaprootSpendInfo;
 use clarity::codec::StacksMessageCodec as _;
 use clarity::types::chainstate::StacksAddress;
+use clarity::vm::representations::CONTRACT_MAX_NAME_LENGTH;
 use clarity::vm::types::PrincipalData;
 use clarity::vm::types::QualifiedContractIdentifier;
 use secp256k1::SECP256K1;
@@ -241,6 +242,7 @@ impl CreateDepositRequest {
     ///   ScriptPubKey.
     /// * That the Stacks network for the recipient address matches the one
     ///   given as input to this function.
+    /// * That a contract recipient's name is at most 40 bytes long.
     pub fn validate_tx(&self, tx: &Transaction, is_mainnet: bool) -> Result<DepositInfo, Error> {
         if tx.compute_txid() != self.outpoint.txid {
             // The expectation is that the transaction was fetched from the
@@ -287,6 +289,10 @@ impl CreateDepositRequest {
             return Err(Error::RecipientNetworkMismatch(deposit.recipient));
         }
 
+        if !has_supported_contract_name(&deposit.recipient) {
+            return Err(Error::RecipientContractNameTooLong(deposit.recipient));
+        }
+
         Ok(DepositInfo {
             max_fee: deposit.max_fee,
             deposit_script: deposit.deposit_script,
@@ -297,6 +303,16 @@ impl CreateDepositRequest {
             amount: tx_out.value.to_sat(),
             outpoint: self.outpoint,
         })
+    }
+}
+
+/// Return whether the recipient's contract name, if any, is at most 40 bytes.
+pub fn has_supported_contract_name(recipient: &PrincipalData) -> bool {
+    match recipient {
+        PrincipalData::Contract(contract) => {
+            contract.name.as_str().len() <= CONTRACT_MAX_NAME_LENGTH
+        }
+        PrincipalData::Standard(_) => true,
     }
 }
 
@@ -1629,6 +1645,39 @@ mod tests {
 
         assert!(request.validate_tx(&setup.tx, is_mainnet).is_ok());
         assert!(request.validate_tx(&setup.tx, !is_mainnet).is_err());
+    }
+
+    /// Check that we reject contract names longer than 40 bytes.
+    #[test_case(CONTRACT_MAX_NAME_LENGTH, true; "at the limit")]
+    #[test_case(CONTRACT_MAX_NAME_LENGTH + 1, false; "over the limit")]
+    #[test_case(128, false; "longest name before Stacks 4.1")]
+    fn tx_validation_contract_name_length(name_length: usize, is_valid: bool) {
+        let issuer = StacksAddress::burn_address(false);
+        let name = "a".repeat(name_length);
+        let recipient = PrincipalData::parse(&format!("{issuer}.{name}")).unwrap();
+
+        let mut setup: TxSetup = testing::deposits::tx_setup(150, 2500, &[35000]);
+        let deposit = setup.deposits.first_mut().unwrap();
+        deposit.recipient = recipient;
+        let reclaim_script = setup.reclaims.first().unwrap().reclaim_script();
+        setup.tx.output[0].script_pubkey =
+            to_script_pubkey(deposit.deposit_script(), reclaim_script.clone());
+
+        let request = CreateDepositRequest {
+            outpoint: OutPoint::new(setup.tx.compute_txid(), 0),
+            reclaim_script,
+            deposit_script: deposit.deposit_script(),
+            recipient: None,
+            max_fee: None,
+        };
+
+        let result = request.validate_tx(&setup.tx, false);
+        if is_valid {
+            assert!(result.is_ok());
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::RecipientContractNameTooLong(_)));
+        }
     }
 
     #[test]

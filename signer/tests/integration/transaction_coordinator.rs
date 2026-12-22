@@ -55,6 +55,7 @@ use secp256k1::SECP256K1;
 use signer::MAX_BITCOIN_FEE_RATE;
 use signer::MIN_BITCOIN_FEE_RATE;
 use signer::bitcoin::BitcoinInteract;
+use signer::bitcoin::op_return::OpReturnVersion;
 use signer::bitcoin::poller::BitcoinChainTipPoller;
 use signer::bitcoin::rpc::BitcoinCoreClient;
 use signer::bitcoin::utxo::BASE_WITHDRAWAL_TX_VSIZE;
@@ -62,6 +63,8 @@ use signer::bitcoin::utxo::BitcoinInputsOutputs as _;
 use signer::bitcoin::utxo::BitcoinSignerSet;
 use signer::bitcoin::utxo::DepositRequest;
 use signer::bitcoin::utxo::Fees;
+use signer::bitcoin::utxo::InputSigners;
+use signer::bitcoin::utxo::RequestRef;
 use signer::bitcoin::utxo::SOLO_DEPOSIT_TX_VSIZE;
 use signer::bitcoin::utxo::SignerUtxoKeySet;
 use signer::bitcoin::utxo::TxDeconstructor as _;
@@ -80,6 +83,7 @@ use signer::stacks::api::StacksInteract;
 use signer::stacks::wallet::SignerWallet;
 use signer::storage::model::BitcoinBlockHeight;
 use signer::storage::model::KeyRotationEvent;
+use signer::storage::model::KeySetVersion;
 use signer::storage::model::StacksBlockRef;
 use signer::storage::model::WithdrawalTxOutput;
 use signer::testing::btc::build_emily_request;
@@ -143,6 +147,7 @@ use signer::emily_client::EmilyClient;
 use signer::error::Error;
 use signer::keys;
 use signer::keys::PublicKey;
+use signer::keys::PublicKeyXOnly;
 use signer::keys::SignerScriptPubKey as _;
 use signer::network;
 use signer::network::in_memory::InMemoryNetwork;
@@ -4016,6 +4021,9 @@ async fn test_get_btc_state_with_no_available_sweep_transactions() {
     let db = testing::storage::new_test_database().await;
 
     let context = TestContext::builder()
+        .modify_settings(|settings| {
+            settings.signer.even_fees_block_height = Some(2_u64.into());
+        })
         .with_storage(db.clone())
         .with_mocked_clients()
         .build();
@@ -4148,21 +4156,27 @@ async fn test_get_btc_state_with_no_available_sweep_transactions() {
     );
     assert_eq!(btc_state.fee_rate, 1.3);
     assert_eq!(btc_state.last_fees, None);
+    assert_eq!(btc_state.op_return_version, OpReturnVersion::V1);
     assert_eq!(btc_state.magic_bytes, [b'T', b'3']);
 
     // Let's grab the state again, this time we expect fees from
     // "bitcoin-core" that are too high.
+    let chain_tip_at_activation = model::BitcoinBlockRef {
+        block_height: 2_u64.into(),
+        ..chain_tip
+    };
     let btc_state = coord
-        .get_btc_state(&chain_tip, &signer_set.output_key_set())
+        .get_btc_state(&chain_tip_at_activation, &signer_set.output_key_set())
         .await
         .unwrap();
 
     assert_eq!(btc_state.fee_rate, MAX_BITCOIN_FEE_RATE);
+    assert_eq!(btc_state.op_return_version, OpReturnVersion::V2);
 
     // Let's grab the state one last time, where this time we expect fees
     // from "bitcoin-core" that are too low.
     let btc_state = coord
-        .get_btc_state(&chain_tip, &signer_set.output_key_set())
+        .get_btc_state(&chain_tip_at_activation, &signer_set.output_key_set())
         .await
         .unwrap();
 
@@ -4448,6 +4462,7 @@ fn create_test_setup(
         client: bitcoin_client.clone(),
         signer_utxo_version: model::KeySetVersion::V1,
         signer_output_version: model::KeySetVersion::V1,
+        op_return_version: OpReturnVersion::V1,
     }
 }
 
@@ -5668,11 +5683,16 @@ async fn process_rejected_withdrawal(is_completed: bool, is_in_mempool: bool) {
 }
 
 /// Test that the coordinator doesn't try to sign a complete deposit stacks tx
-/// for a swept deposit if the smart contract consider the deposit confirmed.
-#[test_case(true; "deposit completed")]
-#[test_case(false; "deposit not completed")]
+/// for a swept deposit if the smart contract consider the deposit confirmed,
+/// or if the recipient's contract name is too long for Stacks 4.1.
+#[test_case(true, false; "deposit completed")]
+#[test_case(false, false; "deposit not completed")]
+#[test_case(false, true; "recipient contract name too long")]
 #[tokio::test]
-async fn coordinator_skip_onchain_completed_deposits(deposit_completed: bool) {
+async fn coordinator_skip_onchain_completed_deposits(
+    deposit_completed: bool,
+    long_contract_name: bool,
+) {
     let stack = TestContainersBuilder::start_bitcoin().await;
     let bitcoin = stack.bitcoin().await;
     let rpc = bitcoin.rpc();
@@ -5698,7 +5718,7 @@ async fn coordinator_skip_onchain_completed_deposits(deposit_completed: bool) {
         signer,
         keys: vec![signer_kp.public_key().into()],
         keypairs: vec![signer_kp],
-        signatures_required: 2,
+        signatures_required: 1,
     };
     let aggregate_key = signers.aggregate_key();
 
@@ -5750,6 +5770,11 @@ async fn coordinator_skip_onchain_completed_deposits(deposit_completed: bool) {
     setup.store_dkg_shares(&db).await;
     setup.store_donation(&db).await;
     setup.store_deposit_txs(&db).await;
+    if long_contract_name {
+        let issuer = StacksAddress::burn_address(false);
+        let recipient = format!("{issuer}.{}", "a".repeat(41));
+        setup.deposits[0].0.recipient = PrincipalData::parse(&recipient).unwrap();
+    }
     setup.store_deposit_request(&db).await;
     setup.store_deposit_decisions(&db).await;
     setup.store_sweep_tx(&db).await;
@@ -5817,7 +5842,7 @@ async fn coordinator_skip_onchain_completed_deposits(deposit_completed: bool) {
 
     let network_msg = tokio::time::timeout(signing_round_max_duration, fake_signer.receive()).await;
 
-    if deposit_completed {
+    if deposit_completed || long_contract_name {
         network_msg.expect_err("expected timeout, got something instead");
     } else {
         let network_msg = network_msg.expect("failed to get a msg").unwrap();
@@ -6420,6 +6445,7 @@ where
             outpoint: req.outpoint,
             max_fee,
             signer_bitmap: BitArray::ZERO,
+            input_signers: InputSigners::unconstrained(),
             amount: *amount,
             deposit_script: deposit_script.clone(),
             reclaim_script_hash: model::TaprootScriptHash::from(&reclaim_script),
@@ -6828,6 +6854,7 @@ async fn construct_and_sign_bitcoin_sbtc_transactions_fee_logic(
             // This test signs with a v1 signer set, and the chain tip
             // below has a random height.
             settings.signer.v2_signing_block_height = Some(u64::MAX.into());
+            settings.signer.even_fees_block_height = Some(u64::MAX.into());
         })
         .build();
 
@@ -7114,6 +7141,301 @@ async fn construct_and_sign_bitcoin_sbtc_transactions_fee_logic(
     } else {
         assert_eq!(expected_deposits.len() + expected_withdrawals.len(), 0);
     }
+
+    testing::storage::drop_db(db).await;
+}
+
+/// Check that the coordinator limits the votes against a transaction by
+/// the key set locking the signers' UTXO, rather than by the current
+/// signer set's threshold, when the two differ.
+///
+/// Both key sets have the same three signers. The deposits are locked by
+/// a 2-of-3 key set, so one vote against leaves each deposit with enough
+/// signers. Whether the deposit with a vote against gets swept depends on
+/// whether the signers' UTXO can tolerate that vote.
+#[test_case(3, false; "signers' UTXO needs every signer")]
+#[test_case(2, true; "signers' UTXO tolerates one vote against")]
+#[tokio::test]
+async fn pending_requests_use_the_signer_utxo_key_set(
+    utxo_signatures_required: u16,
+    expect_rejected_deposit_swept: bool,
+) {
+    let mut rng = get_rng();
+    let db = testing::storage::new_test_database().await;
+
+    let context = TestContext::builder()
+        .with_storage(db.clone())
+        .with_mocked_clients()
+        .build();
+    context
+        .with_bitcoin_client(|client| {
+            client
+                .expect_estimate_fee_rate()
+                .returning(|_| Box::pin(std::future::ready(Ok(10.0))));
+        })
+        .await;
+    context
+        .state()
+        .update_current_limits(SbtcLimits::unlimited());
+
+    let signer_keys = testing::wsts::generate_signer_set_public_keys(&mut rng, 3);
+    let signer_set: BTreeSet<PublicKey> = signer_keys.iter().copied().collect();
+    let current_key_set =
+        sbtc::SignerKeySet::derive(signer_keys.iter().copied().map(Into::into), 2).unwrap();
+    let current_signer_set = BitcoinSignerSet::V2 {
+        signer_public_keys: signer_set.clone(),
+        key_set: current_key_set,
+    };
+
+    // The signers' UTXO is locked by an older v2 key set of the same
+    // signers, which only differs in its threshold.
+    let utxo_key_set = model::SignerKeySet::from(
+        sbtc::SignerKeySet::derive(
+            signer_keys.iter().copied().map(Into::into),
+            utxo_signatures_required,
+        )
+        .unwrap(),
+    );
+    // The deposits are locked by a 2-of-3 v1 key set.
+    let aggregate_key = PublicKey::combine_keys(&signer_keys).unwrap();
+    let deposit_key_set = model::SignerKeySet {
+        key_set_id: PublicKeyXOnly::from(aggregate_key).into(),
+        version: KeySetVersion::V1,
+        script_pubkey: aggregate_key.signers_script_pubkey().into(),
+        public_keys: signer_keys
+            .iter()
+            .map(|key| KeySetVersion::V1.member_key(key))
+            .collect(),
+        signatures_required: 2,
+    };
+    db.write_signer_key_set(&utxo_key_set).await.unwrap();
+    db.write_signer_key_set(&deposit_key_set).await.unwrap();
+
+    let bitcoin_block: model::BitcoinBlock = Faker.fake_with_rng(&mut rng);
+    db.write_bitcoin_block(&bitcoin_block).await.unwrap();
+
+    let utxo_txid: model::BitcoinTxId = Faker.fake_with_rng(&mut rng);
+    db.write_bitcoin_transaction(&model::BitcoinTxRef {
+        block_hash: bitcoin_block.block_hash,
+        txid: utxo_txid,
+    })
+    .await
+    .unwrap();
+    db.write_tx_output(&model::TxOutput {
+        txid: utxo_txid,
+        output_index: 0,
+        script_pubkey: utxo_key_set.script_pubkey.clone(),
+        amount: 500_000_000,
+        output_type: model::TxOutputType::Donation,
+    })
+    .await
+    .unwrap();
+
+    // Every signer accepts the first deposit, while the first signer
+    // votes against the second one.
+    let mut deposit_outpoints = Vec::new();
+    for num_votes_against in [0, 1] {
+        let deposit_request = model::DepositRequest {
+            amount: 1_000_000,
+            max_fee: 100_000,
+            lock_time: 150,
+            key_set_id: deposit_key_set.key_set_id,
+            ..Faker.fake_with_rng(&mut rng)
+        };
+        db.write_deposit_request(&deposit_request).await.unwrap();
+        db.write_bitcoin_transaction(&model::BitcoinTxRef {
+            block_hash: bitcoin_block.block_hash,
+            txid: deposit_request.txid,
+        })
+        .await
+        .unwrap();
+
+        for (index, signer_public_key) in signer_set.iter().enumerate() {
+            let decision = model::DepositSigner {
+                txid: deposit_request.txid,
+                output_index: deposit_request.output_index,
+                signer_pub_key: *signer_public_key,
+                can_accept: index >= num_votes_against,
+                can_sign: true,
+            };
+            db.write_deposit_signer_decision(&decision).await.unwrap();
+        }
+        deposit_outpoints.push(deposit_request.outpoint());
+    }
+
+    let network = InMemoryNetwork::new();
+    let coordinator = TxCoordinatorEventLoop {
+        context: context.clone(),
+        network: network.connect(),
+        private_key: context.config().signer.private_key,
+        context_window: 100,
+        signing_round_max_duration: Duration::from_millis(100),
+        bitcoin_presign_request_max_duration: Duration::from_millis(100),
+        dkg_max_duration: Duration::from_secs(10),
+        is_epoch3: true,
+    };
+
+    let bitcoin_chain_tip = model::BitcoinBlockRef::from(bitcoin_block);
+    let stacks_chain_tip: model::StacksBlockHash = Faker.fake_with_rng(&mut rng);
+    let requests = coordinator
+        .get_pending_requests(&bitcoin_chain_tip, &stacks_chain_tip, &current_signer_set)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Both deposits pass the storage layer's filtering, so any difference
+    // comes from packaging.
+    assert_eq!(requests.deposits.len(), 2);
+
+    // Bit `i` is set when the `i`-th signer in the sorted current signer
+    // set can sign for the signers' UTXO. All three current signers are
+    // in the UTXO's key set, so the low three bits are set.
+    let expected_utxo_signers = InputSigners {
+        signer_bitmap: BitArray::new(0b111u128.to_le_bytes()),
+        signatures_required: utxo_signatures_required,
+    };
+    assert_eq!(requests.signer_utxo_signers, expected_utxo_signers);
+
+    let transactions = requests.construct_transactions().unwrap();
+    let swept_deposits: HashSet<_> = transactions
+        .iter()
+        .flat_map(|tx| tx.requests.iter().filter_map(RequestRef::as_deposit))
+        .map(|deposit| deposit.outpoint)
+        .collect();
+
+    let expected_swept_deposits: HashSet<_> = deposit_outpoints
+        .into_iter()
+        .take(if expect_rejected_deposit_swept { 2 } else { 1 })
+        .collect();
+    assert_eq!(swept_deposits, expected_swept_deposits);
+
+    testing::storage::drop_db(db).await;
+}
+
+/// Check that the coordinator skips stored deposits to contract names
+/// longer than 40 bytes.
+#[tokio::test]
+async fn pending_requests_skip_deposits_to_long_contract_names() {
+    let mut rng = get_rng();
+    let db = testing::storage::new_test_database().await;
+
+    let context = TestContext::builder()
+        .with_storage(db.clone())
+        .with_mocked_clients()
+        .build();
+    context
+        .with_bitcoin_client(|client| {
+            client
+                .expect_estimate_fee_rate()
+                .returning(|_| Box::pin(std::future::ready(Ok(10.0))));
+        })
+        .await;
+    context
+        .state()
+        .update_current_limits(SbtcLimits::unlimited());
+
+    let signer_keys = testing::wsts::generate_signer_set_public_keys(&mut rng, 3);
+    let signer_set: BTreeSet<PublicKey> = signer_keys.iter().copied().collect();
+    let key_set =
+        sbtc::SignerKeySet::derive(signer_keys.iter().copied().map(Into::into), 2).unwrap();
+    let model_key_set = model::SignerKeySet::from(key_set.clone());
+    db.write_signer_key_set(&model_key_set).await.unwrap();
+    let current_signer_set = BitcoinSignerSet::V2 {
+        signer_public_keys: signer_set.clone(),
+        key_set,
+    };
+    // A v1 key set, since v2 deposits need a real deposit script.
+    let aggregate_key = PublicKey::combine_keys(&signer_keys).unwrap();
+    let deposit_key_set = model::SignerKeySet {
+        key_set_id: PublicKeyXOnly::from(aggregate_key).into(),
+        version: KeySetVersion::V1,
+        script_pubkey: aggregate_key.signers_script_pubkey().into(),
+        public_keys: signer_keys
+            .iter()
+            .map(|key| KeySetVersion::V1.member_key(key))
+            .collect(),
+        signatures_required: 2,
+    };
+    db.write_signer_key_set(&deposit_key_set).await.unwrap();
+
+    let bitcoin_block: model::BitcoinBlock = Faker.fake_with_rng(&mut rng);
+    db.write_bitcoin_block(&bitcoin_block).await.unwrap();
+
+    let utxo_txid: model::BitcoinTxId = Faker.fake_with_rng(&mut rng);
+    db.write_bitcoin_transaction(&model::BitcoinTxRef {
+        block_hash: bitcoin_block.block_hash,
+        txid: utxo_txid,
+    })
+    .await
+    .unwrap();
+    db.write_tx_output(&model::TxOutput {
+        txid: utxo_txid,
+        output_index: 0,
+        script_pubkey: model_key_set.script_pubkey.clone(),
+        amount: 500_000_000,
+        output_type: model::TxOutputType::Donation,
+    })
+    .await
+    .unwrap();
+
+    // Every signer accepts both deposits, which only differ in the
+    // length of their recipient's contract name.
+    let issuer = StacksAddress::burn_address(false);
+    let mut deposit_outpoints = Vec::new();
+    for name_length in [40, 41] {
+        let name = "a".repeat(name_length);
+        let recipient = PrincipalData::parse(&format!("{issuer}.{name}")).unwrap();
+        let deposit_request = model::DepositRequest {
+            amount: 1_000_000,
+            max_fee: 100_000,
+            lock_time: 150,
+            key_set_id: deposit_key_set.key_set_id,
+            recipient: recipient.into(),
+            ..Faker.fake_with_rng(&mut rng)
+        };
+        db.write_deposit_request(&deposit_request).await.unwrap();
+        db.write_bitcoin_transaction(&model::BitcoinTxRef {
+            block_hash: bitcoin_block.block_hash,
+            txid: deposit_request.txid,
+        })
+        .await
+        .unwrap();
+
+        for signer_public_key in signer_set.iter() {
+            let decision = model::DepositSigner {
+                txid: deposit_request.txid,
+                output_index: deposit_request.output_index,
+                signer_pub_key: *signer_public_key,
+                can_accept: true,
+                can_sign: true,
+            };
+            db.write_deposit_signer_decision(&decision).await.unwrap();
+        }
+        deposit_outpoints.push(deposit_request.outpoint());
+    }
+
+    let network = InMemoryNetwork::new();
+    let coordinator = TxCoordinatorEventLoop {
+        context: context.clone(),
+        network: network.connect(),
+        private_key: context.config().signer.private_key,
+        context_window: 100,
+        signing_round_max_duration: Duration::from_millis(100),
+        bitcoin_presign_request_max_duration: Duration::from_millis(100),
+        dkg_max_duration: Duration::from_secs(10),
+        is_epoch3: true,
+    };
+
+    let bitcoin_chain_tip = model::BitcoinBlockRef::from(bitcoin_block);
+    let stacks_chain_tip: model::StacksBlockHash = Faker.fake_with_rng(&mut rng);
+    let requests = coordinator
+        .get_pending_requests(&bitcoin_chain_tip, &stacks_chain_tip, &current_signer_set)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let outpoints: Vec<_> = requests.deposits.iter().map(|req| req.outpoint).collect();
+    assert_eq!(outpoints, deposit_outpoints[..1]);
 
     testing::storage::drop_db(db).await;
 }

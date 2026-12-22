@@ -10,6 +10,8 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use blockstack_lib::types::chainstate::StacksAddress;
+
 use crate::bitcoin::utxo::BitcoinSignerSet;
 use crate::bitcoin::utxo::UnsignedMockTransaction;
 use crate::bitcoin::validation::BitcoinTxContext;
@@ -205,6 +207,17 @@ where
     })
 }
 
+/// The wallet that sends the given Stacks transaction.
+async fn stacks_signing_wallet<C>(context: &C, tx: &StacksTx) -> Result<SignerWallet, Error>
+where
+    C: Context,
+{
+    match tx {
+        StacksTx::StxTransfer(transfer) => transfer.load_origin_wallet(context).await,
+        _ => SignerWallet::load(context).await,
+    }
+}
+
 /// An enum identifying requests for which we can sign for on stacks only once
 /// per tenure.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -218,6 +231,8 @@ pub enum StacksSignRequestId {
     RotateKeys(RegistryKey),
     /// A new contract deployment
     SmartContract(SmartContract),
+    /// An STX transfer from a previous signer principal
+    StxTransfer(StacksAddress),
 }
 
 impl StacksSignRequestId {
@@ -236,6 +251,9 @@ impl StacksSignRequestId {
                 StacksSignRequestId::RotateKeys(contract.aggregate_key)
             }
             StacksTx::SmartContract(contract) => StacksSignRequestId::SmartContract(*contract),
+            StacksTx::StxTransfer(transfer) => {
+                StacksSignRequestId::StxTransfer(transfer.origin.clone())
+            }
         }
     }
 }
@@ -253,6 +271,7 @@ impl std::fmt::Display for StacksSignRequestId {
             StacksSignRequestId::SmartContract(smart_contract) => {
                 write!(f, "SmartContract({smart_contract})")
             }
+            StacksSignRequestId::StxTransfer(origin) => write!(f, "StxTransfer({origin})"),
         }
     }
 }
@@ -268,6 +287,7 @@ fn run_loop_message_filter(signal: &SignerSignal) -> bool {
                 | message::Payload::StacksTransactionSignature(_)
                 | message::Payload::BitcoinPreSignAck(_)
                 | message::Payload::BitcoinSignatureResponse(_)
+                | message::Payload::RotationReadiness(_)
         ),
         SignerSignal::Command(SignerCommand::Shutdown)
         | SignerSignal::Event(SignerEvent::TxCoordinator(TxCoordinatorEvent::MessageGenerated(
@@ -605,7 +625,7 @@ where
 
         // We need to set the nonce in order to get the exact transaction
         // that we need to sign.
-        let wallet = SignerWallet::load(&self.context).await?;
+        let wallet = stacks_signing_wallet(&self.context, &request.contract_tx).await?;
         wallet.set_nonce(request.nonce);
 
         let multi_sig = MultisigTx::new_tx(&request.contract_tx, &wallet, request.tx_fee);
@@ -731,6 +751,7 @@ where
             StacksTx::SmartContract(smart_contract) => {
                 smart_contract.validate(ctx, &req_ctx).await?
             }
+            StacksTx::StxTransfer(transfer) => transfer.validate(ctx, request.tx_fee).await?,
         };
 
         tracing::info!("stacks validation finished successfully");
@@ -1894,6 +1915,7 @@ mod tests {
     use crate::bitcoin::utxo::SignerUtxoKeySet;
 
     use bitcoin::Txid;
+    use blockstack_lib::clarity::vm::types::PrincipalData;
     use fake::{Fake as _, Faker};
     use network::InMemoryNetwork;
     use secp256k1::Keypair;
@@ -1904,6 +1926,7 @@ mod tests {
     use crate::keys::{PublicKey, PublicKeyXOnly};
     use crate::stacks::api::MockStacksInteract;
     use crate::stacks::api::SignerSetInfo;
+    use crate::stacks::contracts::StxTransferV1;
     use crate::storage::memory::SharedStore;
     use crate::storage::model;
     use crate::testing::context::*;
@@ -2753,5 +2776,60 @@ mod tests {
             // Verify consistency: is_coordinator should match sender_is_coordinator
             assert_eq!(is_coordinator_result, report.sender_is_coordinator);
         }
+    }
+
+    #[tokio::test]
+    async fn stacks_signing_wallet_uses_the_origin_for_stx_transfers() {
+        let mut rng = get_rng();
+        let ctx = TestContext::builder()
+            .with_in_memory_storage()
+            .with_mocked_clients()
+            .build();
+        let network = ctx.config().signer.network;
+        let mut random_keys = |count| -> BTreeSet<PublicKey> {
+            std::iter::repeat_with(|| Faker.fake_with_rng(&mut rng))
+                .take(count)
+                .collect()
+        };
+
+        ctx.state().update_registry_signer_set_info(SignerSetInfo {
+            aggregate_key: Faker.fake_with_rng(&mut get_rng()),
+            signer_set: random_keys(3),
+            signatures_required: 2,
+        });
+        let current = SignerWallet::load(&ctx).await.unwrap();
+
+        let origin_signer_set = random_keys(3);
+        let origin = SignerWallet::new(&origin_signer_set, 2, network, 0).unwrap();
+        let rotation = model::KeyRotationEvent {
+            address: PrincipalData::from(origin.address().clone()).into(),
+            signer_set: origin_signer_set.into_iter().collect(),
+            signatures_required: 2,
+            ..Faker.fake_with_rng(&mut get_rng())
+        };
+        ctx.get_storage_mut()
+            .write_rotate_keys_transaction(&rotation)
+            .await
+            .unwrap();
+        let transfer = StxTransferV1 {
+            origin: origin.address().clone(),
+            recipient: current.address().clone(),
+            amount: 1_000,
+        };
+
+        let request = StacksTx::from(transfer.clone());
+        let wallet = stacks_signing_wallet(&ctx, &request).await.unwrap();
+        assert_eq!(wallet.address(), origin.address());
+
+        // The signer rebuilds the coordinator's transaction exactly.
+        origin.set_nonce(7);
+        wallet.set_nonce(7);
+        let coordinator_tx = MultisigTx::new_tx(&transfer, &origin, 100_000);
+        let signer_tx = MultisigTx::new_tx(&request, &wallet, 100_000);
+        assert_eq!(coordinator_tx.tx().txid(), signer_tx.tx().txid());
+
+        let deploy = StacksTx::SmartContract(SmartContract::SbtcRegistry);
+        let wallet = stacks_signing_wallet(&ctx, &deploy).await.unwrap();
+        assert_eq!(wallet.address(), current.address());
     }
 }
