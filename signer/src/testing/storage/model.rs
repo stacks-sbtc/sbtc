@@ -10,7 +10,6 @@ use crate::bitcoin::utxo::BitcoinInputsOutputs;
 use crate::bitcoin::utxo::PrevoutRef;
 use crate::bitcoin::utxo::TxDeconstructor;
 use crate::keys::PublicKey;
-use crate::keys::PublicKeyXOnly;
 use crate::storage::DbWrite;
 use crate::storage::model;
 use crate::storage::model::BitcoinBlock;
@@ -131,6 +130,17 @@ impl TestData {
         }
 
         test_data
+    }
+
+    /// Lock all deposits in the test data with the given key set.
+    ///
+    /// Generated deposits are locked by random key sets, so they are
+    /// unknown to the signers until this is called and the key set is
+    /// stored.
+    pub fn set_deposit_key_set(&mut self, key_set: &model::SignerKeySet) {
+        for deposit in self.deposit_requests.iter_mut() {
+            deposit.key_set_id = key_set.key_set_id;
+        }
     }
 
     /// Generate a new bitcoin block with associated data on top of
@@ -409,13 +419,9 @@ impl DepositData {
         (0..num_deposit_requests).fold(Self::new(), |mut deposit_data, _| {
             let mut deposit_request: model::DepositRequest = fake::Faker.fake_with_rng(rng);
 
-            let aggregate_key = PublicKey::combine_keys(signer_keys)
-                .unwrap_or_else(|_| fake::Faker.fake_with_rng(rng));
-
             let mut raw_transaction: model::BitcoinTxRef = fake::Faker.fake_with_rng(rng);
             raw_transaction.block_hash = bitcoin_block.block_hash;
             deposit_request.txid = raw_transaction.txid;
-            deposit_request.key_set_id = PublicKeyXOnly::from(aggregate_key).into();
 
             let deposit_signers: Vec<_> = signer_keys
                 .iter()
@@ -610,7 +616,7 @@ mod tests {
             num_signers_per_request: 0,
             consecutive_blocks: true,
         };
-        let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, 7);
+        let signer_set = testing::signers::generate_signer_set_public_keys(&mut rng, 7);
 
         let test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
         test_data.write_to(&store).await;

@@ -11,6 +11,7 @@ pub mod dummy;
 pub mod message;
 pub mod network;
 pub mod request_decider;
+pub mod signers;
 pub mod stacks;
 pub mod storage;
 pub mod transaction_coordinator;

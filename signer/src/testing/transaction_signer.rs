@@ -149,7 +149,7 @@ where
     pub async fn assert_should_be_able_to_participate_in_dkg(self) {
         let mut rng = get_rng();
         let network = network::InMemoryNetwork::new();
-        let signer_info = testing::wsts::generate_signer_info(&mut rng, self.num_signers);
+        let signer_info = testing::signers::generate_signer_info(&mut rng, self.num_signers);
         let coordinator_signer_info = signer_info.first().unwrap().clone();
 
         // Create a new event-loop for each signer, based on the number of signers
@@ -251,7 +251,7 @@ where
 /// This function runs a DKG round for the given signers and stores the
 /// result in the provided stores for all signers.
 async fn run_dkg_and_store_results_for_signers<'s: 'r, 'r, S, Rng>(
-    signer_info: &[testing::wsts::SignerInfo],
+    signer_info: &[testing::signers::SignerInfo],
     chain_tip: &model::BitcoinBlockHash,
     threshold: u32,
     stores: impl IntoIterator<Item = S>,

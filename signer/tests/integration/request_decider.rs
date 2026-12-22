@@ -44,7 +44,7 @@ use crate::setup::backfill_bitcoin_blocks;
 #[allow(clippy::type_complexity)]
 fn test_environment(
     db: PgStore,
-    signing_threshold: u32,
+    signing_threshold: u16,
     num_signers: usize,
 ) -> TestEnvironment<
     TestContext<

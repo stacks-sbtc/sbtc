@@ -127,12 +127,12 @@ use signer::storage::model::StacksTxId;
 use signer::storage::model::WithdrawalRequest;
 use signer::storage::postgres::PgStore;
 use signer::testing::IterTestExt as _;
+use signer::testing::signers::SignerInfo;
 use signer::testing::stacks::DUMMY_SORTITION_INFO;
 use signer::testing::stacks::DUMMY_TENURE_INFO;
 use signer::testing::storage::DbReadTestExt as _;
 use signer::testing::storage::DbWriteTestExt as _;
 use signer::testing::transaction_coordinator::select_coordinator;
-use signer::testing::wsts::SignerInfo;
 use stacks_common::types::chainstate::BurnchainHeaderHash;
 use stacks_common::types::chainstate::ConsensusHash;
 use stacks_common::types::chainstate::SortitionId;
@@ -466,7 +466,7 @@ async fn process_complete_deposit() {
         .await;
 
     let network = network::in_memory::InMemoryNetwork::new();
-    let signer_info = testing::wsts::generate_signer_info(&mut rng, num_signers);
+    let signer_info = testing::signers::generate_signer_info(&mut rng, num_signers);
 
     let mut testing_signer_set =
         testing::wsts::SignerSet::new(&signer_info, signing_threshold, || network.connect());
@@ -5423,7 +5423,7 @@ async fn process_rejected_withdrawal(is_completed: bool, is_in_mempool: bool) {
     let context_window = 100;
 
     let network = network::in_memory::InMemoryNetwork::new();
-    let signer_info = testing::wsts::generate_signer_info(&mut rng, num_signers);
+    let signer_info = testing::signers::generate_signer_info(&mut rng, num_signers);
 
     let mut testing_signer_set =
         testing::wsts::SignerSet::new(&signer_info, signing_threshold, || network.connect());
@@ -6859,7 +6859,7 @@ async fn construct_and_sign_bitcoin_sbtc_transactions_fee_logic(
 ) {
     let mut rng = get_rng();
     let db = testing::storage::new_test_database().await;
-    let signer_info = testing::wsts::generate_signer_info(&mut rng, 1);
+    let signer_info = testing::signers::generate_signer_info(&mut rng, 1);
 
     let context = TestContext::builder()
         .with_storage(db.clone())
@@ -7202,7 +7202,7 @@ async fn pending_requests_use_the_signer_utxo_key_set(
         .state()
         .update_current_limits(SbtcLimits::unlimited());
 
-    let signer_keys = testing::wsts::generate_signer_set_public_keys(&mut rng, 3);
+    let signer_keys = testing::signers::generate_signer_set_public_keys(&mut rng, 3);
     let signer_set: BTreeSet<PublicKey> = signer_keys.iter().copied().collect();
     let current_key_set =
         sbtc::SignerKeySet::derive(signer_keys.iter().copied().map(Into::into), 2).unwrap();
@@ -7358,7 +7358,7 @@ async fn pending_requests_skip_deposits_to_long_contract_names() {
         .state()
         .update_current_limits(SbtcLimits::unlimited());
 
-    let signer_keys = testing::wsts::generate_signer_set_public_keys(&mut rng, 3);
+    let signer_keys = testing::signers::generate_signer_set_public_keys(&mut rng, 3);
     let signer_set: BTreeSet<PublicKey> = signer_keys.iter().copied().collect();
     let key_set =
         sbtc::SignerKeySet::derive(signer_keys.iter().copied().map(Into::into), 2).unwrap();

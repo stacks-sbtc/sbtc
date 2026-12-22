@@ -2,9 +2,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::get_rng;
@@ -17,19 +14,13 @@ use crate::bitcoin::utxo::BitcoinSignerSet;
 use crate::bitcoin::utxo::SignerUtxo;
 use crate::bitcoin::utxo::SignerUtxoKeySet;
 use crate::context::Context;
-use crate::context::RequestDeciderEvent;
 use crate::emily_client::MockEmilyInteract;
-use crate::error;
 use crate::keys;
 use crate::keys::PrivateKey;
 use crate::keys::PublicKey;
 use crate::keys::SignerScriptPubKey as _;
-use crate::network;
 use crate::network::in_memory2::SignerNetwork;
-use crate::stacks::api::AccountInfo;
 use crate::stacks::api::MockStacksInteract;
-use crate::stacks::api::SignerSetInfo;
-use crate::stacks::api::SubmitTxResponse;
 use crate::stacks::contracts::AcceptWithdrawalV1;
 use crate::stacks::contracts::AsContractCall as _;
 use crate::stacks::contracts::ContractCall;
@@ -40,14 +31,15 @@ use crate::storage::DbWrite;
 use crate::storage::Transactable;
 use crate::storage::model;
 use crate::storage::model::StacksBlock;
-use crate::storage::model::StacksTxId;
 use crate::storage::model::ToLittleEndianOrder as _;
 use crate::testing;
+use crate::testing::signers::SignerInfo;
+use crate::testing::signers::generate_signer_info;
+use crate::testing::signers::signer_keys;
+use crate::testing::signers::v2_key_set;
 use crate::testing::storage::DbReadTestExt as _;
 use crate::testing::storage::model::TestBitcoinTxInfo;
 use crate::testing::storage::model::TestData;
-use crate::testing::wsts::SignerSet;
-use crate::transaction_coordinator;
 use crate::transaction_coordinator::TxCoordinatorEventLoop;
 use crate::transaction_coordinator::coordinator_public_key;
 use bitcoin::hashes::Hash as _;
@@ -55,13 +47,12 @@ use bitcoin::hashes::Hash as _;
 use bitcoin::Amount;
 use blockstack_lib::chainstate::stacks::TransactionContractCall;
 use blockstack_lib::chainstate::stacks::TransactionPayload;
-use blockstack_lib::net::api::getcontractsrc::ContractSrcResponse;
 use clarity::vm::Value;
 use clarity::vm::types::BuffData;
 use clarity::vm::types::SequenceData;
 use fake::Fake as _;
-use fake::Faker;
 use rand::seq::IteratorRandom as _;
+use sbtc::SignerKeySet;
 
 use super::context::TestContext;
 use super::context::WrappedMock;
@@ -78,7 +69,7 @@ const EMPTY_BITCOIN_TX: bitcoin::Transaction = bitcoin::Transaction {
 /// of `SignerInfo`.
 pub fn select_coordinator(
     bitcoin_chain_tip: &model::BitcoinBlockHash,
-    signer_info: &[testing::wsts::SignerInfo],
+    signer_info: &[testing::signers::SignerInfo],
 ) -> keys::PrivateKey {
     // Ensure signer_info is not empty and grab the first one.
     let first_signer_info = signer_info.first().expect("signer_info cannot be empty");
@@ -98,64 +89,6 @@ pub fn select_coordinator(
         .find(|info| PublicKey::from_private_key(&info.signer_private_key) == coordinator_pub_key)
         .expect("couldn't find coordinator from public key")
         .signer_private_key
-}
-
-struct TxCoordinatorEventLoopHarness<C> {
-    event_loop: EventLoop<C>,
-    context: C,
-    is_started: Arc<AtomicBool>,
-}
-
-impl<C> TxCoordinatorEventLoopHarness<C>
-where
-    C: Context + 'static,
-{
-    fn create(
-        context: C,
-        network: network::in_memory::MpmcBroadcaster,
-        context_window: u16,
-        private_key: PrivateKey,
-    ) -> Self {
-        Self {
-            event_loop: transaction_coordinator::TxCoordinatorEventLoop {
-                context: context.clone(),
-                network,
-                private_key,
-                context_window,
-                signing_round_max_duration: Duration::from_secs(10),
-                bitcoin_presign_request_max_duration: Duration::from_secs(10),
-                dkg_max_duration: Duration::from_secs(10),
-                is_epoch3: true,
-            },
-            context,
-            is_started: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    pub async fn start(self) -> RunningEventLoopHandle<C> {
-        let is_started = self.is_started.clone();
-        let join_handle = tokio::spawn(async move {
-            is_started.store(true, Ordering::SeqCst);
-            self.event_loop.run().await
-        });
-
-        while !self.is_started.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        RunningEventLoopHandle {
-            context: self.context.clone(),
-            join_handle,
-        }
-    }
-}
-
-type EventLoop<C> =
-    transaction_coordinator::TxCoordinatorEventLoop<C, network::in_memory::MpmcBroadcaster>;
-
-struct RunningEventLoopHandle<C> {
-    context: C,
-    join_handle: tokio::task::JoinHandle<Result<(), error::Error>>,
 }
 
 /// Test environment.
@@ -189,28 +122,23 @@ where
         // Setup network and signer info
 
         let mut rng = get_rng();
-        let network = network::InMemoryNetwork::new();
         let context = self.context.clone();
         let storage = context.get_storage();
-        let signer_info = testing::wsts::generate_signer_info(&mut rng, self.num_signers as usize);
-        let mut testing_signer_set =
-            testing::wsts::SignerSet::new(&signer_info, self.signing_threshold as u32, || {
-                network.connect()
-            });
-        let (aggregate_key, bitcoin_chain_tip, mut test_data) = self
-            .prepare_database_and_run_dkg(&mut rng, &mut testing_signer_set)
-            .await;
+        let (signer_info, key_set, bitcoin_chain_tip, mut test_data) =
+            self.prepare_database(&mut rng).await;
+        let signer_keys = signer_keys(&signer_info);
+        let script_pubkey = key_set.script_pubkey();
         let original_test_data = test_data.clone();
 
         // Add signer utxo to storage
         let tx_1 = bitcoin::Transaction {
             output: vec![bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(1_337_000_000_000),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
+                script_pubkey: script_pubkey.clone(),
             }],
             ..EMPTY_BITCOIN_TX
         };
-        let signer_script_pubkeys = HashSet::from([aggregate_key.signers_script_pubkey()]);
+        let signer_script_pubkeys = HashSet::from([script_pubkey.clone()]);
         let tx_info = TestBitcoinTxInfo {
             tx: tx_1.clone(),
             prevouts: Vec::new(),
@@ -280,14 +208,9 @@ where
             is_epoch3: true,
         };
 
-        let signer_public_keys = &signer_info
-            .last()
-            .expect("Empty signer set!")
-            .signer_public_keys;
-        let bitcoin_signer_set = BitcoinSignerSet::V1 {
-            aggregate_key,
-            signer_public_keys: signer_public_keys.clone(),
-            signatures_required: context.config().signer.bootstrap_signatures_required,
+        let bitcoin_signer_set = BitcoinSignerSet::V2 {
+            signer_public_keys: signer_keys.into_iter().collect(),
+            key_set,
         };
 
         // Get the chain tips from storage.
@@ -364,358 +287,6 @@ where
                     .any(|w| w.request_id == withdrawal.request_id && w.txid == withdrawal.txid)
             );
         }
-    }
-
-    /// Assert that a coordinator should be able to coordinate a signing round
-    pub async fn assert_should_be_able_to_coordinate_signing_rounds(
-        mut self,
-        delay_to_process_new_blocks: Duration,
-    ) {
-        let mut rng = get_rng();
-        let network = network::InMemoryNetwork::new();
-        let signer_info = testing::wsts::generate_signer_info(&mut rng, self.num_signers as usize);
-
-        let mut testing_signer_set =
-            testing::wsts::SignerSet::new(&signer_info, self.signing_threshold as u32, || {
-                network.connect()
-            });
-
-        let (aggregate_key, bitcoin_chain_tip, mut test_data) = self
-            .prepare_database_and_run_dkg(&mut rng, &mut testing_signer_set)
-            .await;
-
-        let original_test_data = test_data.clone();
-
-        let tx_1 = bitcoin::Transaction {
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(1_337_000_000_000),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
-            }],
-            input: vec![TestBitcoinTxInfo::random_prevout(&mut rng)],
-            ..EMPTY_BITCOIN_TX
-        };
-        let signer_script_pubkeys = HashSet::from([aggregate_key.signers_script_pubkey()]);
-        let tx_info = TestBitcoinTxInfo {
-            tx: tx_1.clone(),
-            prevouts: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(1000),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
-            }],
-        };
-        test_data.push_bitcoin_txs(&bitcoin_chain_tip, vec![tx_info], &signer_script_pubkeys);
-
-        test_data.remove(original_test_data);
-        self.write_test_data(&test_data).await;
-
-        self.context
-            .with_bitcoin_client(|client| {
-                client
-                    .expect_estimate_fee_rate()
-                    .times(1)
-                    .returning(|_| Box::pin(async { Ok(1.3) }));
-            })
-            .await;
-
-        self.context
-            .with_emily_client(|client| {
-                client.expect_accept_deposits().times(1..).returning(|_| {
-                    Box::pin(async {
-                        Ok(emily_client::models::UpdateDepositsResponse { deposits: vec![] })
-                    })
-                });
-            })
-            .await;
-
-        self.context
-            .with_stacks_client(|client| {
-                client
-                    .expect_get_current_signer_set_info()
-                    .returning(move |_| {
-                        Box::pin(std::future::ready(Ok(Some(SignerSetInfo {
-                            aggregate_key: aggregate_key.into(),
-                            ..fake::Faker.fake_with_rng(&mut rng)
-                        }))))
-                    });
-            })
-            .await;
-
-        // Create a channel to log all transactions broadcasted by the coordinator.
-        // The receiver is created by this method but not used as it is held as a
-        // handle to ensure that the channel is alive until the end of the test.
-        // This is because the coordinator will produce multiple transactions after
-        // the first, and it will panic trying to send to the channel if it is closed
-        // (even though we don't use those transactions).
-        let (broadcasted_transaction_tx, _broadcasted_transaction_rx) =
-            tokio::sync::broadcast::channel(1);
-
-        // This task logs all transactions broadcasted by the coordinator.
-        let mut wait_for_transaction_rx = broadcasted_transaction_tx.subscribe();
-        let wait_for_transaction_task =
-            tokio::spawn(async move { wait_for_transaction_rx.recv().await });
-
-        // Setup the bitcoin client mock to broadcast the transaction to our
-        // channel.
-        self.context
-            .with_bitcoin_client(|client| {
-                client
-                    .expect_broadcast_transaction()
-                    .times(1..)
-                    .returning(move |tx| {
-                        let tx = tx.clone();
-                        let broadcasted_transaction_tx = broadcasted_transaction_tx.clone();
-                        Box::pin(async move {
-                            broadcasted_transaction_tx
-                                .send(tx)
-                                .expect("Failed to send result");
-                            Ok(())
-                        })
-                    });
-            })
-            .await;
-
-        // Get the private key of the coordinator of the signer set.
-        let private_key = select_coordinator(&bitcoin_chain_tip.block_hash, &signer_info);
-
-        // Bootstrap the tx coordinator within an event loop harness.
-        self.context.state().set_sbtc_contracts_deployed();
-        let event_loop_harness = TxCoordinatorEventLoopHarness::create(
-            self.context.clone(),
-            network.connect(),
-            self.context_window,
-            private_key,
-        );
-
-        // Start the tx coordinator run loop.
-        let handle = event_loop_harness.start().await;
-
-        // Start the in-memory signer set.
-        let _signers_handle = tokio::spawn(async move {
-            testing_signer_set
-                .participate_in_signing_rounds_forever()
-                .await
-        });
-
-        // Signal `RequestDeciderEvent::NewRequestsHandled` to trigger the coordinator.
-        handle
-            .context
-            .signal(RequestDeciderEvent::NewRequestsHandled(bitcoin_chain_tip).into())
-            .expect("failed to signal");
-
-        // Await the `wait_for_tx_task` to receive the first transaction broadcasted.
-        let broadcasted_tx = tokio::time::timeout(
-            delay_to_process_new_blocks + Duration::from_secs(10),
-            wait_for_transaction_task,
-        )
-        .await
-        .unwrap()
-        .expect("failed to receive message")
-        .expect("no message received");
-
-        // Extract the first script pubkey from the broadcasted transaction.
-        let first_script_pubkey = broadcasted_tx
-            .tx_out(0)
-            .expect("missing tx output")
-            .script_pubkey
-            .clone();
-
-        // Stop the event loop
-        handle.join_handle.abort();
-
-        // Perform assertions
-        assert_eq!(first_script_pubkey, aggregate_key.signers_script_pubkey());
-    }
-
-    /// Assert that a coordinator should be able to skip the deployment the sbtc contracts
-    /// if they are already deployed.
-    pub async fn assert_skips_deploy_sbtc_contracts(mut self) {
-        let mut rng = get_rng();
-        let network = network::InMemoryNetwork::new();
-        let signer_info = testing::wsts::generate_signer_info(&mut rng, self.num_signers as usize);
-
-        let mut testing_signer_set =
-            testing::wsts::SignerSet::new(&signer_info, self.signing_threshold as u32, || {
-                network.connect()
-            });
-
-        let (aggregate_key, bitcoin_chain_tip, mut test_data) = self
-            .prepare_database_and_run_dkg(&mut rng, &mut testing_signer_set)
-            .await;
-
-        let original_test_data = test_data.clone();
-
-        let tx_1 = bitcoin::Transaction {
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(1_337_000_000_000),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
-            }],
-            input: vec![TestBitcoinTxInfo::random_prevout(&mut rng)],
-            ..EMPTY_BITCOIN_TX
-        };
-        let signer_script_pubkeys = HashSet::from([aggregate_key.signers_script_pubkey()]);
-        let tx_info = TestBitcoinTxInfo {
-            tx: tx_1.clone(),
-            prevouts: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(1000),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
-            }],
-        };
-        test_data.push_bitcoin_txs(&bitcoin_chain_tip, vec![tx_info], &signer_script_pubkeys);
-
-        test_data.remove(original_test_data);
-        self.write_test_data(&test_data).await;
-
-        self.context
-            .with_bitcoin_client(|client| {
-                client
-                    .expect_estimate_fee_rate()
-                    .times(1)
-                    .returning(|_| Box::pin(async { Ok(1.3) }));
-            })
-            .await;
-
-        self.context
-            .with_emily_client(|client| {
-                client.expect_accept_deposits().times(1..).returning(|_| {
-                    Box::pin(async {
-                        Ok(emily_client::models::UpdateDepositsResponse { deposits: vec![] })
-                    })
-                });
-            })
-            .await;
-
-        self.context
-            .with_stacks_client(|client| {
-                client
-                    .expect_get_current_signer_set_info()
-                    .returning(move |_| {
-                        Box::pin(std::future::ready(Ok(Some(SignerSetInfo {
-                            aggregate_key: aggregate_key.into(),
-                            ..fake::Faker.fake_with_rng(&mut rng)
-                        }))))
-                    });
-            })
-            .await;
-
-        // Create a channel to log all transactions broadcasted by the coordinator.
-        // The receiver is created by this method but not used as it is held as a
-        // handle to ensure that the channel is alive until the end of the test.
-        // This is because the coordinator will produce multiple transactions after
-        // the first, and it will panic trying to send to the channel if it is closed
-        // (even though we don't use those transactions).
-        let (broadcasted_transaction_tx, _broadcasted_transaction_rx) =
-            tokio::sync::broadcast::channel(1);
-
-        // This task logs all transactions broadcasted by the coordinator.
-        let mut wait_for_transaction_rx = broadcasted_transaction_tx.subscribe();
-        let wait_for_transaction_task =
-            tokio::spawn(async move { wait_for_transaction_rx.recv().await });
-
-        // Setup the bitcoin client mock to broadcast the transaction to our
-        // channel.
-        self.context
-            .with_bitcoin_client(|client| {
-                client
-                    .expect_broadcast_transaction()
-                    .times(1..)
-                    .returning(move |tx| {
-                        let tx = tx.clone();
-                        let broadcasted_transaction_tx = broadcasted_transaction_tx.clone();
-                        Box::pin(async move {
-                            broadcasted_transaction_tx
-                                .send(tx)
-                                .expect("Failed to send result");
-                            Ok(())
-                        })
-                    });
-            })
-            .await;
-
-        self.context
-            .with_stacks_client(|client| {
-                // Each call to get the contract source will return a ContractSrcResponse
-                // meaning the contract is already deployed.
-                client
-                    .expect_get_contract_source()
-                    .times(5)
-                    .returning(|_, _| {
-                        Box::pin(async {
-                            Ok(ContractSrcResponse {
-                                source: "".to_string(),
-                                publish_height: 1,
-                                marf_proof: None,
-                            })
-                        })
-                    });
-
-                client
-                    .expect_estimate_fees()
-                    .times(5)
-                    .returning(|_, _, _| Box::pin(async { Ok(123000) }));
-
-                client.expect_get_account().times(5).returning(|_| {
-                    Box::pin(async {
-                        Ok(AccountInfo {
-                            balance: 1_000_000,
-                            locked: 0,
-                            unlock_height: 0u64.into(),
-                            nonce: 1,
-                        })
-                    })
-                });
-                client.expect_submit_tx().times(5).returning(|_| {
-                    Box::pin(async { Ok(SubmitTxResponse::Acceptance(Faker.fake::<StacksTxId>())) })
-                });
-            })
-            .await;
-
-        // Get the private key of the coordinator of the signer set.
-        let private_key = select_coordinator(&bitcoin_chain_tip.block_hash, &signer_info);
-
-        // Bootstrap the tx coordinator within an event loop harness.
-        // We don't `set_sbtc_contracts_deployed` to force the coordinator to deploy the contracts
-        let event_loop_harness = TxCoordinatorEventLoopHarness::create(
-            self.context.clone(),
-            network.connect(),
-            self.context_window,
-            private_key,
-        );
-
-        // Start the tx coordinator run loop.
-        let handle = event_loop_harness.start().await;
-
-        // Start the in-memory signer set.
-        let _signers_handle = tokio::spawn(async move {
-            testing_signer_set
-                .participate_in_signing_rounds_forever()
-                .await
-        });
-
-        // Signal `TxSignerEvent::NewRequestsHandled` to trigger the coordinator.
-        handle
-            .context
-            .signal(RequestDeciderEvent::NewRequestsHandled(bitcoin_chain_tip).into())
-            .expect("failed to signal");
-
-        // Await the `wait_for_tx_task` to receive the first transaction broadcasted.
-        let broadcasted_tx =
-            tokio::time::timeout(Duration::from_secs(10), wait_for_transaction_task)
-                .await
-                .unwrap()
-                .expect("failed to receive message")
-                .expect("no message received");
-
-        // Extract the first script pubkey from the broadcasted transaction.
-        let first_script_pubkey = broadcasted_tx
-            .tx_out(0)
-            .expect("missing tx output")
-            .script_pubkey
-            .clone();
-
-        // Stop the event loop
-        handle.join_handle.abort();
-
-        // Perform assertions
-        assert_eq!(first_script_pubkey, aggregate_key.signers_script_pubkey());
     }
 
     /// Assert we get a withdrawal accept tx
@@ -969,24 +540,17 @@ where
     /// Assert we get the correct UTXO in a simple case
     pub async fn assert_get_signer_utxo_simple(mut self) {
         let mut rng = get_rng();
-        let network = network::InMemoryNetwork::new();
-        let signer_info = testing::wsts::generate_signer_info(&mut rng, self.num_signers as usize);
-
-        let mut signer_set =
-            testing::wsts::SignerSet::new(&signer_info, self.signing_threshold as u32, || {
-                network.connect()
-            });
-
-        let (aggregate_key, bitcoin_chain_tip, mut test_data) = self
-            .prepare_database_and_run_dkg(&mut rng, &mut signer_set)
-            .await;
+        let (signer_info, key_set, bitcoin_chain_tip, mut test_data) =
+            self.prepare_database(&mut rng).await;
+        let signer_keys = signer_keys(&signer_info);
+        let script_pubkey = key_set.script_pubkey();
 
         let original_test_data = test_data.clone();
 
         let tx = bitcoin::Transaction {
             output: vec![bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(42),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
+                script_pubkey: script_pubkey.clone(),
             }],
             input: vec![TestBitcoinTxInfo::random_prevout(&mut rng)],
             ..EMPTY_BITCOIN_TX
@@ -994,17 +558,17 @@ where
 
         let (block, block_ref) = test_data.new_block(
             &mut rng,
-            &signer_set.signer_keys(),
+            &signer_keys,
             &self.test_model_parameters,
             Some(&bitcoin_chain_tip),
         );
 
-        let signer_script_pubkeys = HashSet::from([aggregate_key.signers_script_pubkey()]);
+        let signer_script_pubkeys = HashSet::from([script_pubkey.clone()]);
         let tx_info = TestBitcoinTxInfo {
             tx: tx.clone(),
             prevouts: vec![bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(1000),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
+                script_pubkey: script_pubkey.clone(),
             }],
         };
         test_data.push_bitcoin_txs(&block_ref, vec![tx_info], &signer_script_pubkeys);
@@ -1013,7 +577,7 @@ where
         let expected = SignerUtxo {
             outpoint: bitcoin::OutPoint::new(tx.compute_txid(), 0),
             amount: 42,
-            key_set: SignerUtxoKeySet::V1(bitcoin::XOnlyPublicKey::from(aggregate_key)),
+            key_set: SignerUtxoKeySet::V2(key_set.clone()),
         };
 
         test_data.remove(original_test_data);
@@ -1040,17 +604,10 @@ where
     /// Assert we get the correct UTXO in a fork
     pub async fn assert_get_signer_utxo_fork(mut self) {
         let mut rng = get_rng();
-        let network = network::InMemoryNetwork::new();
-        let signer_info = testing::wsts::generate_signer_info(&mut rng, self.num_signers as usize);
-
-        let mut signer_set =
-            testing::wsts::SignerSet::new(&signer_info, self.signing_threshold as u32, || {
-                network.connect()
-            });
-
-        let (aggregate_key, bitcoin_chain_tip, test_data) = self
-            .prepare_database_and_run_dkg(&mut rng, &mut signer_set)
-            .await;
+        let (signer_info, key_set, bitcoin_chain_tip, test_data) =
+            self.prepare_database(&mut rng).await;
+        let signer_keys = signer_keys(&signer_info);
+        let script_pubkey = key_set.script_pubkey();
 
         let original_test_data = test_data.clone();
 
@@ -1059,21 +616,21 @@ where
         let push_block = |parent| {
             let (block, block_ref) = test_data_rc.borrow_mut().new_block(
                 &mut *rng_rc.borrow_mut(),
-                &signer_set.signer_keys(),
+                &signer_keys,
                 &self.test_model_parameters,
                 Some(parent),
             );
             test_data_rc.borrow_mut().push(block);
             block_ref
         };
-        let signer_script_pubkeys = HashSet::from([aggregate_key.signers_script_pubkey()]);
+        let signer_script_pubkeys = HashSet::from([script_pubkey.clone()]);
         let push_utxo = |block_ref, sat_amt| {
             // These are sweep transactions, so they need inputs so that
             // they get labeled as such.
             let tx = bitcoin::Transaction {
                 output: vec![bitcoin::TxOut {
                     value: bitcoin::Amount::from_sat(sat_amt),
-                    script_pubkey: aggregate_key.signers_script_pubkey(),
+                    script_pubkey: script_pubkey.clone(),
                 }],
                 input: vec![TestBitcoinTxInfo::random_prevout(&mut *rng_rc.borrow_mut())],
                 ..EMPTY_BITCOIN_TX
@@ -1082,7 +639,7 @@ where
                 tx: tx.clone(),
                 prevouts: vec![bitcoin::TxOut {
                     value: bitcoin::Amount::from_sat(1000),
-                    script_pubkey: aggregate_key.signers_script_pubkey(),
+                    script_pubkey: script_pubkey.clone(),
                 }],
             };
             test_data_rc.borrow_mut().push_bitcoin_txs(
@@ -1138,7 +695,7 @@ where
             let expected = SignerUtxo {
                 outpoint: bitcoin::OutPoint::new(tx.compute_txid(), 0),
                 amount: amt,
-                key_set: SignerUtxoKeySet::V1(bitcoin::XOnlyPublicKey::from(aggregate_key)),
+                key_set: SignerUtxoKeySet::V2(key_set.clone()),
             };
             let signer_utxo = storage
                 .get_signer_utxo(&chain_tip.block_hash)
@@ -1161,24 +718,17 @@ where
     /// Assert we get the correct UTXO with a spending chain in a block
     pub async fn assert_get_signer_utxo_unspent(mut self) {
         let mut rng = get_rng();
-        let network = network::InMemoryNetwork::new();
-        let signer_info = testing::wsts::generate_signer_info(&mut rng, self.num_signers as usize);
-
-        let mut signer_set =
-            testing::wsts::SignerSet::new(&signer_info, self.signing_threshold as u32, || {
-                network.connect()
-            });
-
-        let (aggregate_key, bitcoin_chain_tip, mut test_data) = self
-            .prepare_database_and_run_dkg(&mut rng, &mut signer_set)
-            .await;
+        let (signer_info, key_set, bitcoin_chain_tip, mut test_data) =
+            self.prepare_database(&mut rng).await;
+        let signer_keys = signer_keys(&signer_info);
+        let script_pubkey = key_set.script_pubkey();
 
         let original_test_data = test_data.clone();
 
         let tx_1 = bitcoin::Transaction {
             output: vec![bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(1),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
+                script_pubkey: script_pubkey.clone(),
             }],
             input: vec![TestBitcoinTxInfo::random_prevout(&mut rng)],
             ..EMPTY_BITCOIN_TX
@@ -1186,7 +736,7 @@ where
         let tx_2 = bitcoin::Transaction {
             output: vec![bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(2),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
+                script_pubkey: script_pubkey.clone(),
             }],
             input: vec![TestBitcoinTxInfo::random_prevout(&mut rng)],
             ..EMPTY_BITCOIN_TX
@@ -1212,30 +762,30 @@ where
             ],
             output: vec![bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(3),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
+                script_pubkey: script_pubkey.clone(),
             }],
             ..EMPTY_BITCOIN_TX
         };
         let (block, block_ref) = test_data.new_block(
             &mut rng,
-            &signer_set.signer_keys(),
+            &signer_keys,
             &self.test_model_parameters,
             Some(&bitcoin_chain_tip),
         );
 
-        let signer_script_pubkeys = HashSet::from([aggregate_key.signers_script_pubkey()]);
+        let signer_script_pubkeys = HashSet::from([script_pubkey.clone()]);
         let tx_info_1 = TestBitcoinTxInfo {
             tx: tx_1.clone(),
             prevouts: vec![bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(1000),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
+                script_pubkey: script_pubkey.clone(),
             }],
         };
         let tx_info_2 = TestBitcoinTxInfo {
             tx: tx_2.clone(),
             prevouts: vec![bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(2000),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
+                script_pubkey: script_pubkey.clone(),
             }],
         };
         let tx_info_3 = TestBitcoinTxInfo {
@@ -1243,7 +793,7 @@ where
             prevouts: vec![
                 bitcoin::TxOut {
                     value: bitcoin::Amount::from_sat(3000),
-                    script_pubkey: aggregate_key.signers_script_pubkey(),
+                    script_pubkey: script_pubkey.clone(),
                 },
                 bitcoin::TxOut {
                     value: bitcoin::Amount::from_sat(4000),
@@ -1262,7 +812,7 @@ where
         let expected = SignerUtxo {
             outpoint: bitcoin::OutPoint::new(tx_3.compute_txid(), 0),
             amount: 3,
-            key_set: SignerUtxoKeySet::V1(bitcoin::XOnlyPublicKey::from(aggregate_key)),
+            key_set: SignerUtxoKeySet::V2(key_set.clone()),
         };
 
         test_data.remove(original_test_data);
@@ -1289,17 +839,10 @@ where
     /// Assert we get the correct UTXO in case of donations
     pub async fn assert_get_signer_utxo_donations(mut self) {
         let mut rng = get_rng();
-        let network = network::InMemoryNetwork::new();
-        let signer_info = testing::wsts::generate_signer_info(&mut rng, self.num_signers as usize);
-
-        let mut signer_set =
-            testing::wsts::SignerSet::new(&signer_info, self.signing_threshold as u32, || {
-                network.connect()
-            });
-
-        let (aggregate_key, bitcoin_chain_tip, mut test_data) = self
-            .prepare_database_and_run_dkg(&mut rng, &mut signer_set)
-            .await;
+        let (signer_info, key_set, bitcoin_chain_tip, mut test_data) =
+            self.prepare_database(&mut rng).await;
+        let signer_keys = signer_keys(&signer_info);
+        let script_pubkey = key_set.script_pubkey();
 
         let original_test_data = test_data.clone();
 
@@ -1309,24 +852,24 @@ where
 
         let (block, block_a1) = test_data.new_block(
             &mut rng,
-            &signer_set.signer_keys(),
+            &signer_keys,
             &self.test_model_parameters,
             Some(&bitcoin_chain_tip),
         );
         let tx_a1 = bitcoin::Transaction {
             output: vec![bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(0xA1),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
+                script_pubkey: script_pubkey.clone(),
             }],
             input: vec![TestBitcoinTxInfo::random_prevout(&mut rng)],
             ..EMPTY_BITCOIN_TX
         };
-        let signer_script_pubkeys = HashSet::from([aggregate_key.signers_script_pubkey()]);
+        let signer_script_pubkeys = HashSet::from([script_pubkey.clone()]);
         let tx_info = TestBitcoinTxInfo {
             tx: tx_a1.clone(),
             prevouts: vec![bitcoin::TxOut {
                 value: Amount::from_sat(0xA1),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
+                script_pubkey: script_pubkey.clone(),
             }],
         };
         test_data.push_bitcoin_txs(&block_a1, vec![tx_info], &signer_script_pubkeys);
@@ -1334,7 +877,7 @@ where
 
         let (block, block_a2) = test_data.new_block(
             &mut rng,
-            &signer_set.signer_keys(),
+            &signer_keys,
             &self.test_model_parameters,
             Some(&block_a1),
         );
@@ -1344,7 +887,7 @@ where
         let tx_a2 = bitcoin::Transaction {
             output: vec![bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(0xA2),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
+                script_pubkey: script_pubkey.clone(),
             }],
             ..EMPTY_BITCOIN_TX
         };
@@ -1357,7 +900,7 @@ where
 
         let (block, block_b1) = test_data.new_block(
             &mut rng,
-            &signer_set.signer_keys(),
+            &signer_keys,
             &self.test_model_parameters,
             Some(&bitcoin_chain_tip),
         );
@@ -1365,7 +908,7 @@ where
         let tx_b1 = bitcoin::Transaction {
             output: vec![bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(0xB1),
-                script_pubkey: aggregate_key.signers_script_pubkey(),
+                script_pubkey: script_pubkey.clone(),
             }],
             ..EMPTY_BITCOIN_TX
         };
@@ -1392,7 +935,7 @@ where
             SignerUtxo {
                 outpoint: bitcoin::OutPoint::new(tx_a1.compute_txid(), 0),
                 amount: 0xA1,
-                key_set: SignerUtxoKeySet::V1(bitcoin::XOnlyPublicKey::from(aggregate_key)),
+                key_set: SignerUtxoKeySet::V2(key_set.clone()),
             }
         );
 
@@ -1407,7 +950,7 @@ where
             SignerUtxo {
                 outpoint: bitcoin::OutPoint::new(tx_a1.compute_txid(), 0),
                 amount: 0xA1,
-                key_set: SignerUtxoKeySet::V1(bitcoin::XOnlyPublicKey::from(aggregate_key)),
+                key_set: SignerUtxoKeySet::V2(key_set.clone()),
             }
         );
 
@@ -1422,74 +965,49 @@ where
             SignerUtxo {
                 outpoint: bitcoin::OutPoint::new(tx_b1.compute_txid(), 0),
                 amount: 0xB1,
-                key_set: SignerUtxoKeySet::V1(bitcoin::XOnlyPublicKey::from(aggregate_key)),
+                key_set: SignerUtxoKeySet::V2(key_set.clone()),
             }
         );
     }
 
-    async fn prepare_database_and_run_dkg<Rng>(
+    /// Generate a signer set and test data, and write the test data and
+    /// the v2 key set of the signers to the database.
+    ///
+    /// The deposits in the test data are locked by the key set.
+    async fn prepare_database<Rng>(
         &mut self,
         rng: &mut Rng,
-        signer_set: &mut SignerSet,
-    ) -> (keys::PublicKey, model::BitcoinBlockRef, TestData)
+    ) -> (
+        Vec<SignerInfo>,
+        SignerKeySet,
+        model::BitcoinBlockRef,
+        TestData,
+    )
     where
         Rng: rand::CryptoRng + rand::RngCore,
     {
         let storage = self.context.get_storage_mut();
 
-        let signer_keys = signer_set.signer_keys();
-        let test_data = self.generate_test_data(rng, signer_keys);
+        let signer_info = generate_signer_info(rng, self.num_signers as usize);
+        let signer_keys = signer_keys(&signer_info);
+        let key_set = v2_key_set(&signer_keys, self.signing_threshold);
+        let stored_key_set = model::SignerKeySet::from(key_set.clone());
+        storage.write_signer_key_set(&stored_key_set).await.unwrap();
+
+        let mut test_data = TestData::generate(rng, &signer_keys, &self.test_model_parameters);
+        test_data.set_deposit_key_set(&stored_key_set);
         self.write_test_data(&test_data).await;
 
         let bitcoin_chain_tip = storage
-            .get_bitcoin_canonical_chain_tip()
+            .get_bitcoin_canonical_chain_tip_ref()
             .await
             .expect("storage error")
             .expect("no chain tip");
 
-        let bitcoin_chain_tip_ref = storage
-            .get_bitcoin_block(&bitcoin_chain_tip)
-            .await
-            .expect("storage failure")
-            .expect("missing block")
-            .into();
-
-        let dkg_txid = testing::dummy::txid(&fake::Faker, rng);
-        let (aggregate_key, all_dkg_shares) = signer_set
-            .run_dkg(
-                bitcoin_chain_tip,
-                dkg_txid.into(),
-                model::DkgSharesStatus::Verified,
-            )
-            .await;
-
-        let encrypted_dkg_shares = all_dkg_shares.first().unwrap();
-
-        signer_set
-            .write_as_rotate_keys_tx(
-                &self.context.get_storage_mut(),
-                &bitcoin_chain_tip,
-                encrypted_dkg_shares,
-                rng,
-            )
-            .await;
-
-        storage
-            .write_encrypted_dkg_shares(encrypted_dkg_shares)
-            .await
-            .expect("failed to write encrypted shares");
-
-        (aggregate_key, bitcoin_chain_tip_ref, test_data)
+        (signer_info, key_set, bitcoin_chain_tip, test_data)
     }
 
     async fn write_test_data(&self, test_data: &TestData) {
         test_data.write_to(&self.context.get_storage_mut()).await;
-    }
-
-    fn generate_test_data<R>(&self, rng: &mut R, signer_keys: Vec<PublicKey>) -> TestData
-    where
-        R: rand::RngCore,
-    {
-        TestData::generate(rng, &signer_keys, &self.test_model_parameters)
     }
 }

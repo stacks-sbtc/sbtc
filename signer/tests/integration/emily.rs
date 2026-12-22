@@ -140,7 +140,7 @@ async fn deposit_flow() {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
     let network = network::in_memory::InMemoryNetwork::new();
-    let signer_info = testing::wsts::generate_signer_info(&mut rng, num_signers);
+    let signer_info = testing::signers::generate_signer_info(&mut rng, num_signers);
 
     let (emily_client, emily_tables) = new_emily_setup().await;
 
