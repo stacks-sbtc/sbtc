@@ -22,7 +22,6 @@ use rand::rngs::StdRng;
 use rand::seq::IteratorRandom as _;
 use rand::seq::SliceRandom as _;
 use sbtc::WITHDRAWAL_MIN_CONFIRMATIONS;
-use sbtc::derive_signing_public_key;
 use sbtc::testing::containers::TestContainersBuilder;
 use signer::WITHDRAWAL_BLOCKS_EXPIRY;
 use signer::bitcoin::validation::WithdrawalRequestStatus;
@@ -51,7 +50,6 @@ use signer::error::Error;
 use signer::keys::PublicKey;
 use signer::keys::PublicKeyXOnly;
 use signer::keys::SignerScriptPubKey as _;
-use signer::network;
 use signer::stacks::api::MockStacksInteract;
 use signer::stacks::contracts::AcceptWithdrawalV1;
 use signer::stacks::contracts::AsContractCall;
@@ -82,7 +80,8 @@ use signer::storage::model::WithdrawalSigner;
 use signer::storage::postgres::PgStore;
 use signer::testing;
 use signer::testing::blocks::BitcoinChain;
-use signer::testing::dummy::SignerSetConfig;
+use signer::testing::signers::generate_signer_set_public_keys;
+use signer::testing::signers::v2_key_set;
 use signer::testing::storage::model::TestData;
 use signer::testing::wallet::ContractCallWrapper;
 
@@ -115,7 +114,7 @@ async fn should_be_able_to_query_bitcoin_blocks() {
         consecutive_blocks: false,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, 7);
+    let signer_set = generate_signer_set_public_keys(&mut rng, 7);
 
     let persisted_model = TestData::generate(&mut rng, &signer_set, &test_model_params);
     let not_persisted_model = TestData::generate(&mut rng, &signer_set, &test_model_params);
@@ -360,29 +359,22 @@ async fn should_return_the_same_pending_deposit_requests_as_in_memory_store() {
         num_signers_per_request: 0,
         consecutive_blocks: false,
     };
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let mut test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
 
-    // Generated deposits share one key set. Lock every other deposit,
-    // so some in every block, to a key set that is never stored.
-    let known = test_data.deposit_requests[0].key_set_id;
+    // Lock every deposit to one key set, and then lock every other
+    // deposit, so some in every block, to a key set that is never stored.
+    let key_set = v2_key_set(&signer_set, 1).into();
+    test_data.set_deposit_key_set(&key_set);
     let mut unknown = BTreeSet::new();
     for req in test_data.deposit_requests.iter_mut().step_by(2) {
-        let key: PublicKey = Faker.fake_with_rng(&mut rng);
-        req.key_set_id = signer::keys::PublicKeyXOnly::from(key).into();
+        req.key_set_id = Faker.fake_with_rng(&mut rng);
         unknown.insert((req.txid, req.output_index));
     }
 
     test_data.write_to(&in_memory_store).await;
     test_data.write_to(&pg_store).await;
 
-    let key_set = model::SignerKeySet {
-        key_set_id: known,
-        version: model::KeySetVersion::V1,
-        script_pubkey: ScriptPubKey::from(bitcoin::ScriptBuf::new()),
-        public_keys: BTreeSet::new(),
-        signatures_required: 1,
-    };
     in_memory_store
         .write_signer_key_set(&key_set)
         .await
@@ -417,7 +409,11 @@ async fn should_return_the_same_pending_deposit_requests_as_in_memory_store() {
         // Both stores agree on the requests and their order.
         assert!(pending.len() > 3);
         assert_eq!(pending, pg_pending);
-        assert!(pending.iter().all(|req| req.key_set_id == known));
+        assert!(
+            pending
+                .iter()
+                .all(|req| req.key_set_id == key_set.key_set_id)
+        );
         assert!(
             pending
                 .iter()
@@ -596,7 +592,7 @@ async fn should_return_the_same_pending_withdraw_requests_as_in_memory_store() {
         consecutive_blocks: false,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
 
     test_data.write_to(&in_memory_store).await;
@@ -669,25 +665,6 @@ async fn should_return_the_same_pending_withdraw_requests_as_in_memory_store() {
     signer::testing::storage::drop_db(pg_store).await;
 }
 
-/// Return the v1 key set locking the deposits that [`TestData::generate`]
-/// creates for the given signer set, with the given threshold.
-fn test_data_deposit_key_set(
-    signer_set: &[PublicKey],
-    signatures_required: u16,
-) -> model::SignerKeySet {
-    let aggregate_key = PublicKey::combine_keys(signer_set).unwrap();
-    model::SignerKeySet {
-        key_set_id: PublicKeyXOnly::from(aggregate_key).into(),
-        version: KeySetVersion::V1,
-        script_pubkey: aggregate_key.signers_script_pubkey().into(),
-        public_keys: signer_set
-            .iter()
-            .map(|key| KeySetVersion::V1.member_key(key))
-            .collect(),
-        signatures_required,
-    }
-}
-
 /// This ensures that the postgres store and the in memory stores returns equivalent results
 /// when fetching pending accepted deposit requests
 #[tokio::test]
@@ -709,9 +686,10 @@ async fn should_return_the_same_pending_accepted_deposit_requests_as_in_memory_s
     };
     let threshold = 4;
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
-    let test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
-    let key_set = test_data_deposit_key_set(&signer_set, threshold);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
+    let key_set = v2_key_set(&signer_set, threshold).into();
+    let mut test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
+    test_data.set_deposit_key_set(&key_set);
 
     test_data.write_to(&in_memory_store).await;
     test_data.write_to(&pg_store).await;
@@ -764,9 +742,13 @@ fn sorted_requests(rows: Vec<model::DepositRequestWithKeySet>) -> Vec<model::Dep
     requests
 }
 
-/// Return test data with deposits that every signer accepted and can
-/// sign for, all within the reclaim bounds.
-fn accepted_deposit_test_data(rng: &mut impl rand::Rng, signer_set: &[PublicKey]) -> TestData {
+/// Return test data with deposits locked by the given key set that every
+/// signer accepted and can sign for, all within the reclaim bounds.
+fn accepted_deposit_test_data(
+    rng: &mut impl rand::Rng,
+    signer_set: &[PublicKey],
+    key_set: &model::SignerKeySet,
+) -> TestData {
     let test_model_params = testing::storage::model::Params {
         num_bitcoin_blocks: 10,
         num_stacks_blocks_per_bitcoin_block: 1,
@@ -776,6 +758,7 @@ fn accepted_deposit_test_data(rng: &mut impl rand::Rng, signer_set: &[PublicKey]
         consecutive_blocks: false,
     };
     let mut test_data = TestData::generate(rng, signer_set, &test_model_params);
+    test_data.set_deposit_key_set(key_set);
     for deposit in test_data.deposit_requests.iter_mut() {
         deposit.lock_time = u16::MAX as u32;
     }
@@ -802,21 +785,16 @@ async fn pending_accepted_deposits_use_their_key_set_threshold(
     let num_accepting_signers = 3;
     let context_window = 20;
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, 7);
-    let mut test_data = accepted_deposit_test_data(&mut rng, &signer_set);
+    let signer_set = generate_signer_set_public_keys(&mut rng, 7);
+    // The threshold is part of a key set's identifier, so this one must
+    // differ from the thresholds in the test cases.
+    let first_key_set = v2_key_set(&signer_set, num_accepting_signers - 1).into();
+    let mut test_data = accepted_deposit_test_data(&mut rng, &signer_set, &first_key_set);
 
-    // Half of the deposits are locked by a v2 key set of the same
+    // Half of the deposits are locked by another key set of the same
     // signers, which only differs in its threshold.
-    let first_key_set = test_data_deposit_key_set(&signer_set, num_accepting_signers);
-    let second_key_set = model::SignerKeySet::from(
-        sbtc::SignerKeySet::new(
-            signer_set
-                .iter()
-                .map(|key| derive_signing_public_key((*key).into())),
-            second_signatures_required,
-        )
-        .unwrap(),
-    );
+    let second_key_set: model::SignerKeySet =
+        v2_key_set(&signer_set, second_signatures_required).into();
     for (index, deposit) in test_data.deposit_requests.iter_mut().enumerate() {
         if index % 2 == 1 {
             deposit.key_set_id = second_key_set.key_set_id;
@@ -899,9 +877,9 @@ async fn pending_accepted_deposits_only_count_current_signers(
 
     let context_window = 20;
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, 7);
-    let test_data = accepted_deposit_test_data(&mut rng, &signer_set);
-    let key_set = test_data_deposit_key_set(&signer_set, 5);
+    let signer_set = generate_signer_set_public_keys(&mut rng, 7);
+    let key_set = v2_key_set(&signer_set, 5).into();
+    let test_data = accepted_deposit_test_data(&mut rng, &signer_set, &key_set);
     let current_signer_set: Vec<PublicKey> = signer_set
         .iter()
         .copied()
@@ -955,12 +933,12 @@ async fn pending_accepted_deposits_only_count_signers_that_can_sign(
 
     let context_window = 20;
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, 7);
-    let mut test_data = accepted_deposit_test_data(&mut rng, &signer_set);
+    let signer_set = generate_signer_set_public_keys(&mut rng, 7);
+    let key_set = v2_key_set(&signer_set, signatures_required).into();
+    let mut test_data = accepted_deposit_test_data(&mut rng, &signer_set, &key_set);
     for decision in test_data.deposit_signers.iter_mut() {
         decision.can_sign = decision.signer_pub_key != signer_set[0];
     }
-    let key_set = test_data_deposit_key_set(&signer_set, signatures_required);
 
     pg_store.write_signer_key_set(&key_set).await.unwrap();
     in_memory_store
@@ -1001,17 +979,19 @@ async fn get_signer_key_set_returns_stored_key_sets() {
     let in_memory_store = storage::memory::Store::new_shared();
     let mut rng = get_rng();
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, 7);
-    let v1_key_set = test_data_deposit_key_set(&signer_set, 5);
-    let v2_key_set = model::SignerKeySet::from(
-        sbtc::SignerKeySet::new(
-            signer_set
-                .iter()
-                .map(|key| derive_signing_public_key((*key).into())),
-            5,
-        )
-        .unwrap(),
-    );
+    let signer_set = generate_signer_set_public_keys(&mut rng, 7);
+    let v2_key_set = model::SignerKeySet::from(v2_key_set(&signer_set, 5));
+    let aggregate_key: PublicKey = Faker.fake_with_rng(&mut rng);
+    let v1_key_set = model::SignerKeySet {
+        key_set_id: PublicKeyXOnly::from(aggregate_key).into(),
+        version: KeySetVersion::V1,
+        script_pubkey: aggregate_key.signers_script_pubkey().into(),
+        public_keys: signer_set
+            .iter()
+            .map(|key| KeySetVersion::V1.member_key(key))
+            .collect(),
+        signatures_required: 5,
+    };
 
     for key_set in [&v1_key_set, &v2_key_set] {
         let pg_key_set = pg_store.get_signer_key_set(&key_set.key_set_id).await;
@@ -1046,8 +1026,9 @@ async fn pending_accepted_deposits_skip_unknown_key_sets() {
 
     let context_window = 20;
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, 7);
-    let test_data = accepted_deposit_test_data(&mut rng, &signer_set);
+    let signer_set = generate_signer_set_public_keys(&mut rng, 7);
+    let key_set = v2_key_set(&signer_set, 7).into();
+    let test_data = accepted_deposit_test_data(&mut rng, &signer_set, &key_set);
     test_data.write_to(&pg_store).await;
     test_data.write_to(&in_memory_store).await;
 
@@ -1069,7 +1050,6 @@ async fn pending_accepted_deposits_skip_unknown_key_sets() {
     assert!(in_memory_requests.is_empty());
 
     // Once we know about the key set, they are returned.
-    let key_set = test_data_deposit_key_set(&signer_set, 7);
     pg_store.write_signer_key_set(&key_set).await.unwrap();
     in_memory_store
         .write_signer_key_set(&key_set)
@@ -1209,16 +1189,16 @@ async fn should_return_only_accepted_pending_deposits_that_are_within_reclaim_bo
     };
     let threshold = 4;
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
+    let key_set = v2_key_set(&signer_set, threshold).into();
     let mut test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
+    test_data.set_deposit_key_set(&key_set);
 
     // Modify the lock times of the deposit requests to be definitely okay to accept because
     // it's the largest possible lock time.
     for deposit in test_data.deposit_requests.iter_mut() {
         deposit.lock_time = u16::MAX as u32;
     }
-
-    let key_set = test_data_deposit_key_set(&signer_set, threshold);
 
     // Take 1 ------------------------------------------------------------------
     test_data.write_to(&pg_store).await;
@@ -1405,8 +1385,7 @@ async fn should_return_the_same_last_key_rotation_as_in_memory_store() {
         consecutive_blocks: false,
     };
     let num_signers = 7;
-    let threshold = 4;
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
 
     test_data.write_to(&in_memory_store).await;
@@ -1418,24 +1397,23 @@ async fn should_return_the_same_last_key_rotation_as_in_memory_store() {
         .expect("failed to get canonical chain tip")
         .expect("no chain tip");
 
-    let signer_info = testing::wsts::generate_signer_info(&mut rng, num_signers);
-
-    let dummy_wsts_network = network::InMemoryNetwork::new();
-    let mut testing_signer_set =
-        testing::wsts::SignerSet::new(&signer_info, threshold, || dummy_wsts_network.connect());
-    let dkg_txid = testing::dummy::txid(&fake::Faker, &mut rng);
-    let (_, all_shares) = testing_signer_set
-        .run_dkg(chain_tip, dkg_txid.into(), model::DkgSharesStatus::Verified)
-        .await;
-
-    let shares = all_shares.first().unwrap();
-    testing_signer_set
-        .write_as_rotate_keys_tx(&in_memory_store, &chain_tip, shares, &mut rng)
-        .await;
-
-    testing_signer_set
-        .write_as_rotate_keys_tx(&pg_store, &chain_tip, shares, &mut rng)
-        .await;
+    let stacks_chain_tip = in_memory_store
+        .get_stacks_chain_tip(&chain_tip)
+        .await
+        .unwrap()
+        .unwrap();
+    let key_rotation = KeyRotationEvent {
+        block_hash: stacks_chain_tip.block_hash,
+        ..Faker.fake_with_rng(&mut rng)
+    };
+    in_memory_store
+        .write_rotate_keys_transaction(&key_rotation)
+        .await
+        .unwrap();
+    pg_store
+        .write_rotate_keys_transaction(&key_rotation)
+        .await
+        .unwrap();
 
     let last_key_rotation_in_memory = in_memory_store
         .get_last_key_rotation(&chain_tip)
@@ -1447,15 +1425,8 @@ async fn should_return_the_same_last_key_rotation_as_in_memory_store() {
         .await
         .expect("failed to get last key rotation from postgres");
 
-    assert!(last_key_rotation_in_memory.is_some());
-    assert_eq!(
-        last_key_rotation_pg.as_ref().unwrap().aggregate_key,
-        last_key_rotation_in_memory.as_ref().unwrap().aggregate_key
-    );
-    assert_eq!(
-        last_key_rotation_pg.as_ref().unwrap().signer_set,
-        last_key_rotation_in_memory.as_ref().unwrap().signer_set
-    );
+    assert_eq!(last_key_rotation_in_memory.as_ref(), Some(&key_rotation));
+    assert_eq!(last_key_rotation_pg, Some(key_rotation));
     signer::testing::storage::drop_db(pg_store).await;
 }
 
@@ -1789,16 +1760,7 @@ async fn fetching_deposit_request_votes() {
     let store = testing::storage::new_test_database().await;
 
     let mut rng = get_rng();
-    let signer_set_config = SignerSetConfig {
-        num_keys: 7,
-        signatures_required: 4,
-    };
-    let shares = EncryptedDkgShares {
-        dkg_shares_status: DkgSharesStatus::Unverified,
-        ..signer_set_config.fake_with_rng(&mut rng)
-    };
-
-    store.write_encrypted_dkg_shares(&shares).await.unwrap();
+    let signer_set = generate_signer_set_public_keys(&mut rng, 7);
 
     let txid: BitcoinTxId = fake::Faker.fake_with_rng(&mut rng);
     let output_index = 2;
@@ -1807,28 +1769,28 @@ async fn fetching_deposit_request_votes() {
         model::DepositSigner {
             txid,
             output_index,
-            signer_pub_key: shares.signer_set_public_keys[0],
+            signer_pub_key: signer_set[0],
             can_accept: true,
             can_sign: true,
         },
         model::DepositSigner {
             txid,
             output_index,
-            signer_pub_key: shares.signer_set_public_keys[1],
+            signer_pub_key: signer_set[1],
             can_accept: false,
             can_sign: true,
         },
         model::DepositSigner {
             txid,
             output_index,
-            signer_pub_key: shares.signer_set_public_keys[2],
+            signer_pub_key: signer_set[2],
             can_accept: true,
             can_sign: true,
         },
         model::DepositSigner {
             txid,
             output_index,
-            signer_pub_key: shares.signer_set_public_keys[3],
+            signer_pub_key: signer_set[3],
             can_accept: true,
             can_sign: true,
         },
@@ -1852,8 +1814,9 @@ async fn fetching_deposit_request_votes() {
     }
 
     // Okay let's test the query and get the votes.
+    let current_signer_set: BTreeSet<PublicKey> = signer_set.into_iter().collect();
     let votes = store
-        .get_deposit_request_signer_votes(&txid, output_index, &shares.signer_set_public_keys())
+        .get_deposit_request_signer_votes(&txid, output_index, &current_signer_set)
         .await
         .unwrap();
 
@@ -1887,7 +1850,7 @@ async fn deposit_votes_only_record_acceptance() {
     let in_memory_store = storage::memory::Store::new_shared();
     let mut rng = get_rng();
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, 5);
+    let signer_set = generate_signer_set_public_keys(&mut rng, 5);
     let current_signer_set: BTreeSet<PublicKey> = signer_set.iter().copied().collect();
 
     let txid: BitcoinTxId = fake::Faker.fake_with_rng(&mut rng);
@@ -1961,7 +1924,7 @@ async fn fetching_deposit_signer_decisions() {
         consecutive_blocks: true,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
 
     let mut test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
     test_data.write_to(&pg_store).await;
@@ -2074,7 +2037,7 @@ async fn fetching_withdrawal_signer_decisions() {
         consecutive_blocks: true,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
 
     let mut test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
     test_data.write_to(&pg_store).await;
@@ -2182,16 +2145,7 @@ async fn fetching_withdrawal_request_votes() {
     let store = testing::storage::new_test_database().await;
 
     let mut rng = get_rng();
-    let signer_set_config = SignerSetConfig {
-        num_keys: 7,
-        signatures_required: 4,
-    };
-    let shares = EncryptedDkgShares {
-        dkg_shares_status: DkgSharesStatus::Unverified,
-        ..signer_set_config.fake_with_rng(&mut rng)
-    };
-
-    store.write_encrypted_dkg_shares(&shares).await.unwrap();
+    let signer_set = generate_signer_set_public_keys(&mut rng, 7);
 
     let txid: StacksTxId = fake::Faker.fake_with_rng(&mut rng);
     let block_hash: StacksBlockHash = fake::Faker.fake_with_rng(&mut rng);
@@ -2202,28 +2156,28 @@ async fn fetching_withdrawal_request_votes() {
             txid,
             block_hash,
             request_id,
-            signer_pub_key: shares.signer_set_public_keys[0],
+            signer_pub_key: signer_set[0],
             is_accepted: true,
         },
         WithdrawalSigner {
             txid,
             block_hash,
             request_id,
-            signer_pub_key: shares.signer_set_public_keys[1],
+            signer_pub_key: signer_set[1],
             is_accepted: false,
         },
         WithdrawalSigner {
             txid,
             block_hash,
             request_id,
-            signer_pub_key: shares.signer_set_public_keys[2],
+            signer_pub_key: signer_set[2],
             is_accepted: true,
         },
         WithdrawalSigner {
             txid,
             block_hash,
             request_id,
-            signer_pub_key: shares.signer_set_public_keys[3],
+            signer_pub_key: signer_set[3],
             is_accepted: true,
         },
     ];
@@ -2256,8 +2210,9 @@ async fn fetching_withdrawal_request_votes() {
     assert_eq!(id, signer_decisions[0].qualified_id());
 
     // Okay let's test the query and get the votes.
+    let current_signer_set: BTreeSet<PublicKey> = signer_set.into_iter().collect();
     let votes = store
-        .get_withdrawal_request_signer_votes(&id, &shares.signer_set_public_keys())
+        .get_withdrawal_request_signer_votes(&id, &current_signer_set)
         .await
         .unwrap();
 
@@ -2303,7 +2258,7 @@ async fn block_in_canonical_bitcoin_blockchain_in_other_block_chain() {
         consecutive_blocks: false,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     // Okay now we generate one blockchain and get its chain tip
     let test_data1 = TestData::generate(&mut rng, &signer_set, &test_model_params);
     // And we generate another blockchain and get its chain tip
@@ -2492,13 +2447,9 @@ async fn get_signers_script_pubkeys_returns_all_old_key_sets() {
     let mut expected = BTreeSet::new();
 
     for _ in 0..2 {
-        let shares: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-        let key_set_id = model::KeySetId::from(PublicKeyXOnly::from(shares.aggregate_key));
-        let signer_public_keys: Vec<PublicKeyXOnly> = shares
-            .signer_set_public_keys
-            .iter()
-            .map(|key| KeySetVersion::V1.member_key(key))
-            .collect();
+        let signer_set = generate_signer_set_public_keys(&mut rng, 3);
+        let key_set = model::SignerKeySet::from(v2_key_set(&signer_set, 2));
+        let signer_public_keys: Vec<PublicKeyXOnly> = key_set.public_keys.into_iter().collect();
 
         sqlx::query(
             r#"
@@ -2510,17 +2461,17 @@ async fn get_signers_script_pubkeys_returns_all_old_key_sets() {
               , signatures_required
               , created_at
             )
-            VALUES ($1, 'v1', $2, $3, $4, CURRENT_TIMESTAMP - INTERVAL '366 DAYS')"#,
+            VALUES ($1, 'v2', $2, $3, $4, CURRENT_TIMESTAMP - INTERVAL '366 DAYS')"#,
         )
-        .bind(key_set_id)
-        .bind(&shares.script_pubkey)
+        .bind(key_set.key_set_id)
+        .bind(&key_set.script_pubkey)
         .bind(&signer_public_keys)
-        .bind(i32::from(shares.signature_share_threshold))
+        .bind(i32::from(key_set.signatures_required))
         .execute(db.pool())
         .await
         .unwrap();
 
-        expected.insert(shares.script_pubkey);
+        expected.insert(key_set.script_pubkey);
     }
 
     let keys = db
@@ -2536,7 +2487,7 @@ async fn get_signers_script_pubkeys_returns_all_old_key_sets() {
 }
 
 /// The [`DbRead::get_signers_script_pubkeys`] should return scriptPubKeys
-/// from the dkg_shares table, as well as ones for the signer's (non
+/// from the signer_key_sets table, as well as ones for the signer's (non
 /// OP_RETURN) outputs in the `bitcoin_tx_outputs` table.
 #[tokio::test]
 async fn get_signers_script_pubkeys_also_uses_bitcoin_tx_outputs() {
@@ -2544,7 +2495,8 @@ async fn get_signers_script_pubkeys_also_uses_bitcoin_tx_outputs() {
 
     let mut rng = get_rng();
 
-    let shares: model::EncryptedDkgShares = Faker.fake_with_rng(&mut rng);
+    let signer_set = generate_signer_set_public_keys(&mut rng, 3);
+    let key_set = model::SignerKeySet::from(v2_key_set(&signer_set, 2));
     let mut tx_output: model::TxOutput = Faker.fake_with_rng(&mut rng);
     // Let's make sure that the query does not pick up non-signer output
     // scriptPubKeys. We do that by making sure that the output that we
@@ -2557,7 +2509,7 @@ async fn get_signers_script_pubkeys_also_uses_bitcoin_tx_outputs() {
         .unwrap();
     tx_output.output_type = output_type;
 
-    db.write_encrypted_dkg_shares(&shares).await.unwrap();
+    db.write_signer_key_set(&key_set).await.unwrap();
     db.write_tx_output(&tx_output).await.unwrap();
 
     let keys = db
@@ -2569,7 +2521,7 @@ async fn get_signers_script_pubkeys_also_uses_bitcoin_tx_outputs() {
         .collect::<BTreeSet<_>>();
     assert_eq!(keys.len(), 1);
 
-    assert!(keys.contains(&shares.script_pubkey));
+    assert!(keys.contains(&key_set.script_pubkey));
     assert!(!keys.contains(&tx_output.script_pubkey));
 
     // Okay, now let's add a row for the signers' output and make sure that
@@ -2587,7 +2539,7 @@ async fn get_signers_script_pubkeys_also_uses_bitcoin_tx_outputs() {
         .collect::<BTreeSet<_>>();
     assert_eq!(keys.len(), 2);
 
-    assert!(keys.contains(&shares.script_pubkey));
+    assert!(keys.contains(&key_set.script_pubkey));
     assert!(keys.contains(&tx_output.script_pubkey));
 
     testing::storage::drop_db(db).await;
@@ -2922,7 +2874,7 @@ async fn is_known_bitcoin_block_hash_works() {
         consecutive_blocks: false,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_params);
     test_data.write_to(&db).await;
 
@@ -3064,7 +3016,7 @@ async fn get_swept_withdrawal_requests_returns_swept_withdrawal_requests(
         consecutive_blocks: false,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_params);
     test_data.write_to(&db).await;
 
@@ -3226,7 +3178,7 @@ async fn get_swept_withdrawal_requests_does_not_return_unswept_withdrawal_reques
         consecutive_blocks: false,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_params);
     test_data.write_to(&db).await;
 
@@ -3543,7 +3495,7 @@ async fn get_swept_withdrawal_requests_does_not_return_withdrawal_requests_with_
         consecutive_blocks: false,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_params);
     test_data.write_to(&db).await;
 
@@ -3698,27 +3650,19 @@ async fn can_sign_deposit_tx_rejects_not_in_signer_set() {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
 
-    // Let's create any old aggregate key
-    let aggregate_key: PublicKey = fake::Faker.fake_with_rng(&mut rng);
+    // Let's create some signing set and store its key set.
+    let signer_set = generate_signer_set_public_keys(&mut rng, 3);
+    let key_set = model::SignerKeySet::from(v2_key_set(&signer_set, 2));
+    db.write_signer_key_set(&key_set).await.unwrap();
 
-    // Now for a deposit request where we use the above aggregate key.
+    // Now for a deposit request locked by the above key set.
     let mut req: model::DepositRequest = fake::Faker.fake_with_rng(&mut rng);
-    req.key_set_id = PublicKeyXOnly::from(aggregate_key).into();
+    req.key_set_id = key_set.key_set_id;
     db.write_deposit_request(&req).await.unwrap();
-
-    // Now we need a row where the aggregate key matches the one we created
-    // above. Also, lets create some signing set.
-    let signer_set_public_keys = std::iter::repeat_with(|| fake::Faker.fake_with_rng(&mut rng))
-        .take(3)
-        .collect::<Vec<PublicKey>>();
-    let mut shares: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    shares.aggregate_key = aggregate_key;
-    shares.signer_set_public_keys = signer_set_public_keys;
-    db.write_encrypted_dkg_shares(&shares).await.unwrap();
 
     // For each public key in the signing set, we will correctly say that
     // the public key can sign for it.
-    for signer_public_key in shares.signer_set_public_keys.iter() {
+    for signer_public_key in signer_set.iter() {
         let can_sign = db
             .can_sign_deposit_tx(&req.txid, req.output_index, signer_public_key)
             .await
@@ -3739,7 +3683,7 @@ async fn can_sign_deposit_tx_rejects_not_in_signer_set() {
     // And lastly, if we do not have a record of the deposit request then
     // we return None.
     let random_txid = fake::Faker.fake_with_rng(&mut rng);
-    let signer_public_key = shares.signer_set_public_keys.first().unwrap();
+    let signer_public_key = signer_set.first().unwrap();
     let can_sign = db
         .can_sign_deposit_tx(&random_txid, req.output_index, signer_public_key)
         .await
@@ -4067,7 +4011,7 @@ async fn get_swept_withdrawal_requests_response_tx_reorged(setup_tables: SetupTa
         consecutive_blocks: false,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_params);
     test_data.write_to(&db).await;
 
@@ -4427,7 +4371,7 @@ async fn deposit_report_with_only_deposit_request() {
         consecutive_blocks: false,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_params);
     test_data.write_to(&db).await;
 
@@ -4520,7 +4464,7 @@ async fn deposit_report_with_deposit_request_reorged() {
         consecutive_blocks: false,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_params);
     test_data.write_to(&db).await;
 
@@ -4683,7 +4627,7 @@ async fn deposit_report_with_deposit_request_spent() {
         consecutive_blocks: false,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_params);
     test_data.write_to(&db).await;
 
@@ -4767,7 +4711,7 @@ async fn deposit_report_with_deposit_request_swept_but_swept_reorged() {
         consecutive_blocks: false,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_params);
     test_data.write_to(&db).await;
 
@@ -4884,7 +4828,7 @@ async fn deposit_report_with_deposit_request_confirmed() {
         consecutive_blocks: false,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_params);
     test_data.write_to(&db).await;
 
@@ -4969,7 +4913,7 @@ async fn withdrawal_report_with_no_withdrawal_request_or_no_block() {
         consecutive_blocks: false,
     };
 
-    let signer_public_keys = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_public_keys = generate_signer_set_public_keys(&mut rng, num_signers);
     let signer_public_key = &signer_public_keys[0];
     let test_data = TestData::generate(&mut rng, &signer_public_keys, &test_params);
     test_data.write_to(&db).await;
@@ -5043,7 +4987,7 @@ async fn withdrawal_report_with_no_withdrawal_votes() {
         consecutive_blocks: false,
     };
 
-    let signer_public_keys = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_public_keys = generate_signer_set_public_keys(&mut rng, num_signers);
     let signer_public_key = &signer_public_keys[0];
     let test_data = TestData::generate(&mut rng, &signer_public_keys, &test_params);
     test_data.write_to(&db).await;
@@ -5161,7 +5105,7 @@ async fn withdrawal_report_with_withdrawal_request_reorged() {
         consecutive_blocks: false,
     };
 
-    let signer_public_keys = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_public_keys = generate_signer_set_public_keys(&mut rng, num_signers);
     let signer_public_key = &signer_public_keys[0];
     let test_data = TestData::generate(&mut rng, &signer_public_keys, &test_params);
     test_data.write_to(&db).await;
@@ -5243,7 +5187,7 @@ async fn withdrawal_report_with_withdrawal_request_fulfilled() {
         consecutive_blocks: false,
     };
 
-    let signer_public_keys = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_public_keys = generate_signer_set_public_keys(&mut rng, num_signers);
     let signer_public_key = &signer_public_keys[0];
     let test_data = TestData::generate(&mut rng, &signer_public_keys, &test_params);
     test_data.write_to(&db).await;
@@ -5353,7 +5297,7 @@ async fn withdrawal_report_with_withdrawal_request_swept_but_swept_reorged() {
         consecutive_blocks: true,
     };
 
-    let signer_public_keys = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_public_keys = generate_signer_set_public_keys(&mut rng, num_signers);
     let signer_public_key = &signer_public_keys[0];
     let mut test_data = TestData::generate(&mut rng, &signer_public_keys, &test_params);
     let mut parent_hash = Faker.fake_with_rng(&mut rng);
@@ -5499,7 +5443,7 @@ async fn withdrawal_report_with_withdrawal_request_swept_but_swept_reorged2() {
         consecutive_blocks: true,
     };
 
-    let signer_public_keys = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_public_keys = generate_signer_set_public_keys(&mut rng, num_signers);
     let signer_public_key = &signer_public_keys[0];
     let mut test_data = TestData::generate(&mut rng, &signer_public_keys, &test_params);
     let mut parent_hash = Faker.fake_with_rng(&mut rng);
@@ -5655,7 +5599,7 @@ async fn withdrawal_report_with_withdrawal_request_confirmed() {
         consecutive_blocks: false,
     };
 
-    let signer_public_keys = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_public_keys = generate_signer_set_public_keys(&mut rng, num_signers);
     let signer_public_key = &signer_public_keys[0];
     let test_data = TestData::generate(&mut rng, &signer_public_keys, &test_params);
     test_data.write_to(&db).await;
@@ -6145,14 +6089,14 @@ async fn signer_utxo_reorg_suite<const N: usize>(desc: ReorgDescription<N>) {
     };
 
     // Let's generate some dummy data and write it into the database.
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_params);
     test_data.write_to(&db).await;
 
-    // We need some DKG shares here, since we identify the signers' UTXO by
-    // the fact that the signers can sign for the UTXO.
-    let dkg_shares: model::EncryptedDkgShares = fake::Faker.fake_with_rng(&mut rng);
-    db.write_encrypted_dkg_shares(&dkg_shares).await.unwrap();
+    // We need a stored key set here, since we identify the signers' UTXO
+    // by the fact that the signers can sign for the UTXO.
+    let key_set = model::SignerKeySet::from(v2_key_set(&signer_set, 2));
+    db.write_signer_key_set(&key_set).await.unwrap();
 
     let chain_tip = db.get_bitcoin_canonical_chain_tip().await.unwrap().unwrap();
     let original_chain_tip_ref: model::BitcoinBlockRef = db
@@ -6177,7 +6121,7 @@ async fn signer_utxo_reorg_suite<const N: usize>(desc: ReorgDescription<N>) {
             swept_output.output_type = model::TxOutputType::Donation;
             swept_output.output_index = 0;
             swept_output.amount = 0;
-            swept_output.script_pubkey = dkg_shares.script_pubkey.clone();
+            swept_output.script_pubkey = key_set.script_pubkey.clone();
 
             let sweep_tx_ref = model::BitcoinTxRef {
                 txid: swept_output.txid,
@@ -6202,7 +6146,7 @@ async fn signer_utxo_reorg_suite<const N: usize>(desc: ReorgDescription<N>) {
                 swept_output.txid = swept_prevout.txid;
                 swept_output.output_type = model::TxOutputType::SignersOutput;
                 swept_output.output_index = 0;
-                swept_output.script_pubkey = dkg_shares.script_pubkey.clone();
+                swept_output.script_pubkey = key_set.script_pubkey.clone();
 
                 let sweep_tx_ref = model::BitcoinTxRef {
                     txid: swept_prevout.txid,
@@ -6613,7 +6557,7 @@ async fn pending_rejected_withdrawal_no_events() {
         consecutive_blocks: false,
     };
 
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
 
     let test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
 
@@ -6716,7 +6660,7 @@ async fn pending_rejected_withdrawal_expiration() {
         num_signers_per_request: 0,
         consecutive_blocks: true,
     };
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
     test_data.write_to(&db).await;
 
@@ -6809,7 +6753,7 @@ async fn pending_rejected_withdrawal_rejected_already_rejected() {
         num_signers_per_request: 0,
         consecutive_blocks: true,
     };
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
     test_data.write_to(&db).await;
 
@@ -6946,7 +6890,7 @@ async fn pending_rejected_withdrawal_already_accepted(setup_tables: SetupTables)
         num_signers_per_request: 0,
         consecutive_blocks: true,
     };
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
     test_data.write_to(&db).await;
 
@@ -7897,7 +7841,7 @@ async fn compute_withdrawn_total_gets_all_amounts_in_chain() {
     };
     // The number of signers does not matter
     let num_signers = 1;
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
     test_data.write_to(&db).await;
 
@@ -8033,7 +7977,7 @@ async fn compute_withdrawn_total_ignores_withdrawals_not_identified_blockchain()
     };
     // The number of signers does not matter
     let num_signers = 1;
-    let signer_set = testing::wsts::generate_signer_set_public_keys(&mut rng, num_signers);
+    let signer_set = generate_signer_set_public_keys(&mut rng, num_signers);
     let test_data = TestData::generate(&mut rng, &signer_set, &test_model_params);
     test_data.write_to(&db).await;
 
@@ -9740,7 +9684,7 @@ mod canonical_bitcoin_blockchain {
         let db = testing::storage::new_test_database().await;
 
         let mut rng = get_rng();
-        let signer_keys = testing::wsts::generate_signer_set_public_keys(&mut rng, 7);
+        let signer_keys = generate_signer_set_public_keys(&mut rng, 7);
 
         // Create many random blockchains and insert them all into the database
         let params = testing::storage::model::Params {

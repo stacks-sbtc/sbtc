@@ -17,13 +17,12 @@ use crate::network::in_memory2::SignerNetwork;
 use crate::network::in_memory2::SignerNetworkInstance;
 use crate::network::in_memory2::WanNetwork;
 use crate::request_decider::RequestDeciderEventLoop;
-use crate::storage;
 use crate::storage::DbRead;
 use crate::storage::DbWrite;
 use crate::storage::model;
-use crate::storage::model::DkgSharesStatus;
 use crate::testing;
 use crate::testing::get_rng;
+use crate::testing::signers::v2_key_set;
 use crate::testing::storage::model::TestData;
 
 use rand::SeedableRng as _;
@@ -135,7 +134,7 @@ pub struct TestEnvironment<C> {
     /// Num signers
     pub num_signers: usize,
     /// Signing threshold
-    pub signing_threshold: u32,
+    pub signing_threshold: u16,
     /// Test model parameters
     pub test_model_parameters: testing::storage::model::Params,
 }
@@ -153,7 +152,7 @@ where
         let ctx1 = TestContext::default_mocked();
         let signer_network = wan_network.connect(&ctx1);
 
-        let signer_info = testing::wsts::generate_signer_info(&mut rng, self.num_signers);
+        let signer_info = testing::signers::generate_signer_info(&mut rng, self.num_signers);
         let coordinator_signer_info = &signer_info.first().cloned().unwrap();
 
         let ctx2 = TestContext::default_mocked();
@@ -174,8 +173,8 @@ where
         let handle = event_loop_harness.start();
 
         let signer_set = &coordinator_signer_info.signer_public_keys;
-        let test_data = self.generate_test_data(&mut rng, signer_set);
-        Self::write_test_data(&handle.context.get_storage_mut(), &test_data).await;
+        let (test_data, key_set) = self.generate_test_data(&mut rng, signer_set);
+        Self::write_test_data(&handle.context.get_storage_mut(), &test_data, &key_set).await;
 
         let db = handle.context.get_storage();
         let chain_tip_ref = db
@@ -193,17 +192,6 @@ where
             .context
             .state()
             .set_stacks_chain_tip(stacks_chain_tip.into());
-
-        let group_key = PublicKey::combine_keys(signer_set).unwrap();
-        store_dummy_dkg_shares(
-            &mut rng,
-            &coordinator_signer_info.signer_private_key.to_bytes(),
-            &handle.context.get_storage_mut(),
-            group_key,
-            signer_set.clone(),
-            DkgSharesStatus::Verified,
-        )
-        .await;
 
         handle
             .context
@@ -254,7 +242,7 @@ where
         let ctx1 = TestContext::default_mocked();
         let signer_network = wan_network.connect(&ctx1);
 
-        let signer_info = testing::wsts::generate_signer_info(&mut rng, self.num_signers);
+        let signer_info = testing::signers::generate_signer_info(&mut rng, self.num_signers);
         let coordinator_signer_info = &signer_info.first().cloned().unwrap();
 
         let ctx2 = TestContext::default_mocked();
@@ -275,8 +263,8 @@ where
         let handle = event_loop_harness.start();
 
         let signer_set = &coordinator_signer_info.signer_public_keys;
-        let test_data = self.generate_test_data(&mut rng, signer_set);
-        Self::write_test_data(&handle.context.get_storage_mut(), &test_data).await;
+        let (test_data, key_set) = self.generate_test_data(&mut rng, signer_set);
+        Self::write_test_data(&handle.context.get_storage_mut(), &test_data, &key_set).await;
 
         let db = handle.context.get_storage();
         let chain_tip_ref = db
@@ -343,7 +331,7 @@ where
     pub async fn assert_should_store_decisions_received_from_other_signers(self) {
         let mut rng = get_rng();
         let network = WanNetwork::default();
-        let signer_info = testing::wsts::generate_signer_info(&mut rng, self.num_signers);
+        let signer_info = testing::signers::generate_signer_info(&mut rng, self.num_signers);
         let coordinator_signer_info = signer_info.first().cloned().unwrap();
 
         // Create a new event-loop for each signer, based on the number of signers
@@ -372,9 +360,9 @@ where
 
         // Generate test data and write it to each signer's storage.
         let signer_set = &coordinator_signer_info.signer_public_keys;
-        let test_data = self.generate_test_data(&mut rng, signer_set);
+        let (test_data, key_set) = self.generate_test_data(&mut rng, signer_set);
         for handle in event_loop_handles.iter_mut() {
-            test_data.write_to(&handle.context.get_storage_mut()).await;
+            Self::write_test_data(&handle.context.get_storage_mut(), &test_data, &key_set).await;
 
             let db = handle.context.get_storage();
             let chain_tip_ref = db
@@ -392,17 +380,6 @@ where
                 .context
                 .state()
                 .set_stacks_chain_tip(stacks_chain_tip.into());
-
-            let group_key = PublicKey::combine_keys(signer_set).unwrap();
-            store_dummy_dkg_shares(
-                &mut rng,
-                &handle.context.config().signer.private_key.to_bytes(),
-                &handle.context.get_storage_mut(),
-                group_key,
-                signer_set.clone(),
-                DkgSharesStatus::Verified,
-            )
-            .await;
         }
 
         let db = event_loop_handles.first().unwrap().context.get_storage();
@@ -456,11 +433,14 @@ where
         }
     }
 
-    async fn write_test_data<S>(storage: &S, test_data: &TestData)
+    /// Write the test data to storage, along with the key set locking its
+    /// deposits.
+    async fn write_test_data<S>(storage: &S, test_data: &TestData, key_set: &model::SignerKeySet)
     where
         S: DbWrite,
     {
         test_data.write_to(storage).await;
+        storage.write_signer_key_set(key_set).await.unwrap();
     }
 
     async fn extract_context_window_block_hashes<S>(
@@ -602,37 +582,21 @@ where
         }
     }
 
-    fn generate_test_data<R>(&self, rng: &mut R, signer_set: &BTreeSet<PublicKey>) -> TestData
+    /// Generate test data where the deposits are locked by the v2 key set
+    /// of the given signers, and return it with that key set.
+    fn generate_test_data<R>(
+        &self,
+        rng: &mut R,
+        signer_set: &BTreeSet<PublicKey>,
+    ) -> (TestData, model::SignerKeySet)
     where
         R: rand::RngCore,
     {
         let signer_keys: Vec<_> = signer_set.iter().copied().collect();
-        TestData::generate(rng, &signer_keys, &self.test_model_parameters)
+        let mut test_data = TestData::generate(rng, &signer_keys, &self.test_model_parameters);
+
+        let key_set = v2_key_set(&signer_keys, self.signing_threshold).into();
+        test_data.set_deposit_key_set(&key_set);
+        (test_data, key_set)
     }
-}
-
-async fn store_dummy_dkg_shares<R, S>(
-    rng: &mut R,
-    signer_private_key: &[u8; 32],
-    storage: &S,
-    group_key: PublicKey,
-    signer_set: BTreeSet<PublicKey>,
-    status: DkgSharesStatus,
-) where
-    R: rand::CryptoRng + rand::RngCore,
-    S: storage::DbWrite,
-{
-    let mut shares = testing::dummy::encrypted_dkg_shares(
-        &fake::Faker,
-        rng,
-        signer_private_key,
-        group_key,
-        status,
-    );
-    shares.signer_set_public_keys = signer_set.into_iter().collect();
-
-    storage
-        .write_encrypted_dkg_shares(&shares)
-        .await
-        .expect("storage error");
 }

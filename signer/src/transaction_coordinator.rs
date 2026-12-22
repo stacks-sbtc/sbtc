@@ -2953,50 +2953,6 @@ mod tests {
         }
     }
 
-    #[ignore = "we have a test for this"]
-    #[test_log::test(tokio::test)]
-    async fn should_be_able_to_coordinate_signing_rounds() {
-        test_environment()
-            .assert_should_be_able_to_coordinate_signing_rounds(std::time::Duration::ZERO)
-            .await;
-    }
-
-    #[ignore = "we have a test for this"]
-    #[tokio::test]
-    async fn should_be_able_to_skip_deploy_sbtc_contracts() {
-        test_environment()
-            .assert_skips_deploy_sbtc_contracts()
-            .await;
-    }
-
-    #[ignore = "This is sensitive to the values set in the config"]
-    #[tokio::test]
-    async fn should_wait_before_processing_bitcoin_blocks() {
-        // NOTE: Above test `should_be_able_to_coordinate_signing_rounds`
-        // could be removed as redundant now.
-
-        // Measure baseline.
-        let baseline_start = std::time::Instant::now();
-        test_environment()
-            .assert_should_be_able_to_coordinate_signing_rounds(std::time::Duration::ZERO)
-            .await;
-        // Locally this takes a couple seconds to execute.
-        // This truncates the decimals.
-        let baseline_elapsed = std::time::Duration::from_secs(baseline_start.elapsed().as_secs());
-
-        let delay_i = 3;
-        let delay = std::time::Duration::from_secs(delay_i);
-        testing::set_var(
-            "SIGNER_SIGNER__BITCOIN_PROCESSING_DELAY",
-            delay_i.to_string(),
-        );
-        let start = std::time::Instant::now();
-        test_environment()
-            .assert_should_be_able_to_coordinate_signing_rounds(delay)
-            .await;
-        more_asserts::assert_gt!(start.elapsed(), delay + baseline_elapsed);
-    }
-
     /// Check that we skip processing bitcoin blocks if the chain tip in
     /// the state doesn't match the block hash passed in.
     #[tokio::test]
