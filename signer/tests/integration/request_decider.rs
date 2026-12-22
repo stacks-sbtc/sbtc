@@ -28,7 +28,6 @@ use signer::network::in_memory2::SignerNetwork;
 use signer::request_decider::RequestDeciderEventLoop;
 use signer::stacks::api::MockStacksInteract;
 use signer::storage::DbRead as _;
-use signer::storage::model::BitcoinBlockHash;
 use signer::storage::postgres::PgStore;
 use signer::testing;
 use signer::testing::context::*;
@@ -40,7 +39,6 @@ use crate::setup::IntoEmilyTestingConfig as _;
 use crate::setup::SweepAmounts;
 use crate::setup::SweepRequestKind;
 use crate::setup::TestSignerSet;
-use crate::setup::TestSweepSetup;
 use crate::setup::TestSweepSetup2;
 use crate::setup::backfill_bitcoin_blocks;
 
@@ -157,11 +155,22 @@ async fn handle_pending_deposit_request_address_script_pub_key() {
 
     // This confirms a deposit transaction, and has a nice helper function
     // for storing a real deposit.
-    let setup =
-        TestSweepSetup::new_setup(BitcoinCoreClient::new_regtest(), faucet, 10000, &mut rng);
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 10_000,
+        max_fee: 5_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
+        BitcoinCoreClient::new_regtest(),
+        faucet,
+        &[amounts],
+    );
+    setup.submit_sweep_tx(faucet);
 
     // Let's get the blockchain data into the database.
-    let chain_tip: BitcoinBlockHash = setup.sweep_block_hash.into();
+    let chain_tip = setup.sweep_block_hash().unwrap();
     backfill_bitcoin_blocks(&db, rpc, &chain_tip).await;
 
     // We need to store the deposit request because of the foreign key
@@ -170,14 +179,14 @@ async fn handle_pending_deposit_request_address_script_pub_key() {
 
     // In order to fetch the deposit request that we just store, we need to
     // store the deposit transaction.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // When we run TxSignerEventLoop::handle_pending_deposit_request, we
     // check if the current signer is in the signing set. For this check we
     // need a row in the dkg_shares table.
     setup.store_dkg_shares(&db).await;
 
-    let signer_public_key = setup.aggregated_signer.keypair.public_key().into();
+    let signer_public_key = setup.signers.aggregate_key();
     let mut requests = db
         .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key, u16::MAX)
         .await
@@ -194,7 +203,7 @@ async fn handle_pending_deposit_request_address_script_pub_key() {
         deposit_decisions_retry_window: 1,
         withdrawal_decisions_retry_window: 1,
         blocklist_checker: Some(()),
-        signer_private_key: setup.aggregated_signer.keypair.secret_key().into(),
+        signer_private_key: setup.signers.private_key(),
     };
 
     // We need this so that there is a live "network". Otherwise,
@@ -210,7 +219,7 @@ async fn handle_pending_deposit_request_address_script_pub_key() {
         .unwrap();
 
     // A decision should get stored and there should only be one
-    let outpoint = setup.deposit_request.outpoint;
+    let outpoint = setup.deposits[0].1.outpoint;
     let mut votes = db
         .get_deposit_signers(&outpoint.txid.into(), outpoint.vout)
         .await
@@ -244,11 +253,22 @@ async fn handle_pending_deposit_request_not_in_signing_set() {
 
     // This confirms a deposit transaction, and has a nice helper function
     // for storing a real deposit.
-    let setup =
-        TestSweepSetup::new_setup(BitcoinCoreClient::new_regtest(), faucet, 10000, &mut rng);
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 10_000,
+        max_fee: 5_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
+        BitcoinCoreClient::new_regtest(),
+        faucet,
+        &[amounts],
+    );
+    setup.submit_sweep_tx(faucet);
 
     // Let's get the blockchain data into the database.
-    let chain_tip: BitcoinBlockHash = setup.sweep_block_hash.into();
+    let chain_tip = setup.sweep_block_hash().unwrap();
     backfill_bitcoin_blocks(&db, rpc, &chain_tip).await;
 
     // We need to store the deposit request because of the foreign key
@@ -257,14 +277,14 @@ async fn handle_pending_deposit_request_not_in_signing_set() {
 
     // In order to fetch the deposit request that we just store, we need to
     // store the deposit transaction.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // When we run RequestDeciderEventLoop::handle_pending_deposit_request, we
     // check if the current signer is in the signing set and this adds a
     // signing set.
     setup.store_dkg_shares(&db).await;
 
-    let signer_public_key = setup.aggregated_signer.keypair.public_key().into();
+    let signer_public_key = setup.signers.aggregate_key();
     let mut requests = db
         .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key, u16::MAX)
         .await
@@ -297,7 +317,7 @@ async fn handle_pending_deposit_request_not_in_signing_set() {
         .unwrap();
 
     // A decision should get stored and there should only be one
-    let outpoint = setup.deposit_request.outpoint;
+    let outpoint = setup.deposits[0].1.outpoint;
     let mut votes = db
         .get_deposit_signers(&outpoint.txid.into(), outpoint.vout)
         .await
@@ -465,11 +485,22 @@ async fn blocklist_client_retry(num_failures: u8, failing_iters: u8) {
 
     // This confirms a deposit transaction, and has a nice helper function
     // for storing a real deposit.
-    let setup =
-        TestSweepSetup::new_setup(BitcoinCoreClient::new_regtest(), faucet, 10000, &mut rng);
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 10_000,
+        max_fee: 5_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
+        BitcoinCoreClient::new_regtest(),
+        faucet,
+        &[amounts],
+    );
+    setup.submit_sweep_tx(faucet);
 
     // Let's get the blockchain data into the database.
-    let chain_tip: BitcoinBlockHash = setup.sweep_block_hash.into();
+    let chain_tip = setup.sweep_block_hash().unwrap();
     backfill_bitcoin_blocks(&db, rpc, &chain_tip).await;
 
     let chain_tip_ref = db
@@ -478,7 +509,7 @@ async fn blocklist_client_retry(num_failures: u8, failing_iters: u8) {
         .unwrap()
         .unwrap();
 
-    let stacks_chain_tip = setup.stacks_genesis_block.clone().into();
+    let stacks_chain_tip = setup.stacks_blocks[0].clone().into();
     ctx.state().set_bitcoin_chain_tip(chain_tip_ref);
     ctx.state().set_stacks_chain_tip(stacks_chain_tip);
 
@@ -488,13 +519,13 @@ async fn blocklist_client_retry(num_failures: u8, failing_iters: u8) {
 
     // In order to fetch the deposit request that we just stored, we need to
     // store the deposit transaction.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // We check if the current signer is in the signing set. For this check we
     // need a row in the dkg_shares table.
     setup.store_dkg_shares(&db).await;
 
-    let signer_public_key = setup.aggregated_signer.keypair.public_key().into();
+    let signer_public_key = setup.signers.aggregate_key();
     let mut requests = db
         .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key, u16::MAX)
         .await
@@ -502,7 +533,7 @@ async fn blocklist_client_retry(num_failures: u8, failing_iters: u8) {
     // There should only be the one deposit request that we just fetched.
     assert_eq!(requests.len(), 1);
     let request = requests.pop().unwrap();
-    let outpoint = setup.deposit_request.outpoint;
+    let outpoint = setup.deposits[0].1.outpoint;
 
     let bitcoin_network = bitcoin::Network::from(ctx.config().signer.network);
     let sender_address =
@@ -537,7 +568,7 @@ async fn blocklist_client_retry(num_failures: u8, failing_iters: u8) {
         context: ctx.clone(),
         context_window: 10000,
         blocklist_checker: Some(blocklist_client),
-        signer_private_key: setup.aggregated_signer.keypair.secret_key().into(),
+        signer_private_key: setup.signers.private_key(),
         deposit_decisions_retry_window: 1,
         withdrawal_decisions_retry_window: 1,
     };
@@ -607,11 +638,25 @@ async fn do_not_procceed_with_blocked_addresses(is_withdrawal: bool, is_blocked:
     let (rpc, faucet) = sbtc::testing::regtest::initialize_blockchain();
 
     // Creating test setup which will help store transactions and requests
-    let setup =
-        TestSweepSetup::new_setup(BitcoinCoreClient::new_regtest(), faucet, 10000, &mut rng);
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = [
+        SweepAmounts {
+            amount: 10_000,
+            max_fee: 5_000,
+            kind: SweepRequestKind::DepositV1,
+        },
+        SweepAmounts {
+            amount: 10_000,
+            max_fee: 5_000,
+            kind: SweepRequestKind::Withdrawal,
+        },
+    ];
+    let mut setup =
+        TestSweepSetup2::new_setup(signers, BitcoinCoreClient::new_regtest(), faucet, &amounts);
+    setup.submit_sweep_tx(faucet);
 
     // Let's get the blockchain data into the database.
-    let chain_tip: BitcoinBlockHash = setup.sweep_block_hash.into();
+    let chain_tip = setup.sweep_block_hash().unwrap();
     backfill_bitcoin_blocks(&db, rpc, &chain_tip).await;
 
     let chain_tip_ref = db
@@ -627,14 +672,14 @@ async fn do_not_procceed_with_blocked_addresses(is_withdrawal: bool, is_blocked:
 
     if is_withdrawal {
         // For withdrawals we can store only request and dkg shares
-        setup.store_withdrawal_request(&db).await;
+        setup.store_withdrawal_requests(&db).await;
     } else {
         // We need to store the deposit request because of the foreign key
         // constraint on the deposit_signers table.
         setup.store_deposit_request(&db).await;
         // In order to fetch the deposit request that we just stored, we need to
         // store the deposit transaction.
-        setup.store_deposit_tx(&db).await;
+        setup.store_deposit_txs(&db).await;
     }
     // We check if the current signer is in the signing set. For this check we
     // need a row in the dkg_shares table.
@@ -644,7 +689,7 @@ async fn do_not_procceed_with_blocked_addresses(is_withdrawal: bool, is_blocked:
     ctx.state()
         .set_stacks_chain_tip(stacks_chain_tip.clone().into());
 
-    let signer_public_key = setup.aggregated_signer.keypair.public_key().into();
+    let signer_public_key = setup.signers.aggregate_key();
 
     let deposit_requests = db
         .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key, u16::MAX)
@@ -706,7 +751,7 @@ async fn do_not_procceed_with_blocked_addresses(is_withdrawal: bool, is_blocked:
         context: ctx.clone(),
         context_window: 10000,
         blocklist_checker: Some(blocklist_client),
-        signer_private_key: setup.aggregated_signer.keypair.secret_key().into(),
+        signer_private_key: setup.signers.private_key(),
         deposit_decisions_retry_window: 1,
         withdrawal_decisions_retry_window: 1,
     };
