@@ -19,6 +19,7 @@ use signer::storage::model::BitcoinBlockRef;
 use signer::storage::model::DkgSharesStatus;
 use signer::storage::model::EncryptedDkgShares;
 use signer::storage::model::KeyRotationEvent;
+use signer::storage::model::RegistryKey;
 use signer::storage::model::StacksBlockHash;
 use signer::storage::model::StacksPrincipal;
 use signer::storage::model::StacksTxId;
@@ -127,9 +128,8 @@ impl TestRotateKeySetup {
         db.write_encrypted_dkg_shares(&shares).await.unwrap();
     }
 
-    /// Store rotate key tx.
-    pub async fn store_rotate_keys(&self, db: &PgStore) {
-        let aggregate_key: PublicKey = self.aggregate_key();
+    /// Store a rotate key tx with the given registry key.
+    pub async fn store_rotate_keys(&self, db: &PgStore, registry_key: RegistryKey) {
         let address = StacksPrincipal::from(clarity::vm::types::PrincipalData::from(
             self.wallet.address().clone(),
         ));
@@ -137,7 +137,7 @@ impl TestRotateKeySetup {
             address,
             block_hash: self.block_hash,
             txid: self.txid,
-            aggregate_key: aggregate_key.into(),
+            aggregate_key: registry_key.into(),
             signer_set: self.signer_keys.clone(),
             signatures_required: self.signatures_required,
         };
@@ -553,9 +553,6 @@ async fn rotate_key_validation_wrong_deployer() {
 
     let setup = TestRotateKeySetup::new(&db, 2, 3, &mut rng).await;
 
-    // Normal: we store setup dkg shares
-    setup.store_dkg_shares(&db).await;
-
     // Normal: we get the rotate key from the setup
     let (rotate_key_tx, mut req_ctx) = make_rotate_key(&setup);
 
@@ -596,9 +593,6 @@ async fn rotate_key_validation_wrong_signing_set() {
         .build();
 
     let setup = TestRotateKeySetup::new(&db, 2, 3, &mut rng).await;
-
-    // Normal: we store setup dkg shares
-    setup.store_dkg_shares(&db).await;
 
     // Normal: we get the rotate key from the setup
     let (rotate_key_tx, req_ctx) = make_rotate_key(&setup);
@@ -730,6 +724,8 @@ async fn rotate_key_validation_wrong_signatures_required() {
     testing::storage::drop_db(db).await;
 }
 
+/// Check that we reject a rotate keys transaction if the same key rotation
+/// is already confirmed on the canonical Stacks blockchain.
 #[tokio::test]
 async fn rotate_key_validation_replay() {
     // Normal: preamble
@@ -747,25 +743,31 @@ async fn rotate_key_validation_replay() {
     let test_data = TestData::generate(&mut rng, &[], &test_model_params);
     test_data.write_to(&db).await;
 
+    let setup = TestRotateKeySetup::new(&db, 2, 3, &mut rng).await;
     let ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_mocked_clients()
-        .with_v1_signing()
+        .modify_settings(|settings| {
+            settings.signer.bootstrap_signing_set = setup.signer_keys.iter().copied().collect();
+            settings.signer.private_key = setup.aggregated_signer.keypair.secret_key().into();
+            settings.signer.bootstrap_signatures_required = setup.signatures_required;
+            settings.signer.deployer = StacksAddress::burn_address(false);
+        })
         .build();
 
-    let setup = TestRotateKeySetup::new(&db, 2, 3, &mut rng).await;
-
-    // Normal: we store setup dkg shares
-    setup.store_dkg_shares(&db).await;
-
-    // Normal: we get the rotate key from the setup
-    let (rotate_key_tx, req_ctx) = make_rotate_key(&setup);
+    // Normal: we get the rotate key from the config, and every signer is
+    // ready.
+    let (_, req_ctx) = make_rotate_key(&setup);
+    let rotate_key_tx = RotateKeysV1::load(&ctx, &req_ctx.chain_tip).await.unwrap();
+    record_readiness(&ctx, &rotate_key_tx, req_ctx.chain_tip, 3);
 
     // Check to see if validation passes.
     rotate_key_tx.validate(&ctx, &req_ctx).await.unwrap();
 
     // Different: store the rotate key tx
-    setup.store_rotate_keys(&db).await;
+    setup
+        .store_rotate_keys(&db, rotate_key_tx.aggregate_key)
+        .await;
 
     let validate_future = rotate_key_tx.validate(&ctx, &req_ctx);
     match validate_future.await.unwrap_err() {
@@ -775,7 +777,8 @@ async fn rotate_key_validation_replay() {
         err => panic!("unexpected error during validation {err}"),
     }
 
-    // Check that, if we exclude the rotate key from the canonical chain, validation passes
+    // Check that, if we exclude the rotate key from the canonical Stacks
+    // chain, validation passes.
     let test_model_params = testing::storage::model::Params {
         num_bitcoin_blocks: 2,
         num_stacks_blocks_per_bitcoin_block: 1,
@@ -788,8 +791,6 @@ async fn rotate_key_validation_replay() {
     test_data.write_to(&db).await;
 
     let mut req_ctx_fork = req_ctx;
-    req_ctx_fork.chain_tip.block_hash = test_data.bitcoin_blocks[0].block_hash;
-    req_ctx_fork.chain_tip.block_height = test_data.bitcoin_blocks[0].block_height;
     req_ctx_fork.stacks_chain_tip = test_data.stacks_blocks.last().unwrap().block_hash;
 
     rotate_key_tx.validate(&ctx, &req_ctx_fork).await.unwrap();

@@ -187,6 +187,22 @@ where
     U: AsUtxo,
 {
     let recipient = PrincipalData::from(StacksAddress::burn_address(false));
+    make_v2_deposit_request_to(depositor, amount, utxo, max_fee, key_set, recipient)
+}
+
+/// Construct a signed deposit transaction locked by the given v2 key set,
+/// and the deposit request for sweeping it.
+pub fn make_v2_deposit_request_to<U>(
+    depositor: &Recipient,
+    amount: u64,
+    utxo: U,
+    max_fee: u64,
+    key_set: &sbtc::SignerKeySet,
+    recipient: PrincipalData,
+) -> (Transaction, DepositRequest, DepositInfo)
+where
+    U: AsUtxo,
+{
     let deposit_inputs = DepositScriptInputsV2::new(
         key_set.public_keys().clone(),
         key_set.signatures_required(),

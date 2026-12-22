@@ -8,9 +8,9 @@ use std::{
 };
 
 use assert_matches::assert_matches;
-use bitcoin::{AddressType, Amount, consensus::encode::serialize_hex};
-use bitcoincore_rpc::RpcApi as _;
-use bitcoincore_rpc_json::Utxo;
+use bitcoin::{AddressType, Amount, Script};
+use bitcoincore_rpc::{Client, RpcApi as _};
+use bitcoincore_rpc_json::{ScanTxOutRequest, Utxo};
 use blockstack_lib::chainstate::stacks::TransactionPayload;
 use clarity::{
     types::chainstate::StacksAddress,
@@ -19,7 +19,7 @@ use clarity::{
         types::{PrincipalData, QualifiedContractIdentifier, StacksAddressExtensions as _},
     },
 };
-use emily_client::{apis::deposit_api, models::CreateDepositRequestBody};
+use emily_client::apis::deposit_api;
 use futures::stream::StreamExt as _;
 use more_asserts::{assert_ge, assert_le};
 use rand::rngs::OsRng;
@@ -27,7 +27,7 @@ use sbtc::{
     events::RegistryEvent,
     testing::{
         containers::TestContainersBuilder,
-        regtest::{BITCOIN_CORE_FALLBACK_FEE, Recipient, get_btc_balance},
+        regtest::{BITCOIN_CORE_FALLBACK_FEE, Recipient},
     },
 };
 use secp256k1::Keypair;
@@ -41,7 +41,7 @@ use signer::{
     context::Context as _,
     emily_client::EmilyClient,
     error::Error,
-    keys::{PublicKey, SignerScriptPubKey as _},
+    keys::PublicKey,
     network::in_memory2::WanNetwork,
     stacks::{
         api::{ClarityName, StacksClient, StacksInteract as _, SubmitTxResponse},
@@ -49,7 +49,7 @@ use signer::{
         wallet::SignerWallet,
     },
     storage::{DbRead as _, DbWrite as _, model, postgres::PgStore},
-    testing::{self, context::*, wallet::InitiateWithdrawalRequest},
+    testing::{self, btc::build_emily_request, context::*, wallet::InitiateWithdrawalRequest},
     util::{FutureExt as _, Sleep},
 };
 
@@ -64,10 +64,18 @@ use crate::{
     transaction_coordinator::{
         IntegrationTestContext, start_event_loops, wait_for_tenure_completed,
     },
-    utxo_construction::make_deposit_request_to,
+    utxo_construction::make_v2_deposit_request_to,
 };
 
 const SIMULATED_EVENT_OBSERVER_POLLING: Duration = Duration::from_millis(200);
+
+/// Return the total amount of the UTXOs locked by the given scriptPubKey.
+fn get_script_balance(rpc: &Client, script_pubkey: &Script) -> Amount {
+    let descriptor = format!("raw({})", script_pubkey.to_hex_string());
+    rpc.scan_tx_out_set_blocking(&[ScanTxOutRequest::Single(descriptor)])
+        .unwrap()
+        .total_amount
+}
 
 /// Produce enough linked blocks in the current Stacks tenure for it to be
 /// eligible as a withdrawal checkpoint.
@@ -155,16 +163,16 @@ pub async fn start_signers(
             .with_bitcoin_client(bitcoin_client.clone())
             .with_emily_client(emily_client.clone())
             .with_stacks_client(stacks_client.clone())
-            .with_v1_signing()
             .modify_settings(|settings| {
                 settings.signer.private_key = kp.secret_key().into();
                 settings.signer.bootstrap_signing_set = public_keys.iter().cloned().collect();
                 settings.signer.bootstrap_signatures_required = signatures_required;
-                // Without an explicit height we keep the configured one;
-                // overriding it with None would fall back to the testnet
-                // activation height, which the regtest chain is already past.
+                // By default, v2 signing is active and DKG is disabled. With
+                // an explicit height the signers run DKG, and only use v2
+                // signing from that height on.
                 if let Some(height) = v2_signing_block_height {
                     settings.signer.v2_signing_block_height = Some(height.into());
+                    settings.signer.dkg_disable_block_height = Some(u64::MAX.into());
                 }
                 settings.signer.bitcoin_processing_delay = bitcoin_processing_delay;
                 settings.signer.deployer = wallet.address().clone();
@@ -473,18 +481,20 @@ async fn deposit_and_withdrawal() {
     wait_for_new_nonce(&stacks_client, &deployer, old_nonce).await;
     // Now we should have a key rotation
 
-    let aggregate_key = stacks_client
-        .get_current_signers_aggregate_key(&deployer)
+    let signer_set_info = stacks_client
+        .get_current_signer_set_info(&deployer)
         .await
         .unwrap()
-        .expect("no aggregate key in contract")
-        .v1_public_key()
-        .expect("test requires a v1 signer key");
-    let aggregate_key_bitcoin = (*aggregate_key).into();
+        .expect("no signer set in contract");
+    let signer_config = &signers[0].0.config().signer;
+    assert!(signer_set_info.matches(&signer_config.bootstrap_signing_set, signatures_required));
+
+    let key_set = signer_config.v2_signer_key_set().unwrap();
+    let signers_script_pubkey = key_set.script_pubkey();
 
     // Signers require a donation
     let donation_amount = 10_000;
-    faucet.send_to_script(donation_amount, aggregate_key.signers_script_pubkey());
+    faucet.send_to_script(donation_amount, signers_script_pubkey.clone());
 
     let depositor = Recipient::new(AddressType::P2tr);
     let deposit_amount = 100_000;
@@ -499,7 +509,7 @@ async fn deposit_and_withdrawal() {
     let chain_tip = faucet.generate_block().into();
     wait_for_tenure_completed(&signers, chain_tip).await;
     // Now the funding txs should be confirmed, we can submit the deposit
-    let peg_balance = get_btc_balance(rpc, &aggregate_key_bitcoin, AddressType::P2tr).to_sat();
+    let peg_balance = get_script_balance(rpc, &signers_script_pubkey).to_sat();
     assert_eq!(peg_balance, donation_amount);
 
     assert_eq!(depositor.get_balance(rpc).to_sat(), depositor_fund_amount);
@@ -520,28 +530,20 @@ async fn deposit_and_withdrawal() {
         amount: Amount::from_sat(depositor_fund_amount),
         height: 0,
     };
-    let (deposit_tx, deposit_request, deposit_info) = make_deposit_request_to(
+    let (deposit_tx, _, deposit_info) = make_v2_deposit_request_to(
         &depositor,
         deposit_amount,
         depositor_utxo,
         deposit_max_fee,
-        aggregate_key.into(),
+        &key_set,
         recipient.clone(),
     );
     rpc.send_raw_transaction(&deposit_tx)
         .expect("cannot submit deposit tx");
 
-    let emily_request = CreateDepositRequestBody {
-        bitcoin_tx_output_index: deposit_request.outpoint.vout,
-        bitcoin_txid: deposit_request.outpoint.txid.to_string(),
-        deposit_script: deposit_request.deposit_script.to_hex_string(),
-        reclaim_script: deposit_info.reclaim_script.to_hex_string(),
-        transaction_hex: serialize_hex(&deposit_tx),
-        recipient: None,
-        max_fee: None,
-    };
+    let emily_request = build_emily_request(&deposit_info, &deposit_tx);
 
-    deposit_api::create_deposit(emily_client.config(), emily_request.clone())
+    deposit_api::create_deposit(emily_client.config(), emily_request)
         .await
         .expect("cannot create emily deposit");
 
@@ -557,7 +559,7 @@ async fn deposit_and_withdrawal() {
 
     assert_eq!(depositor.get_balance(rpc), Amount::ZERO);
 
-    let peg_new_balance = get_btc_balance(rpc, &aggregate_key_bitcoin, AddressType::P2tr).to_sat();
+    let peg_new_balance = get_script_balance(rpc, &signers_script_pubkey).to_sat();
     let fee_paid = peg_balance + deposit_amount - peg_new_balance;
     assert_ge!(fee_paid, 1);
     assert_le!(fee_paid, deposit_max_fee);
@@ -701,7 +703,7 @@ async fn deposit_and_withdrawal() {
     }
     // Now the withdrawal should be swept (in mempool)
 
-    let peg_new_balance = get_btc_balance(rpc, &aggregate_key_bitcoin, AddressType::P2tr).to_sat();
+    let peg_new_balance = get_script_balance(rpc, &signers_script_pubkey).to_sat();
     assert_eq!(peg_balance, peg_new_balance);
 
     let is_withdrawal_completed = stacks_client
@@ -716,7 +718,7 @@ async fn deposit_and_withdrawal() {
     wait_for_new_nonce(&stacks_client, &deployer, old_nonce).await;
     // Now the withdrawal sweep should be confirmed and the withdrawal completed
 
-    let peg_new_balance = get_btc_balance(rpc, &aggregate_key_bitcoin, AddressType::P2tr).to_sat();
+    let peg_new_balance = get_script_balance(rpc, &signers_script_pubkey).to_sat();
     assert_le!(peg_new_balance, peg_balance - withdrawal_amount);
     assert_ge!(
         peg_new_balance,
