@@ -50,8 +50,6 @@ use signer::storage::DbWrite as _;
 use signer::storage::model;
 use signer::storage::model::BitcoinBlockHash;
 use signer::storage::model::BitcoinBlockHeight;
-use signer::storage::model::DkgSharesStatus;
-use signer::storage::model::EncryptedDkgShares;
 use signer::storage::model::TaprootScriptHash;
 use signer::storage::model::TxOutput;
 use signer::storage::model::TxOutputType;
@@ -74,8 +72,6 @@ use signer::testing::context::TestContext;
 use signer::testing::context::*;
 use signer::testing::get_rng;
 use signer::testing::storage::model::TestData;
-use signer::transaction_coordinator::should_run_dkg;
-use signer::transaction_signer::assert_allow_dkg_begin;
 use url::Url;
 
 use crate::containers::BitcoinContainerExt as _;
@@ -84,7 +80,6 @@ use crate::setup::SweepRequestKind;
 use crate::setup::TestSignerSet;
 use crate::setup::TestSweepSetup2;
 use crate::setup::clean_emily_setup;
-use crate::setup::fetch_canonical_bitcoin_blockchain;
 use crate::setup::new_emily_setup;
 use crate::transaction_coordinator::mock_reqwests_status_code_error;
 use crate::utxo_construction::make_v2_deposit_request;
@@ -1487,221 +1482,6 @@ async fn block_observer_updates_state_after_observing_bitcoin_block() {
     // registry.
     assert_eq!(state.get_current_limits(), SbtcLimits::unlimited());
     assert_eq!(state.registry_signer_set_info(), Some(rotated_info));
-
-    testing::storage::drop_db(db).await;
-}
-
-/// This test checks that the block observer correctly update the state of
-/// pending DKG shares once they exit the verification window
-#[tokio::test]
-async fn block_observer_updates_dkg_shares_after_observing_bitcoin_block() {
-    let mut rng = get_rng();
-    // We start with the typical setup with a fresh database and context
-    // with a real bitcoin core client and a real connection to our
-    // database.
-    let stack = TestContainersBuilder::start_bitcoin().await;
-    let bitcoin = stack.bitcoin().await;
-    let rpc = bitcoin.rpc();
-    let faucet = &bitcoin.get_faucet();
-
-    let db = testing::storage::new_test_database().await;
-    let verification_window = 5;
-    let ctx = TestContext::builder()
-        .with_v1_signing()
-        .modify_settings(|config| config.signer.dkg_verification_window = verification_window)
-        .with_storage(db.clone())
-        .with_bitcoin_client(bitcoin.get_client())
-        .with_mocked_emily_client()
-        .with_mocked_stacks_client()
-        .build();
-
-    // We backfill the blockchain data in the database so that the block
-    // observer doesn't need do it, speeding up the test.
-    fetch_canonical_bitcoin_blockchain(&db, rpc).await;
-
-    // We need to set up the stacks client as well. We use it to fetch
-    // information about the Stacks blockchain, so we need to prep it, even
-    // though it isn't necessary for our test.
-    let chain_tip = get_canonical_chain_tip(rpc);
-
-    ctx.with_stacks_client(|client| {
-        client
-            .expect_get_tenure_info()
-            .returning(|| Box::pin(std::future::ready(Ok(DUMMY_TENURE_INFO.clone()))));
-        client.expect_get_block().returning(|_| {
-            let response = Ok(NakamotoBlock {
-                header: NakamotoBlockHeader::empty(),
-                txs: Vec::new(),
-            });
-            Box::pin(std::future::ready(response))
-        });
-        let tenure_headers = TenureBlockHeaders::from_anchor(&chain_tip);
-
-        client
-            .expect_get_tenure_headers()
-            .returning(move |_| Box::pin(std::future::ready(Ok(tenure_headers.clone()))));
-
-        client.expect_get_epoch_status().returning(|| {
-            Box::pin(std::future::ready(Ok(StacksEpochStatus::PostNakamoto {
-                nakamoto_start_height: BitcoinBlockHeight::from(232_u32),
-            })))
-        });
-
-        client.expect_get_contract_source().returning(|_, _| {
-            Box::pin(async {
-                Err(Error::StacksNodeResponse(
-                    mock_reqwests_status_code_error(404).await,
-                ))
-            })
-        });
-    })
-    .await;
-
-    ctx.with_emily_client(|client| {
-        client
-            .expect_get_deposits()
-            .returning(|| Box::pin(std::future::ready(Ok(vec![]))));
-
-        client
-            .expect_get_limits()
-            .returning(|| Box::pin(std::future::ready(Ok(SbtcLimits::unlimited()))));
-    })
-    .await;
-
-    // We only proceed with the test after the BlockObserver "process" has
-    // started, and we use this counter to notify us when that happens.
-    let start_flag = Arc::new(AtomicBool::new(false));
-    let flag = start_flag.clone();
-
-    let bitcoin_block_source = bitcoin.start_chain_tip_poller().await;
-    let block_observer = BlockObserver {
-        context: ctx.clone(),
-        bitcoin_block_source,
-    };
-
-    // In this test the signer set public keys start empty. When running
-    // the signer binary the signer starts as the bootstrap signing set.
-    // Also, the sbtc limits start off as "zero" and then get updated by
-    // the block observer.
-    let state = ctx.state();
-    assert_eq!(state.get_current_limits(), SbtcLimits::zero());
-    assert!(state.registry_signer_set_info().is_none());
-
-    let storage = ctx.get_storage();
-
-    // Initially, we have no dkg shares
-    let shares = storage.get_latest_encrypted_dkg_shares().await;
-    assert!(shares.unwrap().is_none());
-
-    tokio::spawn(async move {
-        flag.store(true, Ordering::Relaxed);
-        block_observer.run().await
-    });
-
-    // Wait for the task to start.
-    while !start_flag.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    // Let's generate a new block and wait for our block observer to send a
-    // BitcoinBlockObserved signal.
-    let chain_tip = faucet.generate_block().into();
-
-    wait_for_block_observed(&ctx, chain_tip).await;
-
-    // If we pass the above without panicking it should be fine, this is just a
-    // sanity check.
-    let db_chain_tip = db
-        .get_bitcoin_canonical_chain_tip_ref()
-        .await
-        .expect("cannot get chain tip")
-        .expect("missing chain tip");
-    assert_eq!(db_chain_tip.block_hash, chain_tip);
-
-    // Still no dkg shares
-    assert!(
-        storage
-            .get_latest_encrypted_dkg_shares()
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(storage.get_encrypted_dkg_shares_count().await.unwrap(), 0);
-
-    // Signers and coordinator should allow DKG
-    assert!(should_run_dkg(&ctx, &db_chain_tip).await.unwrap());
-    assert!(assert_allow_dkg_begin(&ctx, &db_chain_tip).await.is_ok());
-
-    // Okay now let's add in some DKG shares into the database.
-    let mut dkg_shares: EncryptedDkgShares = Faker.fake_with_rng(&mut rng);
-    dkg_shares.started_at_bitcoin_block_height = db_chain_tip.block_height;
-    dkg_shares.dkg_shares_status = DkgSharesStatus::Unverified;
-
-    db.write_encrypted_dkg_shares(&dkg_shares).await.unwrap();
-
-    // Now we have a DKG shares entry
-    assert_eq!(storage.get_encrypted_dkg_shares_count().await.unwrap(), 1);
-    // We want to make sure that we don't allow DKG because of the signer
-    // set info being unset, so we set it now.
-    prevent_dkg_on_changed_signer_set_info(&ctx, dkg_shares.aggregate_key);
-
-    // Signers and coordinator should NOT allow DKG
-    assert!(!should_run_dkg(&ctx, &db_chain_tip).await.unwrap());
-    assert!(assert_allow_dkg_begin(&ctx, &db_chain_tip).await.is_err());
-
-    // While in the verification window, we expect the share to stay in pending
-    for _ in 0..verification_window {
-        let chain_tip = faucet.generate_block().into();
-
-        wait_for_block_observed(&ctx, chain_tip).await;
-
-        // Check that the chain tip has been updated (sanity check)
-        let db_chain_tip = db
-            .get_bitcoin_canonical_chain_tip_ref()
-            .await
-            .expect("cannot get chain tip")
-            .expect("missing chain tip");
-        assert_eq!(db_chain_tip.block_hash, chain_tip);
-
-        let latest_dkg = storage
-            .get_latest_encrypted_dkg_shares()
-            .await
-            .expect("cannot get latest dkg shares")
-            .expect("missing latest dkg shares");
-        assert_eq!(latest_dkg, dkg_shares);
-        assert_eq!(storage.get_encrypted_dkg_shares_count().await.unwrap(), 1);
-
-        // Signers and coordinator should NOT allow DKG
-        assert!(!should_run_dkg(&ctx, &db_chain_tip).await.unwrap());
-        assert!(assert_allow_dkg_begin(&ctx, &db_chain_tip).await.is_err());
-    }
-
-    // With this block we exit the verification window
-    let chain_tip = faucet.generate_block().into();
-
-    wait_for_block_observed(&ctx, chain_tip).await;
-
-    // Check that the chain tip has been updated (sanity check)
-    let db_chain_tip = db
-        .get_bitcoin_canonical_chain_tip_ref()
-        .await
-        .expect("cannot get chain tip")
-        .expect("missing chain tip");
-    assert_eq!(db_chain_tip.block_hash, chain_tip);
-
-    let latest_dkg = storage
-        .get_latest_encrypted_dkg_shares()
-        .await
-        .expect("cannot get latest dkg shares")
-        .expect("missing latest dkg shares");
-
-    // And now the DKG shares should be marked as failed
-    assert_eq!(latest_dkg.dkg_shares_status, DkgSharesStatus::Failed);
-    assert_eq!(storage.get_encrypted_dkg_shares_count().await.unwrap(), 0);
-
-    // Signers and coordinator should allow again DKG
-    assert!(should_run_dkg(&ctx, &db_chain_tip).await.unwrap());
-    assert!(assert_allow_dkg_begin(&ctx, &db_chain_tip).await.is_ok());
 
     testing::storage::drop_db(db).await;
 }

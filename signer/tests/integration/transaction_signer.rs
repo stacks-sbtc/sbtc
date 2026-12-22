@@ -8,21 +8,15 @@ use bitcoincore_rpc::RpcApi as _;
 use fake::Fake as _;
 use fake::Faker;
 use lru::LruCache;
-use rand::rngs::OsRng;
 use sbtc::testing::containers::TestContainersBuilder;
-use signer::bitcoin::MockBitcoinInteract;
 use signer::bitcoin::rpc::BitcoinCoreClient;
-use signer::emily_client::MockEmilyInteract;
 use signer::message::Payload;
 use signer::network::in_memory2::SignerNetworkInstance;
-use signer::stacks::api::MockStacksInteract;
 use signer::stacks::api::SignerSetInfo;
 use signer::stacks::wallet::MultisigTx;
 use signer::stacks::wallet::SignerWallet;
 use signer::storage::DbRead as _;
 use signer::storage::DbWrite as _;
-use signer::storage::postgres::PgStore;
-use signer::testing::btc::get_canonical_chain_tip;
 use signer::transaction_signer::BITCOIN_SIGN_REQUEST_LRU_SIZE;
 use signer::transaction_signer::STACKS_SIGN_REQUEST_LRU_SIZE;
 use test_case::test_case;
@@ -63,7 +57,6 @@ use signer::transaction_signer::ChainTipStatus;
 use signer::transaction_signer::MsgChainTipReport;
 use signer::transaction_signer::TxSignerEventLoop;
 use signer::wsts_state_machine::StateMachineId;
-use wsts::net::DkgBegin;
 use wsts::net::Message as WstsNetMessage;
 use wsts::net::NonceRequest;
 
@@ -78,16 +71,6 @@ use crate::setup::fetch_canonical_bitcoin_blockchain;
 use crate::setup::fill_signers_utxo;
 use crate::setup::set_deposit_incomplete;
 use crate::setup::set_verification_status;
-
-type MockedTxSigner = TxSignerEventLoop<
-    TestContext<
-        PgStore,
-        WrappedMock<MockBitcoinInteract>,
-        WrappedMock<MockStacksInteract>,
-        WrappedMock<MockEmilyInteract>,
-    >,
-    SignerNetworkInstance,
->;
 
 /// Test that [`TxSignerEventLoop::assert_valid_stacks_tx_sign_request`]
 /// errors when the signer is not in the signer set.
@@ -153,8 +136,6 @@ async fn signing_set_validation_check_for_stacks_transactions() {
         wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
-        dkg_begin_pause: None,
-        dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
         bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
@@ -269,8 +250,6 @@ async fn signer_rejects_stacks_txns_with_too_high_a_fee(
         wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
-        dkg_begin_pause: None,
-        dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
         bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
@@ -375,8 +354,6 @@ async fn signer_rejects_multiple_attempts_in_tenure() {
         wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
-        dkg_begin_pause: None,
-        dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
         bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
@@ -535,8 +512,6 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
         wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
-        dkg_begin_pause: None,
-        dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
         bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
@@ -635,9 +610,9 @@ async fn presign_requests_with_dkg_shares_status(status: DkgSharesStatus, is_ok:
     let ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_mocked_clients()
-        .with_v1_signing()
         .modify_settings(|settings| {
             settings.signer.bootstrap_signatures_required = 2;
+            settings.signer.v2_signing_block_height = Some(u64::MAX.into());
         })
         .build();
 
@@ -717,8 +692,6 @@ async fn presign_requests_with_dkg_shares_status(status: DkgSharesStatus, is_ok:
         // one of the public keys that we stored in the DKG shares table.
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
-        dkg_begin_pause: None,
-        dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
         bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
@@ -817,8 +790,6 @@ pub async fn presign_request_ignore_request_if_already_processed_this_block() {
         // one of the public keys in the signer set.
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
-        dkg_begin_pause: None,
-        dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
         bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
@@ -1041,8 +1012,6 @@ async fn presign_rows_only_written_for_valid_transactions(request_counts: Vec<Tx
         // one of the public keys in the signer set.
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
-        dkg_begin_pause: None,
-        dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
         bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
@@ -1253,8 +1222,6 @@ mod serial {
             // one of the public keys that we stored in the DKG shares table.
             signer_private_key: setup.signers.private_key(),
             last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
             stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
             bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
         };
@@ -1396,9 +1363,7 @@ mod serial {
             // We use this private key because it needs to be associated with
             // one of the public keys that we stored in the DKG shares table.
             signer_private_key: setup.signers.private_key(),
-            dkg_begin_pause: None,
             last_presign_block: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
             stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
             bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
         };
@@ -1537,473 +1502,6 @@ mod serial {
                 error_chain_tip,
             )) if error_sighash == sighash && error_chain_tip == report.chain_tip.block_hash
         ));
-
-        testing::storage::drop_db(db).await;
-    }
-}
-
-#[tokio::test]
-async fn max_one_state_machine_per_bitcoin_block_hash_for_dkg() {
-    let db = testing::storage::new_test_database().await;
-
-    let mut rng = get_rng();
-    // Build the test context with mocked clients
-    let ctx = TestContext::builder()
-        .with_storage(db.clone())
-        .with_mocked_clients()
-        .with_v1_signing()
-        .modify_settings(|settings| {
-            settings.signer.bootstrap_signatures_required = 2;
-        })
-        .build();
-
-    // Let's make sure that the database has the chain tip.
-    let stack = TestContainersBuilder::start_bitcoin().await;
-    let bitcoin = stack.bitcoin().await;
-    let rpc = bitcoin.rpc();
-
-    let headers = &get_canonical_chain_tip(rpc);
-    let chain_tip = BitcoinBlockRef {
-        block_hash: headers.hash.into(),
-        block_height: headers.height.into(),
-    };
-    backfill_bitcoin_blocks(&db, rpc, &chain_tip.block_hash).await;
-
-    let signer_set_public_keys = ctx.config().signer.bootstrap_signing_set.clone();
-
-    ctx.state()
-        .update_current_signer_set(signer_set_public_keys);
-
-    // Initialize the transaction signer event loop
-    let network = WanNetwork::default();
-    let net = network.connect(&ctx);
-    let mut tx_signer = TxSignerEventLoop {
-        network: net.spawn(),
-        context: ctx.clone(),
-        context_window: 10000,
-        wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-        signer_private_key: ctx.config().signer.private_key,
-        last_presign_block: None,
-        dkg_begin_pause: None,
-        dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
-        stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-        bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-    };
-
-    // We need to convince the signer event loop that it should accept the
-    // message that we are going to send it. DkgBegin messages are only
-    // accepted from the coordinator on the canonical chain tip.
-    let mut report = MsgChainTipReport {
-        sender_is_coordinator: true,
-        chain_tip_status: ChainTipStatus::Canonical,
-        chain_tip,
-    };
-
-    // Now for the DKG begin message. We pick an arbitrary dkg_id, and an
-    // arbitrary transaction ID.
-    let dkg_id = 2;
-    let dkg_begin_msg = WstsMessage {
-        id: bitcoin::Txid::all_zeros().into(),
-        inner: wsts::net::Message::DkgBegin(DkgBegin { dkg_id }),
-    };
-    let msg_public_key = PublicKey::from_private_key(&PrivateKey::new(&mut rng));
-
-    // Sanity check, the state machines cache should be empty.
-    assert!(tx_signer.wsts_state_machines.is_empty());
-
-    tx_signer
-        .handle_wsts_message(&dkg_begin_msg, msg_public_key, &report)
-        .await
-        .unwrap();
-
-    // We should have a state machine associated with the current chain tip
-    // request message that we just received.
-    let id1 = StateMachineId::from(&chain_tip);
-    let state_machine = tx_signer.wsts_state_machines.get(&id1).unwrap();
-    assert_eq!(state_machine.dkg_id(), dkg_id);
-    assert_eq!(tx_signer.wsts_state_machines.len(), 1);
-
-    // Now let's see what happens when we receive another dkg message with
-    // a different `dkg_id`. The expected behavior is that a new state
-    // machine gets created, overwriting any existing one.
-    let dkg_id = 1234;
-    let dkg_begin_msg = WstsMessage {
-        id: bitcoin::Txid::from_byte_array(Faker.fake_with_rng(&mut rng)).into(),
-        inner: wsts::net::Message::DkgBegin(DkgBegin { dkg_id }),
-    };
-
-    tx_signer
-        .handle_wsts_message(&dkg_begin_msg, msg_public_key, &report)
-        .await
-        .unwrap();
-
-    let state_machine = tx_signer.wsts_state_machines.get(&id1).unwrap();
-    assert_eq!(state_machine.dkg_id(), dkg_id);
-    assert_eq!(tx_signer.wsts_state_machines.len(), 1);
-
-    // If we say the current chain tip is something else, a new state
-    // machine will be created associated with that chain tip. We keep the
-    // height, since DKG does not run at or after the v2 activation height.
-    report.chain_tip = BitcoinBlockRef {
-        block_hash: Faker.fake_with_rng(&mut rng),
-        block_height: chain_tip.block_height,
-    };
-
-    tx_signer
-        .handle_wsts_message(&dkg_begin_msg, msg_public_key, &report)
-        .await
-        .unwrap();
-
-    let id2 = StateMachineId::from(&report.chain_tip);
-    let state_machine = tx_signer.wsts_state_machines.get(&id2).unwrap();
-    assert_eq!(state_machine.dkg_id(), dkg_id);
-    assert_eq!(tx_signer.wsts_state_machines.len(), 2);
-
-    testing::storage::drop_db(db).await;
-}
-
-/// Module containing tests for the
-/// [`MockedTxSigner::validate_dkg_verification_message`] function. See
-/// [`MockedTxSigner`] for information on the validations that these tests
-/// are asserting.
-mod validate_dkg_verification_message {
-    use secp256k1::Keypair;
-
-    use signer::{
-        bitcoin::utxo::UnsignedMockTransaction, keys::PublicKeyXOnly,
-        storage::model::EncryptedDkgShares,
-    };
-
-    use super::*;
-
-    /// Helper struct for testing
-    /// [`MockedTxSigner::validate_dkg_verification_message`].
-    struct TestParams {
-        pub new_aggregate_key: PublicKeyXOnly,
-        pub dkg_verification_window: u16,
-        pub bitcoin_chain_tip: BitcoinBlockRef,
-        pub message: Option<Vec<u8>>,
-        pub signature_type: Option<wsts::net::SignatureType>,
-    }
-
-    impl Default for TestParams {
-        fn default() -> Self {
-            let new_aggregate_key = Keypair::new_global(&mut OsRng).x_only_public_key().into();
-            Self {
-                new_aggregate_key,
-                dkg_verification_window: 0,
-                bitcoin_chain_tip: BitcoinBlockRef {
-                    block_hash: BitcoinBlockHash::from([0; 32]),
-                    block_height: 0u64.into(),
-                },
-                message: None,
-                signature_type: None,
-            }
-        }
-    }
-
-    impl TestParams {
-        fn new(new_aggregate_key: PublicKeyXOnly) -> Self {
-            Self {
-                new_aggregate_key,
-                ..Self::default()
-            }
-        }
-        /// Executes [`MockedTxSigner::validate_dkg_verification_message`] with
-        /// the values in this [`TestParams`] instance.
-        async fn execute(&self, db: &PgStore) -> Result<(), Error> {
-            MockedTxSigner::validate_dkg_verification_message::<PgStore>(
-                db,
-                &self.new_aggregate_key,
-                self.message.as_deref(),
-                self.signature_type,
-                self.dkg_verification_window,
-                &self.bitcoin_chain_tip,
-            )
-            .await
-        }
-    }
-
-    #[tokio::test]
-    async fn no_dkg_shares() {
-        let db = testing::storage::new_test_database().await;
-
-        // Just use default since we don't even have stored shares.
-        let params = TestParams::default();
-
-        let result = params.execute(&db).await.unwrap_err();
-        assert!(matches!(result, Error::NoDkgShares));
-
-        testing::storage::drop_db(db).await;
-    }
-
-    #[tokio::test]
-    async fn latest_key_mismatch() {
-        let mut rng = get_rng();
-        let db = testing::storage::new_test_database().await;
-        let latest_aggregate_key = Keypair::new_global(&mut rng).public_key().into();
-        let new_aggregate_key = Keypair::new_global(&mut rng).x_only_public_key().into();
-
-        // Create new DKG shares and store them in the database. We expect the
-        // aggregate keys to not match, so we set them to values we explicitly
-        // know won't match.
-        let shares = EncryptedDkgShares {
-            aggregate_key: latest_aggregate_key,
-            ..Faker.fake()
-        };
-        db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-        // Just to show that these two aren't equal.
-        assert_ne!(new_aggregate_key, shares.aggregate_key.into());
-
-        // New params with the new aggregate key which won't match.
-        let params = TestParams::new(new_aggregate_key);
-
-        let result = params.execute(&db).await.unwrap_err();
-
-        if let Error::AggregateKeyMismatch { actual, expected } = result {
-            let actual = *actual;
-            let expected = *expected;
-
-            assert_eq!(actual, latest_aggregate_key.into());
-            assert_eq!(expected, new_aggregate_key);
-            assert_ne!(actual, expected);
-        } else {
-            panic!("Expected an AggregateKeyMismatch error, got: {result:?}");
-        }
-
-        testing::storage::drop_db(db).await;
-    }
-
-    #[tokio::test]
-    async fn latest_key_in_failed_state() {
-        let db = testing::storage::new_test_database().await;
-        let aggregate_key: PublicKey = Keypair::new_global(&mut OsRng).public_key().into();
-        let aggregate_key_x_only = aggregate_key.into();
-
-        // Create new DKG shares and store them in the database. We expect the
-        // aggregate keys to match but validation to fail due to the latest shares
-        // being marked as `Failed`.
-        let shares = EncryptedDkgShares {
-            aggregate_key,
-            dkg_shares_status: DkgSharesStatus::Failed,
-            ..Faker.fake()
-        };
-        db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-        // Setup the test parameters.
-        let params = TestParams::new(aggregate_key_x_only);
-
-        let result = params.execute(&db).await.unwrap_err();
-
-        assert!(matches!(
-            result,
-            Error::DkgVerificationFailed(key) if aggregate_key_x_only == key
-        ));
-
-        testing::storage::drop_db(db).await;
-    }
-
-    #[tokio::test]
-    async fn verification_window_elapsed() {
-        let db = testing::storage::new_test_database().await;
-        let aggregate_key: PublicKey = Keypair::new_global(&mut OsRng).public_key().into();
-
-        // Create new DKG shares and store them in the database. We expect the
-        // aggregate keys to match and the status to be allowed. We use 0 as the
-        // starting block.
-        let shares = EncryptedDkgShares {
-            aggregate_key,
-            dkg_shares_status: DkgSharesStatus::Unverified,
-            started_at_bitcoin_block_height: 0u64.into(),
-            ..Faker.fake()
-        };
-        db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-        // Setup the test parameters with a verification window of 10 blocks and
-        // the actual time elapsed being 11 blocks.
-        let params = TestParams {
-            new_aggregate_key: aggregate_key.into(),
-            dkg_verification_window: 10,
-            bitcoin_chain_tip: BitcoinBlockRef {
-                block_hash: BitcoinBlockHash::from([0; 32]),
-                block_height: 11u64.into(),
-            },
-            ..Default::default()
-        };
-
-        let result = params.execute(&db).await.unwrap_err();
-
-        assert!(matches!(
-            result,
-            Error::DkgVerificationWindowElapsed(key) if aggregate_key == key
-        ));
-
-        testing::storage::drop_db(db).await;
-    }
-
-    #[tokio::test]
-    async fn verification_window_is_inclusive() {
-        let db = testing::storage::new_test_database().await;
-        let aggregate_key: PublicKey = Keypair::new_global(&mut OsRng).public_key().into();
-
-        // Create new DKG shares and store them in the database. We expect the
-        // aggregate keys to match and the status to be allowed. We use 0 as the
-        // starting block.
-        let shares = EncryptedDkgShares {
-            aggregate_key,
-            dkg_shares_status: DkgSharesStatus::Unverified,
-            started_at_bitcoin_block_height: 0u64.into(),
-            ..Faker.fake()
-        };
-        db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-        // Setup the test parameters with a verification window of 10 blocks and
-        // the actual time elapsed being 10 blocks. Tests that the verification
-        // window is inclusive.
-        let params = TestParams {
-            new_aggregate_key: aggregate_key.into(),
-            dkg_verification_window: 10,
-            bitcoin_chain_tip: BitcoinBlockRef {
-                block_hash: BitcoinBlockHash::from([0; 32]),
-                block_height: 10u64.into(),
-            },
-            ..Default::default()
-        };
-
-        params.execute(&db).await.unwrap();
-
-        testing::storage::drop_db(db).await;
-    }
-
-    #[tokio::test]
-    async fn expected_sighash_succeeds() {
-        let db = testing::storage::new_test_database().await;
-        let aggregate_key: PublicKey = Keypair::new_global(&mut OsRng).public_key().into();
-
-        // Create new DKG shares and store them in the database. We expect
-        // all other verifications to succeed.
-        let shares = EncryptedDkgShares {
-            aggregate_key,
-            dkg_shares_status: DkgSharesStatus::Unverified,
-            started_at_bitcoin_block_height: 0u64.into(),
-            ..Faker.fake()
-        };
-        db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-        let sighash = UnsignedMockTransaction::new(aggregate_key.into())
-            .compute_sighash()
-            .unwrap();
-
-        // Setup the test parameters using the expected sighash.
-        let params = TestParams {
-            new_aggregate_key: aggregate_key.into(),
-            message: Some(sighash.as_byte_array().to_vec()),
-            ..Default::default()
-        };
-
-        params.execute(&db).await.unwrap();
-
-        testing::storage::drop_db(db).await;
-    }
-
-    #[tokio::test]
-    async fn non_taproot_signature_type_fails() {
-        let db = testing::storage::new_test_database().await;
-        let aggregate_key: PublicKey = Keypair::new_global(&mut OsRng).public_key().into();
-
-        let shares = EncryptedDkgShares {
-            aggregate_key,
-            dkg_shares_status: DkgSharesStatus::Unverified,
-            started_at_bitcoin_block_height: 0u64.into(),
-            ..Faker.fake()
-        };
-        db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-        let sighash = UnsignedMockTransaction::new(aggregate_key.into())
-            .compute_sighash()
-            .unwrap();
-        for signature_type in [
-            wsts::net::SignatureType::Schnorr,
-            wsts::net::SignatureType::Frost,
-        ] {
-            let params = TestParams {
-                new_aggregate_key: aggregate_key.into(),
-                message: Some(sighash.as_byte_array().to_vec()),
-                signature_type: Some(signature_type),
-                ..Default::default()
-            };
-
-            let result = params.execute(&db).await.unwrap_err();
-            assert!(matches!(
-                result,
-                Error::InvalidDkgVerificationSignatureType(rejected)
-                    if rejected == signature_type
-            ));
-        }
-
-        testing::storage::drop_db(db).await;
-    }
-
-    #[tokio::test]
-    async fn taproot_signature_type_succeeds() {
-        let db = testing::storage::new_test_database().await;
-        let aggregate_key: PublicKey = Keypair::new_global(&mut OsRng).public_key().into();
-
-        let shares = EncryptedDkgShares {
-            aggregate_key,
-            dkg_shares_status: DkgSharesStatus::Unverified,
-            started_at_bitcoin_block_height: 0u64.into(),
-            ..Faker.fake()
-        };
-        db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-        let sighash = UnsignedMockTransaction::new(aggregate_key.into())
-            .compute_sighash()
-            .unwrap();
-        let params = TestParams {
-            new_aggregate_key: aggregate_key.into(),
-            message: Some(sighash.as_byte_array().to_vec()),
-            signature_type: Some(wsts::net::SignatureType::Taproot),
-            ..Default::default()
-        };
-
-        params.execute(&db).await.unwrap();
-
-        testing::storage::drop_db(db).await;
-    }
-
-    #[tokio::test]
-    async fn unexpected_sighash_fails() {
-        let db = testing::storage::new_test_database().await;
-        let aggregate_key: PublicKey = Keypair::new_global(&mut OsRng).public_key().into();
-
-        // Create new DKG shares and store them in the database. We expect
-        // all other verifications to succeed.
-        let shares = EncryptedDkgShares {
-            aggregate_key,
-            dkg_shares_status: DkgSharesStatus::Unverified,
-            started_at_bitcoin_block_height: 0u64.into(),
-            ..Faker.fake()
-        };
-        db.write_encrypted_dkg_shares(&shares).await.unwrap();
-
-        // Setup the test parameters using a random sighash, which we expect
-        // to fail validation.
-        let params = TestParams {
-            new_aggregate_key: aggregate_key.into(),
-            dkg_verification_window: 10,
-            bitcoin_chain_tip: BitcoinBlockRef {
-                block_hash: BitcoinBlockHash::from([0; 32]),
-                block_height: 10u64.into(),
-            },
-            message: Some(Faker.fake()),
-            signature_type: None,
-        };
-
-        let result = params.execute(&db).await.unwrap_err();
-
-        std::assert_matches!(result, Error::InvalidSigHash(_, _));
 
         testing::storage::drop_db(db).await;
     }

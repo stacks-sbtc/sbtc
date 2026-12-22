@@ -31,7 +31,6 @@ use crate::bitcoin::utxo::DepositSigningKey;
 use crate::bitcoin::utxo::FeeAssessmentError;
 use crate::bitcoin::utxo::SignatureCollector;
 use crate::bitcoin::utxo::SignerUtxoKeySet;
-use crate::bitcoin::utxo::UnsignedMockTransaction;
 use crate::bitcoin::utxo::V2Input;
 use crate::config::NetworkKind;
 use crate::context::Context;
@@ -82,10 +81,8 @@ use crate::stacks::wallet::SignerWallet;
 use crate::storage::DbRead;
 use crate::storage::model;
 use crate::storage::model::BitcoinBlockRef;
-use crate::storage::model::RegistryKey;
 use crate::storage::model::StacksTxId;
 use crate::wsts_state_machine::FireCoordinator;
-use crate::wsts_state_machine::FrostCoordinator;
 use crate::wsts_state_machine::WstsCoordinator;
 use sbtc::WITHDRAWAL_MIN_CONFIRMATIONS;
 
@@ -93,8 +90,6 @@ use bitcoin::Witness;
 use bitcoin::hashes::Hash as _;
 use wsts::net::SignatureType;
 use wsts::state_machine::OperationResult as WstsOperationResult;
-use wsts::state_machine::StateMachine as _;
-use wsts::state_machine::coordinator::State as WstsCoordinatorState;
 
 /// The rejection reason for a transaction that is rejected from the mempool
 /// because of a conflicting nonce.
@@ -210,9 +205,6 @@ pub struct TxCoordinatorEventLoop<Context, Network> {
     /// The maximum duration of a pre-sign request before the coordinator will
     /// time out and start sending the requests to the signers.
     pub bitcoin_presign_request_max_duration: Duration,
-    /// The maximum duration of distributed key generation before the
-    /// coordinator will time out and return an error.
-    pub dkg_max_duration: Duration,
     /// An indicator for whether the Stacks blockchain has reached Nakamoto
     /// 3. If we are not in Nakamoto 3 or later, then the coordinator does
     /// not do any work.
@@ -246,7 +238,7 @@ fn run_loop_message_filter(signal: &SignerSignal) -> bool {
     )
 }
 
-/// During DKG or message signing, we only need the following message
+/// During message signing, we only need the following message
 /// types, so we construct a stream with only these messages.
 fn signed_message_filter(event: &SignerSignal) -> bool {
     matches!(
@@ -345,8 +337,8 @@ where
         }
 
         // If we are not the coordinator, then we have no business
-        // coordinating DKG or constructing bitcoin and stacks
-        // transactions, might as well return early.
+        // constructing bitcoin and stacks transactions, might as well
+        // return early.
         if !self.is_coordinator(bitcoin_chain_tip.as_ref()) {
             tracing::debug!("we are not the coordinator, so nothing to do");
             return Ok(());
@@ -381,13 +373,6 @@ where
 
         tracing::debug!("we are the coordinator");
         metrics::counter!(Metrics::CoordinatorTenuresTotal).increment(1);
-
-        tracing::debug!("determining if we need to coordinate DKG");
-        if should_run_dkg(&self.context, &bitcoin_chain_tip).await?
-            && let Err(error) = self.coordinate_dkg(&bitcoin_chain_tip).await
-        {
-            tracing::error!(%error, "failed to coordinate DKG; using existing aggregate key");
-        };
 
         let chain_tip_hash = &bitcoin_chain_tip.block_hash;
 
@@ -436,8 +421,8 @@ where
         Ok(())
     }
 
-    /// Submit a rotation when the active DKG key, or after DKG is disabled the
-    /// configured signer set, differs from the smart-contract registry.
+    /// Submit a rotation when the configured signer set or threshold
+    /// differs from the smart contract registry.
     #[tracing::instrument(skip_all)]
     async fn check_and_submit_rotate_key_transaction(
         &mut self,
@@ -445,124 +430,41 @@ where
         wallet: &SignerWallet,
     ) -> Result<Option<StacksTxId>, Error> {
         let current_signer_set_info = self.context.state().registry_signer_set_info();
-        let current_aggregate_key = current_signer_set_info
-            .as_ref()
-            .map(|info| info.aggregate_key);
+        let rotate_keys = RotateKeysV1::load(&self.context, bitcoin_chain_tip);
 
-        let is_dkg_disabled = self
-            .context
-            .config()
-            .signer
-            .is_dkg_disabled(bitcoin_chain_tip.block_height);
-
-        if is_dkg_disabled {
-            // Once DKG is disabled, RotateKeysV1::load is infallible.
-            let rotate_keys = RotateKeysV1::load(&self.context, bitcoin_chain_tip).await?;
-            if rotate_keys.matches_registry(current_signer_set_info.as_ref()) {
-                return Ok(None);
-            }
-            tracing::info!(
-                "configured signer set differs from the registry; a key rotation is necessary"
-            );
-
-            // Signers also check readiness before signing. Try again next
-            // block if too few new members are ready.
-            let num_ready = num_ready_signers(&self.context, bitcoin_chain_tip).await?;
-            let num_required = rotate_keys.num_ready_signers_required();
-            if num_ready < num_required {
-                tracing::info!(
-                    %num_ready,
-                    %num_required,
-                    "too few members of the new signer set are ready; not rotating keys yet"
-                );
-                return Ok(None);
-            }
-
-            // A rotation can fail while signers' configs disagree, for
-            // example during a staggered rollout of a signer set change.
-            // Bitcoin processing uses the registry signer set, so we carry
-            // on with the tenure rather than stop every tenure until the
-            // configs agree.
-            let result_fut = self.construct_and_sign_rotate_key_transaction(
-                &bitcoin_chain_tip.block_hash,
-                rotate_keys,
-                wallet,
-            );
-            return match result_fut.await {
-                Ok(txid) => Ok(Some(txid)),
-                Err(_) => Ok(None),
-            };
-        }
-
-        let last_dkg = self
-            .context
-            .get_storage()
-            .get_latest_encrypted_dkg_shares()
-            .await?;
-
-        // If we don't have DKG shares nothing to do here
-        let Some(last_dkg) = last_dkg else {
+        if rotate_keys.matches_registry(current_signer_set_info.as_ref()) {
             return Ok(None);
-        };
+        }
+        tracing::info!(
+            "configured signer set differs from the registry; a key rotation is necessary"
+        );
 
-        let (needs_verification, needs_rotate_key) = assert_v1_rotate_key_action(
-            &self.context,
-            &last_dkg,
-            current_aggregate_key,
-            bitcoin_chain_tip,
-        )?;
-        if !needs_verification && !needs_rotate_key {
-            tracing::debug!(
-                "stacks node is up to date with the current aggregate key and no DKG verification required"
+        // Signers also check readiness before signing. Try again next
+        // block if too few new members are ready.
+        let num_ready = num_ready_signers(&self.context, bitcoin_chain_tip).await?;
+        let num_required = rotate_keys.num_ready_signers_required();
+        if num_ready < num_required {
+            tracing::info!(
+                %num_ready,
+                %num_required,
+                "too few members of the new signer set are ready; not rotating keys yet"
             );
             return Ok(None);
         }
-        tracing::info!(%needs_verification, %needs_rotate_key, "DKG verification and/or key rotation needed");
 
-        if needs_verification {
-            // Perform DKG verification before submitting the rotate key transaction.
-            tracing::info!(
-                "🔐 beginning DKG verification before submitting rotate-key transaction"
-            );
-            let result = self
-                .perform_dkg_verification(&bitcoin_chain_tip.block_hash, &last_dkg.aggregate_key);
-
-            // If the DKG verification fails, we don't submit the rotate
-            // key transaction, and we do not want to bail on the tenure,
-            // since there may be work for us to do. So, we return None and
-            // continue with our work, and hope for successful DKG
-            // verification in the next tenure.
-            if let Err(error) = result.await {
-                tracing::error!(%error, "DKG verification failed but we're continuing with our tenure");
-                return Ok(None);
-            }
-
-            tracing::info!("🔐 DKG verification successful");
+        // A rotation can fail while signers' configs disagree, for example
+        // during a staggered rollout of a signer set change. Bitcoin
+        // processing uses the registry signer set, so we carry on with the
+        // tenure rather than stop every tenure until the configs agree.
+        let result_fut = self.construct_and_sign_rotate_key_transaction(
+            &bitcoin_chain_tip.block_hash,
+            rotate_keys,
+            wallet,
+        );
+        match result_fut.await {
+            Ok(txid) => Ok(Some(txid)),
+            Err(_) => Ok(None),
         }
-
-        if needs_rotate_key {
-            tracing::info!(
-                "our aggregate key differs from the one in the registry contract; a key rotation may be necessary"
-            );
-
-            // Construct, sign and submit the rotate key transaction. A
-            // rotation can fail for a number of reasons in this case, one
-            // being Stacks mempool congested with our transactions. We
-            // return Ok(None) to continue with the tenure.
-            tracing::info!("preparing to submit a rotate-key transaction");
-            let result_fut = self.construct_and_sign_rotate_key_transaction(
-                &bitcoin_chain_tip.block_hash,
-                RotateKeysV1::load(&self.context, bitcoin_chain_tip).await?,
-                wallet,
-            );
-
-            return match result_fut.await {
-                Ok(txid) => Ok(Some(txid)),
-                Err(_) => Ok(None),
-            };
-        }
-
-        Ok(None)
     }
 
     /// Constructs a BitcoinPreSignRequest from the given transaction package and
@@ -1173,82 +1075,6 @@ where
         Ok(())
     }
 
-    /// Performs verification of the DKG process by running a FROST signing
-    /// round using the new key. This is done to assert that all signers have
-    /// successfully signed with the new aggregate key before proceeding with
-    /// the actual rotate keys transaction.
-    ///
-    /// The idea behind this is that since the rotate-keys contract call is a
-    /// Stacks transaction and thus only signed using the signers' private keys,
-    /// we have no guarantees at this point that there wasn't a fault in the DKG
-    /// process. By running a FROST signing round, we can cryptographically
-    /// assert that all signers have signed with the new aggregate key, and thus
-    /// have valid private shares before we proceed with the actual rotate keys
-    /// transaction. This is guaranteed by the FROST coordinator, which requires
-    /// 100% signing participation vs. FIRE which only uses `threshold` signers.
-    #[tracing::instrument(skip_all)]
-    async fn perform_dkg_verification(
-        &mut self,
-        bitcoin_chain_tip: &model::BitcoinBlockHash,
-        aggregate_key: &PublicKey,
-    ) -> Result<(), Error> {
-        let (x_only_pubkey, _) = aggregate_key.x_only_public_key();
-
-        // Note that while we specify the threshold as `signatures_required` in
-        // the coordinator below, the FROST coordinator implicitly requires all
-        // signers to participate.
-        tracing::info!(%aggregate_key, "🔐 preparing to coordinate a FROST signing round to verify the aggregate key");
-        let mut frost_coordinator = FrostCoordinator::load(
-            &self.context.get_storage(),
-            aggregate_key.into(),
-            self.private_key,
-        )
-        .await?;
-
-        // We create an `UnsignedMockTransaction` which tries to spend an input
-        // locked by the new aggregate key in the same way that the signer
-        // UTXO's are locked. This transaction is then used to compute the
-        // sighash that the signers will sign.
-        //
-        // This transaction does not spend from a valid (existing) UTXO and is
-        // never broadcast to the Bitcoin network.
-        let mock_tx = UnsignedMockTransaction::new(x_only_pubkey);
-        let tap_sighash = mock_tx.compute_sighash()?;
-
-        // Perform the signing round. We will not use the resulting signature
-        // for anything here, rather each signer will also construct an
-        // `UnsignedMockTransaction` upon completion of the signing rounds and
-        // attempt to spend the locked UTXO input with the resulting signature.
-        // If script signature validation fails for any of the signers, they
-        // will mark the DKG round as failed and will refuse to sign the rotate
-        // keys transaction.
-        tracing::info!("🔐 beginning verification signing round");
-        let signature = self.coordinate_signing_round(
-            bitcoin_chain_tip,
-            &mut frost_coordinator,
-            WstsMessageId::DkgVerification(*aggregate_key),
-            tap_sighash.as_byte_array(),
-            SignatureType::Taproot,
-        )
-        .await
-        .inspect_err(|error| {
-            tracing::warn!(%error, "🔐 failed to assert that all signers have signed with the new aggregate key; aborting");
-        })?;
-
-        // Verify the signature against the mock transaction. This signer's
-        // tx-signer will also perform this verification, but we want to exit
-        // early if the signature is invalid to avoid moving on to the
-        // rotate-key contract call unnecessarily.
-        mock_tx.verify_signature(&signature)
-            .inspect_err(|error| {
-                tracing::warn!(%error, "🔐 signing round completed successfully, but the signature failed validation; aborting");
-            })?;
-
-        tracing::info!("🔐 all signers have signed with the new aggregate key; proceeding");
-
-        Ok(())
-    }
-
     /// Construct and coordinate signing round for a `rotate-keys-wrapper` transaction.
     #[tracing::instrument(skip_all)]
     async fn construct_and_sign_rotate_key_transaction(
@@ -1305,7 +1131,7 @@ where
         wallet: &SignerWallet,
     ) -> Result<(), Error> {
         // Don't fund a principal that a pending rotation will replace.
-        let target = RotateKeysV1::load(&self.context, chain_tip).await?;
+        let target = RotateKeysV1::load(&self.context, chain_tip);
         let registry = self.context.state().registry_signer_set_info();
         if !target.matches_registry(registry.as_ref()) {
             return Ok(());
@@ -1890,64 +1716,6 @@ where
             WstsOperationResult::SignTaproot(sig) | WstsOperationResult::SignSchnorr(sig) => {
                 Ok(sig.into())
             }
-            result => Err(Error::UnexpectedOperationResult(Box::new(result))),
-        }
-    }
-
-    /// Set up a WSTS coordinator state machine and run DKG with the other
-    /// signers in the signing set.
-    #[tracing::instrument(skip_all)]
-    async fn coordinate_dkg(
-        &mut self,
-        chain_tip: &model::BitcoinBlockRef,
-    ) -> Result<PublicKey, Error> {
-        tracing::info!("Coordinating DKG");
-        let block_hash = chain_tip.block_hash;
-        // Get the current signer set for running DKG.
-        let signer_set = self.context.config().signer.bootstrap_signing_set.clone();
-        let threshold = self.context.config().signer.bootstrap_signatures_required;
-
-        let block_height = chain_tip.block_height;
-        let mut state_machine =
-            FireCoordinator::new(signer_set, threshold, self.private_key, block_height);
-
-        // Okay let's move the coordinator state machine to the beginning
-        // of the DKG phase.
-        state_machine
-            .move_to(WstsCoordinatorState::DkgPublicDistribute)
-            .map_err(Error::wsts_coordinator)?;
-
-        let outbound = state_machine
-            .start_public_shares()
-            .map_err(Error::wsts_coordinator)?;
-
-        let id = WstsMessageId::Dkg(chain_tip.block_hash.into_bytes());
-        let msg = message::WstsMessage { id, inner: outbound };
-
-        // We create a signal stream before sending a message so that there
-        // is no race condition with the steam and the getting a response.
-        let signal_stream = self
-            .context
-            .as_signal_stream(signed_message_filter)
-            .filter_map(Self::to_signed_message);
-
-        // This message effectively kicks off DKG. The `TxSignerEventLoop`s
-        // running on the signers will pick up this message and act on it,
-        // including our own. When they do they create a signing state
-        // machine and begin DKG.
-        self.send_message(msg, &block_hash).await?;
-
-        // Now that DKG has "begun" we need to drive it to completion.
-        let max_duration = self.dkg_max_duration;
-        let dkg_fut =
-            self.drive_wsts_state_machine(signal_stream, &block_hash, &mut state_machine, id);
-
-        let operation_result = tokio::time::timeout(max_duration, dkg_fut)
-            .await
-            .map_err(|_| Error::CoordinatorTimeout(max_duration.as_secs()))??;
-
-        match operation_result {
-            WstsOperationResult::Dkg(aggregate_key) => PublicKey::try_from(&aggregate_key),
             result => Err(Error::UnexpectedOperationResult(Box::new(result))),
         }
     }
@@ -2725,121 +2493,6 @@ pub fn coordinator_public_key(
         .copied()
 }
 
-/// Determine, according to the current state of the signer and configuration,
-/// whether or not a new DKG round should run.
-pub async fn should_run_dkg(
-    context: &impl Context,
-    bitcoin_chain_tip: &model::BitcoinBlockRef,
-) -> Result<bool, Error> {
-    let storage = context.get_storage();
-    let config = context.config();
-    let is_dkg_disabled = config
-        .signer
-        .is_dkg_disabled(bitcoin_chain_tip.block_height);
-
-    if is_dkg_disabled {
-        tracing::info!("the DKG disable height has been reached; skipping DKG");
-        return Ok(false);
-    }
-
-    let latest_dkg_shares = storage.get_latest_non_failed_dkg_shares().await?;
-    let Some(latest_dkg_shares) = latest_dkg_shares else {
-        tracing::info!("no non-failed DKG shares exist; proceeding with DKG");
-        return Ok(true);
-    };
-
-    // If the latest shares are unverified, we want to prioritize verifying them
-    // instead of doing new DKG rounds. If we fail to do so they will eventually
-    // be marked as failed, and we will resume DKG-ing.
-    if latest_dkg_shares.dkg_shares_status == model::DkgSharesStatus::Unverified {
-        tracing::debug!("latest shares are unverified; skipping DKG");
-        return Ok(false);
-    }
-
-    // If the registry has signer set info, we may need to run DKG based on it
-    if let Some(registry_signer_info) = context.state().registry_signer_set_info() {
-        // If the registry differs from the config we may need to run DKG
-        if registry_signer_info.signatures_required != config.signer.bootstrap_signatures_required
-            || registry_signer_info.signer_set != config.signer.bootstrap_signing_set
-        {
-            // If we don't have new shares for the config already, we need DKG
-            if latest_dkg_shares.signature_share_threshold
-                != config.signer.bootstrap_signatures_required
-                || latest_dkg_shares.signer_set_public_keys() != config.signer.bootstrap_signing_set
-            {
-                tracing::info!(
-                    "signer set config differs from registry and latest DKG shares; proceeding with DKG"
-                );
-                return Ok(true);
-            } else {
-                tracing::debug!(
-                    "signer set config differs from registry, but we already have verified shares for it; checking other conditions"
-                );
-            }
-        }
-    }
-
-    // If the config specifies a `dkg_min_bitcoin_block_height` then we want to
-    // run DKG if we don't have non-failed shares created after that height.
-    if let Some(dkg_min_height) = config.signer.dkg_min_bitcoin_block_height
-        && latest_dkg_shares.started_at_bitcoin_block_height < dkg_min_height
-        && bitcoin_chain_tip.block_height >= dkg_min_height
-    {
-        tracing::info!(
-            %dkg_min_height,
-            "reached DKG minimum height and no non-failed shares after that; proceeding with DKG"
-        );
-        return Ok(true);
-    }
-
-    // If we reach here then nothing suggested we want to run DKG
-    Ok(false)
-}
-
-/// Before v2 activation, determine whether the latest DKG shares need
-/// verification and whether their aggregate key needs a registry rotation.
-pub fn assert_v1_rotate_key_action<C>(
-    context: &C,
-    last_dkg: &model::EncryptedDkgShares,
-    current_aggregate_key: Option<RegistryKey>,
-    bitcoin_chain_tip: &model::BitcoinBlockRef,
-) -> Result<(bool, bool), Error>
-where
-    C: Context,
-{
-    let expected_registry_key = last_dkg.aggregate_key.into();
-    let base_needs_rotate_key = Some(expected_registry_key) != current_aggregate_key;
-
-    // Check if past verification window, if we are, skip verification
-    let dkg_verification_window = context.config().signer.dkg_verification_window;
-    let max_verification_height = last_dkg
-        .started_at_bitcoin_block_height
-        .saturating_add(dkg_verification_window as u64);
-
-    let past_verification_window = bitcoin_chain_tip.block_height > max_verification_height;
-
-    let needs_verification = match last_dkg.dkg_shares_status {
-        model::DkgSharesStatus::Unverified => !past_verification_window,
-        model::DkgSharesStatus::Verified => base_needs_rotate_key && !past_verification_window,
-        model::DkgSharesStatus::Failed => {
-            return Err(Error::DkgVerificationFailed(last_dkg.aggregate_key.into()));
-        }
-    };
-
-    // Similar logic to needs_rotate_key: if shares are Unverified &
-    // past the verification window, don't attempt to submit a key
-    // rotation transaction.
-    let needs_rotate_key = match last_dkg.dkg_shares_status {
-        model::DkgSharesStatus::Unverified => base_needs_rotate_key && !past_verification_window,
-        model::DkgSharesStatus::Verified => base_needs_rotate_key,
-        model::DkgSharesStatus::Failed => {
-            return Err(Error::DkgVerificationFailed(last_dkg.aggregate_key.into()));
-        }
-    };
-
-    Ok((needs_verification, needs_rotate_key))
-}
-
 /// Wallets of old signer principals whose threshold is reachable.
 fn stx_recovery_candidates(
     signer_sets: impl IntoIterator<Item = (BTreeSet<PublicKey>, u16)>,
@@ -2894,8 +2547,6 @@ mod tests {
     use crate::storage::DbWrite as _;
     use crate::storage::memory::SharedStore;
     use crate::storage::model;
-    use crate::storage::model::BitcoinBlockHeight;
-    use crate::storage::model::DkgSharesStatus;
     use crate::testing;
     use crate::testing::context::*;
     use crate::testing::get_rng;
@@ -2910,11 +2561,8 @@ mod tests {
     use blockstack_lib::clarity::vm::types::PrincipalData;
     use fake::Fake as _;
     use fake::Faker;
-    use rand::SeedableRng as _;
     use test_case::test_case;
 
-    use super::assert_v1_rotate_key_action;
-    use super::should_run_dkg;
     use super::*;
 
     #[allow(clippy::type_complexity)]
@@ -2961,13 +2609,10 @@ mod tests {
         let ctx = TestContext::builder()
             .with_in_memory_storage()
             .with_mocked_clients()
-            .with_v1_signing()
             .modify_settings(|settings| {
                 settings.signer.bootstrap_signatures_required = 1;
                 settings.signer.bootstrap_signing_set =
                     std::iter::once(settings.signer.public_key()).collect();
-                settings.signer.v2_signing_block_height =
-                    Some(model::BitcoinBlockHeight::from(u64::MAX));
             })
             .build();
 
@@ -2981,7 +2626,6 @@ mod tests {
             private_key: ctx.config().signer.private_key,
             signing_round_max_duration: Duration::from_secs(10),
             bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
             is_epoch3: true,
         };
 
@@ -3003,9 +2647,10 @@ mod tests {
         ev.process_new_blocks(chain_tip2).await.unwrap();
 
         // Now the chain tip in the state matches the chain tip passed in,
-        // so we should process the blocks. DKG fails, since we have no
-        // peers, but we carry on with the tenure. However, we do not have
-        // any signer set info in the state, so we'll bail with an error.
+        // so we should process the blocks. The key rotation fails, since
+        // we cannot estimate its fee, but we carry on with the tenure.
+        // However, we do not have any signer set info in the state, so
+        // we'll bail with an error.
         ctx.state().set_sbtc_contracts_deployed();
         ctx.with_stacks_client(|client| {
             client.expect_get_account().returning(|_| {
@@ -3016,6 +2661,10 @@ mod tests {
                     nonce: 0,
                 })))
             });
+            client
+                .expect_estimate_fees()
+                .once()
+                .returning(|_, _, _| Box::pin(std::future::ready(Err(Error::Dummy))));
         })
         .await;
         let error = ev.process_new_blocks(chain_tip1).await.unwrap_err();
@@ -3050,7 +2699,6 @@ mod tests {
             private_key: PrivateKey::new(&mut rng),
             signing_round_max_duration: Duration::from_secs(10),
             bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
             is_epoch3: true,
         };
 
@@ -3097,7 +2745,6 @@ mod tests {
             private_key: ctx.config().signer.private_key,
             signing_round_max_duration: Duration::from_secs(10),
             bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
             is_epoch3: true,
         };
 
@@ -3161,7 +2808,6 @@ mod tests {
             private_key: ctx.config().signer.private_key,
             signing_round_max_duration: Duration::from_secs(10),
             bitcoin_presign_request_max_duration: Duration::from_secs(2),
-            dkg_max_duration: Duration::from_secs(10),
             is_epoch3: true,
         };
 
@@ -3275,136 +2921,6 @@ mod tests {
             .await;
     }
 
-    #[test_case(&[], None, 100, true; "no dkg, no min")]
-    #[test_case(&[], Some(100), 99, true; "no dkg, min not reached")]
-    #[test_case(&[], Some(100), 100, true; "no dkg, min reached")]
-    #[test_case(&[], Some(100), 101, true; "no dkg, min exceeded")]
-    #[test_case(&[(DkgSharesStatus::Unverified, 15)], None, 100, false; "unverified shares, no min")]
-    #[test_case(&[(DkgSharesStatus::Verified, 15)], None, 100, false; "verified shares, no min")]
-    #[test_case(&[(DkgSharesStatus::Failed, 15)], None, 100, true; "failed shares, no min")]
-    #[test_case(&[(DkgSharesStatus::Unverified, 15)], Some(100), 99, false; "unverified shares, min not reached")]
-    #[test_case(&[(DkgSharesStatus::Verified, 15)], Some(100), 99, false; "verified shares, min not reached")]
-    #[test_case(&[(DkgSharesStatus::Failed, 15)], Some(100), 99, true; "failed shares, min not reached")]
-    #[test_case(&[(DkgSharesStatus::Unverified, 15)], Some(100), 100, false; "unverified shares, min reached")]
-    #[test_case(&[(DkgSharesStatus::Verified, 15)], Some(100), 100, true; "verified shares, min reached")]
-    #[test_case(&[(DkgSharesStatus::Failed, 15)], Some(100), 100, true; "failed shares, min reached")]
-    #[test_case(
-        &[(DkgSharesStatus::Verified, 15), (DkgSharesStatus::Unverified, 99)],
-        Some(100), 101, false; "unverified shares before min, min reached")]
-    #[test_case(
-        &[(DkgSharesStatus::Verified, 15), (DkgSharesStatus::Verified, 99)],
-        Some(100), 101, true; "verified shares before min, min reached")]
-    #[test_case(
-        &[(DkgSharesStatus::Verified, 15), (DkgSharesStatus::Failed, 99)],
-        Some(100), 101, true; "failed shares before min, min reached")]
-    #[test_case(
-        &[(DkgSharesStatus::Verified, 15), (DkgSharesStatus::Unverified, 101)],
-        Some(100), 101, false; "unverified shares after min, min reached")]
-    #[test_case(
-        &[(DkgSharesStatus::Verified, 15), (DkgSharesStatus::Verified, 101)],
-        Some(100), 101, false; "verified shares after min, min reached")]
-    #[test_case(
-        &[(DkgSharesStatus::Verified, 15), (DkgSharesStatus::Failed, 101)],
-        Some(100), 101, true; "failed shares after min, min reached")]
-    #[test_case(&[(DkgSharesStatus::Verified, 100)], Some(100), 100, false; "verified shares matching min and chain tip")]
-    #[test_log::test(tokio::test)]
-    async fn test_should_run_dkg(
-        dkg_shares: &[(DkgSharesStatus, u64)],
-        dkg_min_bitcoin_block_height: Option<u64>,
-        chain_tip_height: u64,
-        expect_dkg: bool,
-    ) {
-        let mut rng = get_rng();
-        let chain_tip_height = chain_tip_height.into();
-        let dkg_min_bitcoin_block_height =
-            dkg_min_bitcoin_block_height.map(BitcoinBlockHeight::from);
-        let context = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .with_v1_signing()
-            .modify_settings(|s| {
-                s.signer.dkg_min_bitcoin_block_height = dkg_min_bitcoin_block_height;
-            })
-            .build();
-
-        let storage = context.get_storage_mut();
-
-        for (dkg_status, dkg_height) in dkg_shares {
-            let shares = model::EncryptedDkgShares {
-                dkg_shares_status: *dkg_status,
-                started_at_bitcoin_block_height: (*dkg_height).into(),
-                ..Faker.fake_with_rng(&mut rng)
-            };
-            storage.write_encrypted_dkg_shares(&shares).await.unwrap();
-        }
-
-        // Dummy chain tip hash which will be used to fetch the block height
-        let bitcoin_chain_tip = model::BitcoinBlockRef {
-            block_height: chain_tip_height,
-            block_hash: Faker.fake_with_rng(&mut rng),
-        };
-
-        // Write a bitcoin block at the given height, simulating the chain tip.
-        storage
-            .write_bitcoin_block(&model::BitcoinBlock {
-                block_hash: bitcoin_chain_tip.block_hash,
-                block_height: bitcoin_chain_tip.block_height,
-                parent_hash: Faker.fake_with_rng(&mut rng),
-            })
-            .await
-            .unwrap();
-
-        let aggregate_key = Faker.fake_with_rng(&mut rng);
-        prevent_dkg_on_changed_signer_set_info(&context, aggregate_key);
-
-        // Test the case
-        let result = should_run_dkg(&context, &bitcoin_chain_tip)
-            .await
-            .expect("failed to check if DKG should be coordinated");
-
-        // Assert the result
-        assert_eq!(result, expect_dkg);
-    }
-
-    #[tokio::test]
-    async fn should_run_dkg_after_v2_activation_before_dkg_is_disabled() {
-        let activation_height = BitcoinBlockHeight::from(100_u64);
-        let context = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.v2_signing_block_height = Some(activation_height);
-                settings.signer.dkg_disable_block_height = Some(u64::MAX.into());
-            })
-            .build();
-        let bitcoin_chain_tip = model::BitcoinBlockRef {
-            block_height: activation_height,
-            block_hash: Faker.fake(),
-        };
-
-        assert!(should_run_dkg(&context, &bitcoin_chain_tip).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn should_not_run_dkg_at_disable_height() {
-        let activation_height = BitcoinBlockHeight::from(100_u64);
-        let dkg_disable_height = BitcoinBlockHeight::from(200_u64);
-        let context = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.v2_signing_block_height = Some(activation_height);
-                settings.signer.dkg_disable_block_height = Some(dkg_disable_height);
-            })
-            .build();
-        let bitcoin_chain_tip = model::BitcoinBlockRef {
-            block_height: dkg_disable_height,
-            block_hash: Faker.fake(),
-        };
-
-        assert!(!should_run_dkg(&context, &bitcoin_chain_tip).await.unwrap());
-    }
-
     /// A 2-of-4 rotation needs three ready members, including the
     /// coordinator. Reaching the fee estimate proves construction began.
     #[test_case(1, 0; "at the threshold without the margin")]
@@ -3423,8 +2939,6 @@ mod tests {
             .with_mocked_clients()
             .modify_settings(|settings| {
                 settings.signer.private_key = private_key;
-                settings.signer.v2_signing_block_height = Some(0_u64.into());
-                settings.signer.dkg_disable_block_height = Some(0_u64.into());
                 settings.signer.bootstrap_signing_set = signer_set.clone();
                 settings.signer.bootstrap_signatures_required = 2;
             })
@@ -3446,7 +2960,6 @@ mod tests {
             private_key: ctx.config().signer.private_key,
             signing_round_max_duration: Duration::from_secs(10),
             bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
             is_epoch3: true,
         };
 
@@ -3472,230 +2985,6 @@ mod tests {
         assert_eq!(txid, None);
 
         ctx.with_stacks_client(|client| client.checkpoint()).await;
-    }
-
-    fn public_key_from_seed(seed: u64) -> PublicKey {
-        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        PublicKey::from_private_key(&PrivateKey::new(&mut rng))
-    }
-
-    struct RotateKeyActionTest {
-        shares_status: model::DkgSharesStatus,
-        shares_key_seed: u64,
-        current_aggregate_key_seed: Option<u64>,
-        needs_verification: bool,
-        needs_rotate_key: bool,
-    }
-
-    // Test cases for v1 rotate-key actions with dkg_verification_window = 10
-    // Chain tip height = 100, so verification window is heights 90-100
-    // Tests with needs_verification = true use DKG start height 90 (within window)
-    // Tests with needs_verification = false use DKG start height 89 (past window)
-
-    #[test_case(
-        RotateKeyActionTest {
-            shares_status: model::DkgSharesStatus::Unverified,
-            shares_key_seed: 1,
-            current_aggregate_key_seed: None,
-            needs_verification: true,
-            needs_rotate_key: true,
-        }; "unverified, no key, within window")]
-    #[test_case(
-        RotateKeyActionTest {
-            shares_status: model::DkgSharesStatus::Verified,
-            shares_key_seed: 1,
-            current_aggregate_key_seed: None,
-            needs_verification: true,
-            needs_rotate_key: true,
-        }; "verified, no key")]
-    #[test_case(
-        RotateKeyActionTest {
-            shares_status: model::DkgSharesStatus::Unverified,
-            shares_key_seed: 1,
-            current_aggregate_key_seed: Some(1),
-            needs_verification: true,
-            needs_rotate_key: false,
-        }; "unverified, key up to date, within window")]
-    #[test_case(
-        RotateKeyActionTest {
-            shares_status: model::DkgSharesStatus::Verified,
-            shares_key_seed: 1,
-            current_aggregate_key_seed: Some(1),
-            needs_verification: false,
-            needs_rotate_key: false,
-        }; "verified, key up to date")]
-    #[test_case(
-        RotateKeyActionTest {
-            shares_status: model::DkgSharesStatus::Unverified,
-            shares_key_seed: 2,
-            current_aggregate_key_seed: Some(1),
-            needs_verification: true,
-            needs_rotate_key: true,
-        }; "unverified, new key, within window")]
-    #[test_case(
-        RotateKeyActionTest {
-            shares_status: model::DkgSharesStatus::Verified,
-            shares_key_seed: 2,
-            current_aggregate_key_seed: Some(1),
-            needs_verification: true,
-            needs_rotate_key: true,
-        }; "verified, new key")]
-    #[test_case(
-        RotateKeyActionTest {
-            shares_status: model::DkgSharesStatus::Unverified,
-            shares_key_seed: 1,
-            current_aggregate_key_seed: None,
-            needs_verification: false,
-            needs_rotate_key: false,
-        }; "unverified, no key, past window")]
-    #[test_case(
-        RotateKeyActionTest {
-            shares_status: model::DkgSharesStatus::Unverified,
-            shares_key_seed: 1,
-            current_aggregate_key_seed: Some(1),
-            needs_verification: false,
-            needs_rotate_key: false,
-        }; "unverified, key up to date, past window")]
-    #[test_case(
-        RotateKeyActionTest {
-            shares_status: model::DkgSharesStatus::Unverified,
-            shares_key_seed: 2,
-            current_aggregate_key_seed: Some(1),
-            needs_verification: false,
-            needs_rotate_key: false,
-        }; "unverified, new key, past window")]
-    #[tokio::test]
-    async fn test_assert_rotate_key_action(scenario: RotateKeyActionTest) -> Result<(), Error> {
-        // dkg_verification_window = 10 (default value)
-        // Current chain tip height = 100
-        // For needs_verification = true: DKG started at height 90 (within 10-block window)
-        // For needs_verification = false: DKG started at height 89 (past 10-block window)
-        let context = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .build();
-
-        let mut last_dkg: model::EncryptedDkgShares = Faker.fake();
-        last_dkg.dkg_shares_status = scenario.shares_status;
-        last_dkg.aggregate_key = public_key_from_seed(scenario.shares_key_seed);
-
-        // Set the DKG start height based on whether we expect verification or not
-        // If we expect verification (needs_verification = true), set within window
-        // If we don't expect verification (needs_verification = false), set past window
-        if scenario.needs_verification {
-            // Set within verification window (10 blocks before current height of 100)
-            last_dkg.started_at_bitcoin_block_height = 90u64.into();
-        } else {
-            // Set past verification window (11 blocks before current height of 100)
-            last_dkg.started_at_bitcoin_block_height = 89u64.into();
-        }
-
-        let current_aggregate_key = scenario
-            .current_aggregate_key_seed
-            .map(public_key_from_seed)
-            .map(Into::into);
-
-        // Write a bitcoin block at the appropriate height to simulate the current chain tip
-        let chain_tip_height = 100u64;
-        let bitcoin_chain_tip: model::BitcoinBlockHash = Faker.fake();
-
-        let bitcoin_chain_tip_ref = model::BitcoinBlockRef {
-            block_hash: bitcoin_chain_tip,
-            block_height: chain_tip_height.into(),
-        };
-
-        let (needs_verification, needs_rotate_key) = assert_v1_rotate_key_action(
-            &context,
-            &last_dkg,
-            current_aggregate_key,
-            &bitcoin_chain_tip_ref,
-        )?;
-        assert_eq!(needs_verification, scenario.needs_verification);
-        assert_eq!(needs_rotate_key, scenario.needs_rotate_key);
-        Ok(())
-    }
-
-    #[test_case(None; "no key")]
-    #[test_case(Some(public_key_from_seed(1)); "key up to date")]
-    #[test_case(Some(public_key_from_seed(2)); "new key")]
-    #[tokio::test]
-    async fn test_assert_rotate_key_action_failure(current_aggregate_key: Option<PublicKey>) {
-        // dkg_verification_window = 10 (default value)
-        // Current chain tip height = 100
-        // DKG started at height 89 (past 10-block window, but this test fails regardless)
-        let context = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .build();
-
-        let mut last_dkg: model::EncryptedDkgShares = Faker.fake();
-        last_dkg.dkg_shares_status = model::DkgSharesStatus::Failed;
-        last_dkg.aggregate_key = public_key_from_seed(1);
-        // Set the DKG start height to ensure verification window check passes
-        last_dkg.started_at_bitcoin_block_height = 89u64.into(); // 11 blocks before current height of 100
-
-        // Write a bitcoin block at height 100 to simulate the current chain tip
-        let bitcoin_chain_tip: model::BitcoinBlockHash = Faker.fake();
-
-        let bitcoin_chain_tip_ref = model::BitcoinBlockRef {
-            block_hash: bitcoin_chain_tip,
-            block_height: 100u64.into(),
-        };
-
-        let result = assert_v1_rotate_key_action(
-            &context,
-            &last_dkg,
-            current_aggregate_key.map(Into::into),
-            &bitcoin_chain_tip_ref,
-        );
-        match result {
-            Err(Error::DkgVerificationFailed(key)) => {
-                assert_eq!(key, last_dkg.aggregate_key.into());
-            }
-            _ => {
-                panic!("unexpected result")
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn test_assert_rotate_key_action_verification_window_elapsed() {
-        // dkg_verification_window = 10 (default value)
-        // Current chain tip height = 100
-        // DKG started at height 79 (21 blocks past the 10-block verification window)
-        let context = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .build();
-
-        let mut last_dkg: model::EncryptedDkgShares = Faker.fake();
-        last_dkg.dkg_shares_status = model::DkgSharesStatus::Unverified;
-        last_dkg.aggregate_key = public_key_from_seed(1);
-        // Set the DKG start height to be outside the verification window
-        last_dkg.started_at_bitcoin_block_height = 79u64.into(); // 21 blocks before current height of 100
-
-        // Write a bitcoin block at height 100 to simulate the current chain tip
-        let bitcoin_chain_tip: model::BitcoinBlockHash = Faker.fake();
-
-        let bitcoin_chain_tip_ref = model::BitcoinBlockRef {
-            block_hash: bitcoin_chain_tip,
-            block_height: 100u64.into(),
-        };
-
-        let result = assert_v1_rotate_key_action(&context, &last_dkg, None, &bitcoin_chain_tip_ref);
-
-        // Now we expect success: neither verification nor key
-        // rotation are needed since we are past the verification
-        // window of 10 bitcoin blocks
-        match result {
-            Ok((needs_verification, needs_rotate_key)) => {
-                assert!(!needs_verification);
-                assert!(!needs_rotate_key);
-            }
-            Err(e) => {
-                panic!("expected success but got error: {e:?}")
-            }
-        }
     }
 
     /// Recovery gathers a threshold of signatures from the old principal's
@@ -3755,7 +3044,6 @@ mod tests {
                     settings.signer.network = network;
                     settings.signer.bootstrap_signing_set = current_set.clone();
                     settings.signer.bootstrap_signatures_required = 3;
-                    settings.signer.dkg_disable_block_height = Some(0u64.into());
                 })
                 .build();
 
@@ -3802,8 +3090,6 @@ mod tests {
                 wsts_state_machines: lru::LruCache::new(NonZeroUsize::new(10).unwrap()),
                 signer_private_key: *key,
                 last_presign_block: None,
-                dkg_begin_pause: None,
-                dkg_verification_state_machines: lru::LruCache::new(NonZeroUsize::new(5).unwrap()),
                 stacks_sign_request: lru::LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
                 bitcoin_sign_request: lru::LruCache::new(crate::BITCOIN_SIGN_REQUEST_LRU_SIZE),
             };
@@ -3821,7 +3107,6 @@ mod tests {
                     private_key: *key,
                     signing_round_max_duration: Duration::from_secs(10),
                     bitcoin_presign_request_max_duration: Duration::from_secs(10),
-                    dkg_max_duration: Duration::from_secs(10),
                     is_epoch3: true,
                 });
             }

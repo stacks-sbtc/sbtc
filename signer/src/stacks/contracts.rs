@@ -60,7 +60,6 @@ use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::BitcoinBlockHeight;
 use crate::storage::model::BitcoinBlockRef;
 use crate::storage::model::BitcoinTxId;
-use crate::storage::model::DkgSharesStatus;
 use crate::storage::model::QualifiedRequestId;
 use crate::storage::model::RegistryKey;
 use crate::storage::model::StacksBlockHash;
@@ -1415,35 +1414,22 @@ impl RotateKeysV1 {
         usize::from(required).min(self.new_keys.len())
     }
 
-    /// Load the key rotation target active at the given Bitcoin block reference.
+    /// Load the configured signer set as the key rotation target at the
+    /// given Bitcoin block.
     ///
-    /// Before DKG is disabled, the target is the latest DKG result. At and
-    /// after the cutoff, it is the signer key set derived from configuration.
-    pub async fn load<C>(ctx: &C, block_ref: &BitcoinBlockRef) -> Result<Self, Error>
+    /// The registry key is the block hash, since the registry requires a
+    /// new key for each rotation.
+    pub fn load<C>(ctx: &C, block_ref: &BitcoinBlockRef) -> Self
     where
         C: Context,
     {
         let config = &ctx.config().signer;
-        if config.is_dkg_disabled(block_ref.block_height) {
-            return Ok(Self {
-                aggregate_key: block_ref.block_hash.into(),
-                new_keys: config.bootstrap_signing_set.clone(),
-                deployer: config.deployer.clone(),
-                signatures_required: config.bootstrap_signatures_required,
-            });
-        }
-
-        let shares = ctx
-            .get_storage()
-            .get_latest_encrypted_dkg_shares()
-            .await?
-            .ok_or(Error::NoDkgShares)?;
-        Ok(Self {
-            aggregate_key: shares.aggregate_key.into(),
-            new_keys: shares.signer_set_public_keys(),
+        Self {
+            aggregate_key: block_ref.block_hash.into(),
+            new_keys: config.bootstrap_signing_set.clone(),
             deployer: config.deployer.clone(),
-            signatures_required: shares.signature_share_threshold,
-        })
+            signatures_required: config.bootstrap_signatures_required,
+        }
     }
 
     /// This function returns the clarity description of one of the inputs
@@ -1521,20 +1507,14 @@ impl AsContractCall for RotateKeysV1 {
     /// criteria:
     ///
     /// 1. That the smart contract deployer matches the deployer in our context.
-    /// 2. That the signing set matches the signing set for the most recent
-    ///    DKG run, or after DKG is disabled the configured signing set.
-    /// 3. That the aggregate key matches the one that was output as part of
-    ///    the most recent DKG, or after DKG is disabled that it identifies the
-    ///    current Bitcoin chain tip.
-    /// 4. Before DKG is disabled, that the DKG shares are in the verified
-    ///    state.
-    /// 5. That the signature threshold matches the one that was used in the
-    ///    most recent DKG, or after DKG is disabled the configured threshold.
-    /// 6. After DKG is disabled, that the registry does not already hold this
-    ///    signer set and threshold.
-    /// 7. After DKG is disabled, enough members of the new set have sent
-    ///    recent readiness messages for our configured key set.
-    /// 8. That there are no other rotate-keys contract calls with these same
+    /// 2. That the signing set matches the configured signing set.
+    /// 3. That the registry key identifies the current Bitcoin chain tip.
+    /// 4. That the signature threshold matches the configured threshold.
+    /// 5. That the registry does not already hold this signer set and
+    ///    threshold.
+    /// 6. That enough members of the new set have sent recent readiness
+    ///    messages for our configured key set.
+    /// 7. That there are no other rotate-keys contract calls with these same
     ///    details already confirmed on the canonical Stacks blockchain.
     async fn validate<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
     where
@@ -1548,72 +1528,41 @@ impl AsContractCall for RotateKeysV1 {
         }
 
         let config = &ctx.config().signer;
-        let dkg_is_disabled = config.is_dkg_disabled(req_ctx.chain_tip.block_height);
-        let latest_dkg = if dkg_is_disabled {
-            None
-        } else {
-            Some(
-                db.get_latest_encrypted_dkg_shares()
-                    .await?
-                    .ok_or(Error::NoDkgShares)?,
-            )
-        };
-        let expected_public_keys = latest_dkg
-            .as_ref()
-            .map(|shares| shares.signer_set_public_keys())
-            .unwrap_or_else(|| config.bootstrap_signing_set.clone());
 
-        // 2. That the signing set matches the active key set.
-        if self.new_keys != expected_public_keys {
+        // 2. That the signing set matches the configured signing set.
+        if self.new_keys != config.bootstrap_signing_set {
             return Err(RotateKeysErrorMsg::SignerSetMismatch.into_error(req_ctx, self));
         }
 
-        // 3. That the registry key is the active v1 aggregate key or, for a
-        //    v2 rotation, is uniquely derived from this Bitcoin chain tip.
-        let expected_registry_key = match &latest_dkg {
-            Some(shares) => shares.aggregate_key.into(),
-            None => req_ctx.chain_tip.block_hash.into(),
-        };
-        if self.aggregate_key != expected_registry_key {
+        // 3. That the registry key is uniquely derived from this Bitcoin
+        //    chain tip.
+        if self.aggregate_key != req_ctx.chain_tip.block_hash.into() {
             return Err(RotateKeysErrorMsg::AggregateKeyMismatch.into_error(req_ctx, self));
         }
 
-        // 4. Before DKG is disabled, the DKG shares must be verified.
-        if latest_dkg
-            .as_ref()
-            .is_some_and(|shares| !matches!(shares.dkg_shares_status, DkgSharesStatus::Verified))
-        {
-            return Err(RotateKeysErrorMsg::DkgSharesNotVerified.into_error(req_ctx, self));
-        }
-
-        // 5. That the signature threshold matches the active key set.
-        let expected_threshold = latest_dkg
-            .map(|shares| shares.signature_share_threshold)
-            .unwrap_or(config.bootstrap_signatures_required);
-        if self.signatures_required != expected_threshold {
+        // 4. That the signature threshold matches the configured one.
+        if self.signatures_required != config.bootstrap_signatures_required {
             return Err(RotateKeysErrorMsg::SignaturesRequiredMismatch.into_error(req_ctx, self));
         }
 
-        // 6. After DKG is disabled, the registry must not already hold
-        //    this signer set and threshold. A v2 registry key is unique to
-        //    each block, so the check below never catches a rotation that
-        //    changes nothing, and each one costs the signers a fee.
+        // 5. That the registry does not already hold this signer set and
+        //    threshold. The registry key is unique to each block, so the
+        //    last check below never catches a rotation that changes
+        //    nothing, and each one costs the signers a fee.
         let registry = ctx.state().registry_signer_set_info();
-        if dkg_is_disabled && self.matches_registry(registry.as_ref()) {
+        if self.matches_registry(registry.as_ref()) {
             return Err(RotateKeysErrorMsg::RegistryUpToDate.into_error(req_ctx, self));
         }
 
-        // 7. After DKG ends, require readiness in place of DKG verification.
-        if dkg_is_disabled {
-            let num_ready = num_ready_signers(ctx, &req_ctx.chain_tip).await?;
-            let num_required = self.num_ready_signers_required();
-            if num_ready < num_required {
-                let error = RotateKeysErrorMsg::SignerSetNotReady { num_ready, num_required };
-                return Err(error.into_error(req_ctx, self));
-            }
+        // 6. That enough members of the new signer set are ready.
+        let num_ready = num_ready_signers(ctx, &req_ctx.chain_tip).await?;
+        let num_required = self.num_ready_signers_required();
+        if num_ready < num_required {
+            let error = RotateKeysErrorMsg::SignerSetNotReady { num_ready, num_required };
+            return Err(error.into_error(req_ctx, self));
         }
 
-        // 8. That there are no other rotate-keys contract calls with these same
+        // 7. That there are no other rotate-keys contract calls with these same
         //    details already confirmed on the canonical Stacks blockchain.
         let key_rotation_exists_fut = db.key_rotation_exists(
             &req_ctx.stacks_chain_tip,
@@ -1663,15 +1612,14 @@ pub enum RotateKeysErrorMsg {
     /// The smart contract deployer is fixed, so this should always match.
     #[error("The deployer in the transaction does not match the expected deployer")]
     DeployerMismatch,
-    /// The signer set does not match the latest values, which could be
-    /// from a DKG or from a bootstrap signer set.
+    /// The signer set does not match the configured signer set.
     #[error("the signer set does not match the latest values")]
     SignerSetMismatch,
     /// The registry key does not match the active rotation target.
     #[error("the registry key does not match the active rotation target")]
     AggregateKeyMismatch,
-    /// The number of required signatures does not match the latest values,
-    /// which could be from a DKG or from a bootstrap signer set.
+    /// The number of required signatures does not match the configured
+    /// threshold.
     #[error("the number of required signatures does not match the latest values")]
     SignaturesRequiredMismatch,
     /// There is already a key rotation with the same details.
@@ -1690,10 +1638,6 @@ pub enum RotateKeysErrorMsg {
         /// The number of members of the new signer set that must be ready.
         num_required: usize,
     },
-    /// The aggregate key is known but the associated secret shares have
-    /// not passed verification.
-    #[error("the shares associated with the aggregate key have not passes verification")]
-    DkgSharesNotVerified,
 }
 
 impl RotateKeysErrorMsg {
@@ -1846,7 +1790,6 @@ mod tests {
     use crate::storage::model::StacksTxId;
     use crate::testing::context::BuildContext as _;
     use crate::testing::context::ConfigureMockedClients as _;
-    use crate::testing::context::ConfigureSettings as _;
     use crate::testing::context::ConfigureStorage as _;
     use crate::testing::context::TestContext;
     use crate::testing::get_rng;
@@ -1976,22 +1919,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v2_rotate_keys_loads_the_configured_key_set_without_dkg() {
+    async fn rotate_keys_loads_the_configured_signer_set() {
         let activation_height = BitcoinBlockHeight::from(100_u64);
         let context = TestContext::builder()
             .with_in_memory_storage()
             .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.v2_signing_block_height = Some(activation_height);
-                settings.signer.dkg_disable_block_height = Some(activation_height);
-            })
             .build();
 
         let block_ref = BitcoinBlockRef {
             block_hash: [42; 32].into(),
             block_height: activation_height,
         };
-        let rotate_keys = RotateKeysV1::load(&context, &block_ref).await.unwrap();
+        let rotate_keys = RotateKeysV1::load(&context, &block_ref);
         let config = &context.config().signer;
 
         assert_eq!(rotate_keys.new_keys, config.bootstrap_signing_set);
@@ -2002,42 +1941,6 @@ mod tests {
         assert_eq!(
             rotate_keys.signatures_required,
             config.bootstrap_signatures_required
-        );
-    }
-
-    #[tokio::test]
-    async fn rotate_keys_uses_dkg_after_v2_signing_activation() {
-        let v2_activation_height = BitcoinBlockHeight::from(100_u64);
-        let block_ref = BitcoinBlockRef {
-            block_hash: [42; 32].into(),
-            block_height: v2_activation_height,
-        };
-        let mut rng = get_rng();
-        let mut shares: crate::storage::model::EncryptedDkgShares =
-            fake::Faker.fake_with_rng(&mut rng);
-        shares.dkg_shares_status = DkgSharesStatus::Verified;
-
-        let context = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.v2_signing_block_height = Some(v2_activation_height);
-                settings.signer.dkg_disable_block_height = Some(u64::MAX.into());
-            })
-            .build();
-        context
-            .get_storage_mut()
-            .write_encrypted_dkg_shares(&shares)
-            .await
-            .unwrap();
-
-        let rotate_keys = RotateKeysV1::load(&context, &block_ref).await.unwrap();
-
-        assert_eq!(rotate_keys.aggregate_key, shares.aggregate_key.into());
-        assert_eq!(rotate_keys.new_keys, shares.signer_set_public_keys());
-        assert_eq!(
-            rotate_keys.signatures_required,
-            shares.signature_share_threshold
         );
     }
 
@@ -2096,10 +1999,6 @@ mod tests {
         let context = TestContext::builder()
             .with_in_memory_storage()
             .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.v2_signing_block_height = Some(activation_height);
-                settings.signer.dkg_disable_block_height = Some(activation_height);
-            })
             .build();
         let config = &context.config().signer;
 
@@ -2115,7 +2014,7 @@ mod tests {
             signatures_required: config.bootstrap_signatures_required,
             deployer: config.deployer.clone(),
         };
-        let rotate_keys = RotateKeysV1::load(&context, &chain_tip).await.unwrap();
+        let rotate_keys = RotateKeysV1::load(&context, &chain_tip);
 
         // The registry has the configured signer set and threshold, so
         // this rotation changes nothing.

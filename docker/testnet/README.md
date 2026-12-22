@@ -8,8 +8,8 @@ public key to the others.
 
 In testnet, instead, the signer bootstrap set has been pre-determined. This
 allows to gradually decommission the "development" signer instances used to
-bootstrap the testnet and onboard external signers without having to re-run
-distributed key generation (DKG).
+bootstrap the testnet and onboard external signers without having to rotate the
+signers' keys.
 
 ## Requirements
 

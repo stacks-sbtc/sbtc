@@ -9,7 +9,6 @@ pub mod blocklist_client;
 pub mod codec;
 pub mod config;
 pub mod context;
-pub mod dkg;
 pub mod ecdsa;
 pub mod emily_client;
 pub mod error;
@@ -208,13 +207,12 @@ pub const MAX_MEMPOOL_PACKAGE_SIZE: u64 = 101000;
 pub const MAX_BITCOIN_BLOCK_VSIZE: u64 = 1_000_000;
 
 /// This is an upper bound on the number of signer state machines needed to
-/// sign every input authorized by one Bitcoin pre-sign request while also
-/// running DKG. Each transaction has one signer input, so a package can
-/// authorize at most 50 deposit inputs and 25 signer inputs. We add one for
-/// DKG and round up to the next power of two.
+/// sign every input authorized by one Bitcoin pre-sign request. Each
+/// transaction has one signer input, so a package can authorize at most 50
+/// deposit inputs and 25 signer inputs. We round up to the next power of
+/// two.
 pub const MAX_SIGNER_STATE_MACHINES: u64 = (MAX_DEPOSITS_PER_BITCOIN_PACKAGE as u64)
     .saturating_add(MAX_MEMPOOL_PACKAGE_TX_COUNT)
-    .saturating_add(1)
     .next_power_of_two();
 
 /// This is the vsize of a signed key-spend taproot input on bitcoin, which

@@ -24,7 +24,6 @@ use blockstack_lib::chainstate::nakamoto::NakamotoBlockHeader;
 use blockstack_lib::chainstate::stacks::StacksTransaction;
 use blockstack_lib::chainstate::stacks::TokenTransferMemo;
 use blockstack_lib::chainstate::stacks::TransactionPayload;
-use blockstack_lib::net::api::getcontractsrc::ContractSrcResponse;
 use blockstack_lib::net::api::getsortition::SortitionInfo;
 use clarity::types::chainstate::StacksAddress;
 use clarity::types::chainstate::StacksBlockId;
@@ -38,7 +37,6 @@ use fake::Fake as _;
 use fake::Faker;
 use futures::StreamExt as _;
 use lru::LruCache;
-use more_asserts::assert_gt;
 use more_asserts::assert_lt;
 use rand::rngs::OsRng;
 
@@ -73,7 +71,6 @@ use signer::bitcoin::utxo::SignerUtxoKeySet;
 use signer::bitcoin::utxo::TxDeconstructor as _;
 use signer::bitcoin::validation::WithdrawalValidationResult;
 use signer::block_observer;
-use signer::context::P2PEvent;
 use signer::context::RequestDeciderEvent;
 use signer::context::SignerEvent;
 use signer::context::SignerSignal;
@@ -87,7 +84,6 @@ use signer::stacks::wallet::SignerWallet;
 use signer::storage::model::BitcoinBlockHeight;
 use signer::storage::model::KeyRotationEvent;
 use signer::storage::model::RegistryKey;
-use signer::storage::model::StacksBlockRef;
 use signer::storage::model::WithdrawalTxOutput;
 use signer::testing::btc::build_emily_request;
 use signer::testing::btc::get_canonical_chain_tip;
@@ -95,13 +91,10 @@ use signer::testing::get_rng;
 
 use signer::testing::FuturesIterExt as _;
 use signer::transaction_coordinator::given_key_is_coordinator;
-use signer::transaction_coordinator::should_run_dkg;
 use signer::transaction_signer::BITCOIN_SIGN_REQUEST_LRU_SIZE;
 use signer::transaction_signer::STACKS_SIGN_REQUEST_LRU_SIZE;
-use signer::transaction_signer::assert_allow_dkg_begin;
 use signer::util::FutureExt as _;
 use signer::util::Sleep;
-use signer::wsts_state_machine::construct_signing_round_id;
 use testing_emily_client::apis::chainstate_api;
 use testing_emily_client::apis::testing_api;
 use testing_emily_client::apis::withdrawal_api;
@@ -126,7 +119,6 @@ use signer::storage::DbRead as _;
 use signer::storage::DbWrite as _;
 use signer::storage::model::BitcoinBlockHash;
 use signer::storage::model::BitcoinTxSigHash;
-use signer::storage::model::DkgSharesStatus;
 use signer::storage::model::StacksTxId;
 use signer::storage::model::WithdrawalRequest;
 use signer::storage::postgres::PgStore;
@@ -150,7 +142,6 @@ use signer::context::Context;
 use signer::emily_client::EmilyClient;
 use signer::error::Error;
 use signer::keys::PublicKey;
-use signer::keys::SignerScriptPubKey as _;
 use signer::network;
 use signer::network::in_memory::InMemoryNetwork;
 use signer::stacks::api::AccountInfo;
@@ -160,10 +151,8 @@ use signer::stacks::api::TenureBlockHeaders;
 use signer::stacks::contracts::CompleteDepositV1;
 use signer::stacks::contracts::SMART_CONTRACTS;
 use signer::storage::model;
-use signer::storage::model::EncryptedDkgShares;
 use signer::testing;
 use signer::testing::context::*;
-use signer::testing::storage::model::TestData;
 use signer::testing::transaction_signer::TxSignerEventLoopHarness;
 use signer::transaction_coordinator;
 use signer::transaction_coordinator::TxCoordinatorEventLoop;
@@ -189,7 +178,6 @@ use crate::setup::new_emily_setup;
 use crate::setup::set_deposit_completed;
 use crate::setup::set_deposit_incomplete;
 use crate::utxo_construction::generate_withdrawal;
-use crate::utxo_construction::make_deposit_request;
 use crate::utxo_construction::make_v2_deposit_request;
 
 pub type IntegrationTestContext<Stacks> =
@@ -401,7 +389,6 @@ pub async fn start_event_loops<C>(
         private_key: signer_private_key,
         signing_round_max_duration: timeout,
         bitcoin_presign_request_max_duration: timeout,
-        dkg_max_duration: Duration::from_secs(10),
         is_epoch3: true,
     };
     let counter = start_count.clone();
@@ -417,8 +404,6 @@ pub async fn start_event_loops<C>(
         wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
         signer_private_key,
         last_presign_block: None,
-        dkg_begin_pause: None,
-        dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
         bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
@@ -507,12 +492,7 @@ fn mock_deploy_all_contracts() -> Box<dyn FnOnce(&mut MockStacksInteract)> {
     Box::new(move |client: &mut MockStacksInteract| {
         // TODO: There are a few changes that we plan to make soon that
         // will require us to add or change the mocks here.
-        // 1. DKG verification should take place immediately after DKG, not
-        //    after the smart contract deployment.
-        // 2. Submitting the rotate keys transaction should take place
-        //    after we have deployed the smart contracts, but separate from
-        //    DKG verification.
-        // 3. We should probably return an error when asking for the
+        // 1. We should probably return an error when asking for the
         //    current aggregate key and the smart contracts have not been
         //    deployed.
         client.expect_get_contract_source().returning(|_, _| {
@@ -690,7 +670,6 @@ async fn process_complete_deposit() {
         context_window,
         signing_round_max_duration: Duration::from_secs(10),
         bitcoin_presign_request_max_duration: Duration::from_secs(10),
-        dkg_max_duration: Duration::from_secs(10),
         is_epoch3: true,
     };
     let tx_coordinator_handle = tokio::spawn(async move { tx_coordinator.run().await });
@@ -846,8 +825,7 @@ async fn mock_stacks_core<D, B, E>(
         // The coordinator broadcasts a rotate keys transaction if the
         // signer set in its config differs from the one in the registry.
         // So we need to update our mocked registry whenever one of the
-        // signers broadcasts such a transaction. Tests where the signers
-        // run DKG use the latest verified shares instead.
+        // signers broadcasts such a transaction.
         let mut stacks_txs = broadcast_stacks_tx.subscribe();
         let mut registry_info: Option<SignerSetInfo> = None;
         client
@@ -860,12 +838,7 @@ async fn mock_stacks_core<D, B, E>(
                         Err(TryRecvError::Empty | TryRecvError::Closed) => break,
                     }
                 }
-                let info = registry_info.clone();
-                let db = db.clone();
-                Box::pin(async move {
-                    let shares = db.get_latest_verified_dkg_shares().await?;
-                    Ok(shares.map(SignerSetInfo::from).or(info))
-                })
+                Box::pin(std::future::ready(Ok(registry_info.clone())))
             });
 
         // Only the client that corresponds to the coordinator will
@@ -1009,1069 +982,6 @@ async fn deploy_smart_contracts_coordinator() {
         };
         assert_eq!(contract.name.as_str(), deployed.contract_name());
         assert_eq!(&contract.code_body.to_string(), deployed.contract_body());
-    }
-
-    for (_, db, _, _) in signers {
-        testing::storage::drop_db(db).await;
-    }
-    clean_emily_setup(emily_tables).await;
-}
-
-/// Test that we run DKG if the coordinator notices that DKG has not been
-/// run yet.
-///
-/// This test proceeds by doing the following:
-/// 1. Create a database, an associated context, and a Keypair for each of
-///    the signers in the signing set.
-/// 2. Populate each database with the same data, so that they have the
-///    same view of the canonical bitcoin blockchain. This ensures that
-///    they participate in DKG.
-/// 3. Check that there are no DKG shares in the database.
-/// 4. Start the [`TxCoordinatorEventLoop`] and [`TxSignerEventLoop`]
-///    processes for each signer.
-/// 5. Once they are all running, signal that DKG should be run. We signal
-///    them all because we do not know which one is the coordinator.
-/// 6. Check that we have exactly one row in the `dkg_shares` table.
-/// 7. Check that they all have the same aggregate key in the `dkg_shares`
-///    table.
-/// 8. Check that the coordinator broadcast a rotate key tx
-///
-/// Some of the preconditions for this test to run successfully includes
-/// having bootstrap public keys that align with the [`Keypair`] returned
-/// from the [`testing::wallet::regtest_bootstrap_wallet`] function.
-#[test(tokio::test)]
-async fn run_dkg_from_scratch() {
-    let mut rng = get_rng();
-    let (signer_wallet, signer_key_pairs): (_, [Keypair; 3]) =
-        testing::wallet::regtest_bootstrap_wallet();
-
-    // We need to populate our databases, so let's generate some data.
-    let test_params = testing::storage::model::Params {
-        num_bitcoin_blocks: 10,
-        num_stacks_blocks_per_bitcoin_block: 1,
-        num_deposit_requests_per_block: 0,
-        num_withdraw_requests_per_block: 0,
-        num_signers_per_request: 0,
-        consecutive_blocks: false,
-    };
-    let test_data = TestData::generate(&mut rng, &[], &test_params);
-
-    let (broadcast_stacks_tx, _rx) = tokio::sync::broadcast::channel(1);
-
-    let mut stacks_tx_receiver = broadcast_stacks_tx.subscribe();
-    let stacks_tx_receiver_task = tokio::spawn(async move { stacks_tx_receiver.recv().await });
-
-    let iter: Vec<(Keypair, TestData)> = signer_key_pairs
-        .iter()
-        .copied()
-        .zip(std::iter::repeat_with(|| test_data.clone()))
-        .collect();
-
-    // 1. Create a database, an associated context, and a Keypair for each of
-    //    the signers in the signing set.
-    let network = WanNetwork::default();
-    let mut signers: Vec<_> = Vec::new();
-
-    for (kp, data) in iter {
-        let broadcast_stacks_tx = broadcast_stacks_tx.clone();
-        let db = testing::storage::new_test_database().await;
-        let ctx = TestContext::builder()
-            .with_storage(db.clone())
-            .with_mocked_clients()
-            .with_v1_signing()
-            .modify_settings(|config| {
-                config.signer.private_key = kp.secret_key().into();
-            })
-            .build();
-
-        ctx.with_stacks_client(|client| {
-            client
-                .expect_estimate_fees()
-                .returning(|_, _, _| Box::pin(async { Ok(123000) }));
-
-            client.expect_get_account().returning(|_| {
-                Box::pin(async {
-                    Ok(AccountInfo {
-                        balance: 1_000_000,
-                        locked: 0,
-                        unlock_height: 0u64.into(),
-                        nonce: 1,
-                    })
-                })
-            });
-
-            client.expect_submit_tx().returning(move |tx| {
-                let tx = tx.clone();
-                let txid = tx.txid().into();
-                let broadcast_stacks_tx = broadcast_stacks_tx.clone();
-                Box::pin(async move {
-                    broadcast_stacks_tx.send(tx).expect("Failed to send result");
-                    Ok(SubmitTxResponse::Acceptance(txid))
-                })
-            });
-
-            client
-                .expect_get_current_signer_set_info()
-                .returning(move |_| Box::pin(std::future::ready(Ok(None))));
-        })
-        .await;
-
-        // 2. Populate each database with the same data, so that they
-        //    have the same view of the canonical bitcoin blockchain.
-        //    This ensures that they participate in DKG.
-        data.write_to(&db).await;
-
-        let network = network.connect(&ctx);
-
-        let chain_tip_ref = db
-            .get_bitcoin_canonical_chain_tip_ref()
-            .await
-            .unwrap()
-            .unwrap();
-        ctx.state().set_bitcoin_chain_tip(chain_tip_ref);
-
-        signers.push((ctx, db, kp, network));
-    }
-
-    // 3. Check that there are no DKG shares in the database.
-    for (_, db, _, _) in signers.iter() {
-        let some_shares = db.get_latest_encrypted_dkg_shares().await.unwrap();
-        assert!(some_shares.is_none());
-    }
-
-    // 4. Start the [`TxCoordinatorEventLoop`] and [`TxSignerEventLoop`]
-    //    processes for each signer.
-    let tx_coordinator_processes = signers.iter().map(|(ctx, _, kp, net)| {
-        ctx.state().set_sbtc_contracts_deployed(); // Skip contract deployment
-        TxCoordinatorEventLoop {
-            network: net.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            private_key: kp.secret_key().into(),
-            signing_round_max_duration: Duration::from_secs(10),
-            bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
-            is_epoch3: true,
-        }
-    });
-
-    let tx_signer_processes = signers.iter().map(|(context, _, _, net)| {
-        TxSignerEventLoop::new(context.clone(), net.spawn())
-            .expect("failed to create TxSignerEventLoop")
-    });
-
-    // We only proceed with the test after all processes have started, and
-    // we use this counter to notify us when that happens.
-    let start_count = Arc::new(AtomicU8::new(0));
-
-    tx_coordinator_processes.for_each(|ev| {
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-    });
-
-    tx_signer_processes.for_each(|ev| {
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-    });
-
-    while start_count.load(Ordering::SeqCst) < 6 {
-        Sleep::for_millis(10).await;
-    }
-
-    // 5. Once they are all running, signal that DKG should be run. We
-    //    signal them all because we do not know which one is the
-    //    coordinator.
-    let first_db = &signers.first().unwrap().1;
-    let chain_tip = first_db
-        .get_bitcoin_canonical_chain_tip_ref()
-        .await
-        .unwrap()
-        .unwrap();
-    let stacks_chain_tip: StacksBlockRef = first_db
-        .get_stacks_chain_tip(&chain_tip.block_hash)
-        .await
-        .unwrap()
-        .unwrap()
-        .into();
-    signers.iter().for_each(|(ctx, _, _, _)| {
-        ctx.state().set_stacks_chain_tip(stacks_chain_tip.clone());
-        ctx.get_signal_sender()
-            .send(RequestDeciderEvent::NewRequestsHandled(chain_tip).into())
-            .unwrap();
-    });
-
-    // Await the `stacks_tx_receiver_task` to receive the first transaction broadcasted.
-    let broadcast_stacks_txs =
-        tokio::time::timeout(Duration::from_secs(10), stacks_tx_receiver_task)
-            .await
-            .unwrap()
-            .expect("failed to receive message")
-            .expect("no message received");
-
-    let mut aggregate_keys = BTreeSet::new();
-
-    for (_, db, _, _) in signers.iter() {
-        let mut aggregate_key =
-            sqlx::query_as::<_, (PublicKey,)>("SELECT aggregate_key FROM sbtc_signer.dkg_shares")
-                .fetch_all(db.pool())
-                .await
-                .unwrap();
-
-        // 6. Check that we have exactly one row in the `dkg_shares` table.
-        assert_eq!(aggregate_key.len(), 1);
-
-        // An additional sanity check that the query in
-        // get_last_encrypted_dkg_shares gets the right thing (which is the
-        // only thing in this case.)
-        let key = aggregate_key.pop().unwrap().0;
-        let shares = db.get_latest_encrypted_dkg_shares().await.unwrap().unwrap();
-        assert_eq!(shares.aggregate_key, key);
-        aggregate_keys.insert(key);
-    }
-
-    // 7. Check that they all have the same aggregate key in the
-    //    `dkg_shares` table.
-    assert_eq!(aggregate_keys.len(), 1);
-
-    // 8. Check that the coordinator broadcast a rotate key tx
-    broadcast_stacks_txs.verify().unwrap();
-
-    let TransactionPayload::ContractCall(contract_call) = broadcast_stacks_txs.payload else {
-        panic!("unexpected tx payload")
-    };
-    assert_eq!(
-        contract_call.contract_name.to_string(),
-        RotateKeysV1::CONTRACT_NAME
-    );
-    assert_eq!(
-        contract_call.function_name.to_string(),
-        RotateKeysV1::FUNCTION_NAME
-    );
-    let rotate_keys = RotateKeysV1::new(
-        &signer_wallet,
-        signers.first().unwrap().0.config().signer.deployer.clone(),
-        aggregate_keys.iter().next().unwrap(),
-    );
-    assert_eq!(contract_call.function_args, rotate_keys.as_contract_args());
-
-    for (_ctx, db, _, _) in signers {
-        testing::storage::drop_db(db).await;
-    }
-}
-
-struct RunDkgSignerSetScenario {
-    pub signer_set_changed: bool,
-    pub threshold_changed: bool,
-    pub latest_shares_matches: bool,
-}
-/// Tests that dkg will be triggered if signer set changes
-#[test_case(RunDkgSignerSetScenario {
-    signer_set_changed: false,
-    threshold_changed: false,
-    latest_shares_matches: false,
-}, false; "no changes, latest don't match")]
-#[test_case(RunDkgSignerSetScenario {
-    signer_set_changed: false,
-    threshold_changed: false,
-    latest_shares_matches: true,
-}, false; "no changes, latest match")]
-#[test_case(RunDkgSignerSetScenario {
-    signer_set_changed: true,
-    threshold_changed: false,
-    latest_shares_matches: false,
-}, true; "set changed, latest don't match")]
-#[test_case(RunDkgSignerSetScenario {
-    signer_set_changed: true,
-    threshold_changed: false,
-    latest_shares_matches: true,
-}, false; "set changed, latest match")]
-#[test_case(RunDkgSignerSetScenario {
-    signer_set_changed: false,
-    threshold_changed: true,
-    latest_shares_matches: false,
-}, true; "threshold changed, latest don't match")]
-#[test_case(RunDkgSignerSetScenario {
-    signer_set_changed: false,
-    threshold_changed: true,
-    latest_shares_matches: true,
-}, false; "threshold changed, latest match")]
-#[test_case(RunDkgSignerSetScenario {
-    signer_set_changed: true,
-    threshold_changed: true,
-    latest_shares_matches: false,
-}, true; "both changed, latest don't match")]
-#[test_case(RunDkgSignerSetScenario {
-    signer_set_changed: true,
-    threshold_changed: true,
-    latest_shares_matches: true,
-}, false; "both changed, latest match")]
-#[tokio::test]
-async fn run_dkg_if_signer_set_changes(scenario: RunDkgSignerSetScenario, expect_dkg: bool) {
-    let mut rng = get_rng();
-    let db = testing::storage::new_test_database().await;
-    let ctx = TestContext::builder()
-        .with_storage(db.clone())
-        .with_mocked_clients()
-        .with_v1_signing()
-        .modify_settings(|settings| {
-            // DKG only runs before v2 activation, and the chain tip below
-            // has a random height.
-            settings.signer.v2_signing_block_height = Some(u64::MAX.into());
-        })
-        .build();
-
-    let chaintip: model::BitcoinBlockRef = Faker.fake_with_rng(&mut rng);
-
-    // Sanity check
-    assert!(!ctx.config().signer.bootstrap_signing_set.is_empty());
-    assert_gt!(ctx.config().signer.bootstrap_signatures_required, 1);
-
-    // Initially the config and registry matches
-    let mut signer_set_info = SignerSetInfo {
-        aggregate_key: Faker.fake_with_rng(&mut rng),
-        signatures_required: ctx.config().signer.bootstrap_signatures_required,
-        signer_set: ctx.config().signer.bootstrap_signing_set.clone(),
-    };
-    ctx.state()
-        .update_registry_signer_set_info(signer_set_info.clone());
-
-    // Write some verified DKG shares so it won't be a reason to trigger DKG
-    let dkg_shares = model::EncryptedDkgShares {
-        dkg_shares_status: model::DkgSharesStatus::Verified,
-        ..Faker.fake_with_rng(&mut rng)
-    };
-    db.write_encrypted_dkg_shares(&dkg_shares)
-        .await
-        .expect("failed to write dkg shares");
-
-    // Before any change DKG shouldn't be triggered
-    assert!(!should_run_dkg(&ctx, &chaintip).await.unwrap());
-    assert!(assert_allow_dkg_begin(&ctx, &chaintip).await.is_err());
-
-    // Alter the registry based on the test
-    if scenario.signer_set_changed {
-        signer_set_info
-            .signer_set
-            .pop_first()
-            .expect("This signer set should not be empty");
-    }
-    if scenario.threshold_changed {
-        signer_set_info.signatures_required -= 1;
-    }
-    ctx.state().update_registry_signer_set_info(signer_set_info);
-
-    if scenario.latest_shares_matches {
-        // Latest shares must match the config
-        let signer_set: Vec<PublicKey> = ctx
-            .config()
-            .signer
-            .bootstrap_signing_set
-            .iter()
-            .copied()
-            .collect();
-
-        let dkg_shares = model::EncryptedDkgShares {
-            dkg_shares_status: model::DkgSharesStatus::Verified,
-            signer_set_public_keys: signer_set,
-            signature_share_threshold: ctx.config().signer.bootstrap_signatures_required,
-            ..Faker.fake_with_rng(&mut rng)
-        };
-        db.write_encrypted_dkg_shares(&dkg_shares)
-            .await
-            .expect("failed to write dkg shares");
-    }
-
-    if expect_dkg {
-        assert!(should_run_dkg(&ctx, &chaintip).await.unwrap());
-        assert!(assert_allow_dkg_begin(&ctx, &chaintip).await.is_ok());
-    } else {
-        assert!(!should_run_dkg(&ctx, &chaintip).await.unwrap());
-        assert!(assert_allow_dkg_begin(&ctx, &chaintip).await.is_err());
-    }
-    testing::storage::drop_db(db).await;
-}
-
-/// Tests that DKG will not run if latest shares are unverified
-#[test_case(DkgSharesStatus::Unverified, false; "unverified")]
-#[test_case(DkgSharesStatus::Verified, true; "verified")]
-#[test_case(DkgSharesStatus::Failed, true; "failed")]
-#[tokio::test]
-async fn skip_dkg_if_latest_shares_unverified(
-    latest_shares_status: DkgSharesStatus,
-    expect_dkg: bool,
-) {
-    let mut rng = get_rng();
-    let db = testing::storage::new_test_database().await;
-    let ctx = TestContext::builder()
-        .with_storage(db.clone())
-        .with_mocked_clients()
-        .with_v1_signing()
-        .modify_settings(|settings| {
-            // We want to run DKG twice, so ensure the min height doesn't
-            // prevent it.
-            settings.signer.dkg_min_bitcoin_block_height = Some(1u64.into());
-        })
-        .build();
-
-    // First DKG run result
-    let dkg_shares = model::EncryptedDkgShares {
-        dkg_shares_status: latest_shares_status,
-        started_at_bitcoin_block_height: 0u64.into(),
-        ..Faker.fake_with_rng(&mut rng)
-    };
-    db.write_encrypted_dkg_shares(&dkg_shares)
-        .await
-        .expect("failed to write dkg shares");
-
-    let chaintip = model::BitcoinBlockRef {
-        block_height: 1u64.into(),
-        ..Faker.fake_with_rng(&mut rng)
-    };
-
-    if expect_dkg {
-        assert!(should_run_dkg(&ctx, &chaintip).await.unwrap());
-        assert!(assert_allow_dkg_begin(&ctx, &chaintip).await.is_ok());
-    } else {
-        assert!(!should_run_dkg(&ctx, &chaintip).await.unwrap());
-        assert!(assert_allow_dkg_begin(&ctx, &chaintip).await.is_err());
-    }
-
-    testing::storage::drop_db(db).await;
-}
-
-/// Test that we can run multiple DKG rounds.
-/// This test is very similar to the `run_dkg_from_scratch` test, but it
-/// simulates that DKG has been run once before and uses a signer configuration
-/// that allows for multiple DKG rounds.
-#[test(tokio::test)]
-async fn run_subsequent_dkg() {
-    let mut rng = get_rng();
-    let (signer_wallet, signer_key_pairs): (_, [Keypair; 3]) =
-        testing::wallet::regtest_bootstrap_wallet();
-
-    // We need to populate our databases, so let's generate some data.
-    let test_params = testing::storage::model::Params {
-        num_bitcoin_blocks: 10,
-        num_stacks_blocks_per_bitcoin_block: 1,
-        num_deposit_requests_per_block: 0,
-        num_withdraw_requests_per_block: 0,
-        num_signers_per_request: 0,
-        consecutive_blocks: false,
-    };
-    let test_data = TestData::generate(&mut rng, &[], &test_params);
-
-    let (broadcast_stacks_tx, _rx) = tokio::sync::broadcast::channel(1);
-
-    let mut stacks_tx_receiver = broadcast_stacks_tx.subscribe();
-    let stacks_tx_receiver_task = tokio::spawn(async move { stacks_tx_receiver.recv().await });
-
-    let iter: Vec<(Keypair, TestData)> = signer_key_pairs
-        .iter()
-        .copied()
-        .zip(std::iter::repeat_with(|| test_data.clone()))
-        .collect();
-
-    // 1. Create a database, an associated context, and a Keypair for each of
-    //    the signers in the signing set.
-    let network = WanNetwork::default();
-    let mut signers: Vec<_> = Vec::new();
-
-    // The aggregate key we will use for the first DKG shares entry.
-    let aggregate_key_1: PublicKey = Faker.fake_with_rng(&mut rng);
-    let signer_set_public_keys: BTreeSet<PublicKey> = signer_key_pairs
-        .iter()
-        .map(|kp| kp.public_key().into())
-        .collect();
-
-    for (kp, data) in iter {
-        let broadcast_stacks_tx = broadcast_stacks_tx.clone();
-        let db = testing::storage::new_test_database().await;
-        let ctx = TestContext::builder()
-            .with_storage(db.clone())
-            .with_mocked_clients()
-            .with_v1_signing()
-            .modify_settings(|settings| {
-                settings.signer.dkg_min_bitcoin_block_height = Some(10u64.into());
-            })
-            .build();
-
-        // 2. Populate each database with the same data, so that they
-        //    have the same view of the canonical bitcoin blockchain.
-        //    This ensures that they participate in DKG.
-        data.write_to(&db).await;
-
-        // Write one DKG shares entry to the signer's database simulating that
-        // DKG has been successfully run once.
-        db.write_encrypted_dkg_shares(&EncryptedDkgShares {
-            aggregate_key: aggregate_key_1,
-            signer_set_public_keys: signer_set_public_keys.iter().copied().collect(),
-            dkg_shares_status: DkgSharesStatus::Verified,
-            // Ensure this DKG run doesn't prevent a new DKG round
-            started_at_bitcoin_block_height: 0u64.into(),
-            ..Faker.fake()
-        })
-        .await
-        .expect("failed to write dkg shares");
-
-        ctx.with_stacks_client(|client| {
-            client
-                .expect_estimate_fees()
-                .returning(|_, _, _| Box::pin(async { Ok(123000) }));
-
-            client.expect_get_account().returning(|_| {
-                Box::pin(async {
-                    Ok(AccountInfo {
-                        balance: 1_000_000,
-                        locked: 0,
-                        unlock_height: 0u64.into(),
-                        nonce: 1,
-                    })
-                })
-            });
-
-            client.expect_submit_tx().returning(move |tx| {
-                let tx = tx.clone();
-                let txid = tx.txid().into();
-                let broadcast_stacks_tx = broadcast_stacks_tx.clone();
-                Box::pin(async move {
-                    broadcast_stacks_tx.send(tx).expect("Failed to send result");
-                    Ok(SubmitTxResponse::Acceptance(txid))
-                })
-            });
-
-            client
-                .expect_get_current_signer_set_info()
-                .returning(move |_| Box::pin(std::future::ready(Ok(None))));
-        })
-        .await;
-
-        let network = network.connect(&ctx);
-
-        let chain_tip_ref = db
-            .get_bitcoin_canonical_chain_tip_ref()
-            .await
-            .unwrap()
-            .unwrap();
-        ctx.state().set_bitcoin_chain_tip(chain_tip_ref);
-
-        signers.push((ctx, db, kp, network));
-    }
-
-    // 4. Start the [`TxCoordinatorEventLoop`] and [`TxSignerEventLoop`]
-    //    processes for each signer.
-    let tx_coordinator_processes = signers.iter().map(|(ctx, _, kp, net)| {
-        ctx.state().set_sbtc_contracts_deployed(); // Skip contract deployment
-        TxCoordinatorEventLoop {
-            network: net.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            private_key: kp.secret_key().into(),
-            signing_round_max_duration: Duration::from_secs(10),
-            bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
-            is_epoch3: true,
-        }
-    });
-
-    let tx_signer_processes = signers
-        .iter()
-        .map(|(context, _, kp, net)| TxSignerEventLoop {
-            network: net.spawn(),
-            context: context.clone(),
-            context_window: 10000,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            signer_private_key: kp.secret_key().into(),
-            last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        });
-
-    // We only proceed with the test after all processes have started, and
-    // we use this counter to notify us when that happens.
-    let start_count = Arc::new(AtomicU8::new(0));
-
-    tx_coordinator_processes.for_each(|ev| {
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-    });
-
-    tx_signer_processes.for_each(|ev| {
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-    });
-
-    while start_count.load(Ordering::SeqCst) < 6 {
-        Sleep::for_millis(10).await;
-    }
-
-    // 5. Once they are all running, signal that DKG should be run. We
-    //    signal them all because we do not know which one is the
-    //    coordinator.
-    let first_db = &signers.first().unwrap().1;
-    let chain_tip = first_db
-        .get_bitcoin_canonical_chain_tip_ref()
-        .await
-        .unwrap()
-        .unwrap();
-    let stacks_chain_tip: StacksBlockRef = first_db
-        .get_stacks_chain_tip(&chain_tip.block_hash)
-        .await
-        .unwrap()
-        .unwrap()
-        .into();
-    signers.iter().for_each(|(ctx, _, _, _)| {
-        ctx.state().set_stacks_chain_tip(stacks_chain_tip.clone());
-        ctx.get_signal_sender()
-            .send(RequestDeciderEvent::NewRequestsHandled(chain_tip).into())
-            .unwrap();
-    });
-
-    // Await the `stacks_tx_receiver_task` to receive the first transaction broadcasted.
-    let broadcast_stacks_txs =
-        tokio::time::timeout(Duration::from_secs(10), stacks_tx_receiver_task)
-            .await
-            .unwrap()
-            .expect("failed to receive message")
-            .expect("no message received");
-
-    // A BTreeSet to uniquely hold all the aggregate keys we find in the database.
-    let mut all_aggregate_keys = BTreeSet::new();
-
-    for (_, db, _, _) in signers.iter() {
-        // Get the aggregate keys from this signer's database.
-        let mut aggregate_keys =
-            sqlx::query_as::<_, (PublicKey,)>("SELECT aggregate_key FROM sbtc_signer.dkg_shares")
-                .fetch_all(db.pool())
-                .await
-                .unwrap();
-
-        // 6. Check that we have exactly one row in the `dkg_shares` table.
-        assert_eq!(aggregate_keys.len(), 2);
-        for key in aggregate_keys.iter() {
-            all_aggregate_keys.insert(key.0);
-        }
-
-        // An additional sanity check that the query in
-        // get_last_encrypted_dkg_shares gets the right thing (which is the
-        // only thing in this case).
-        let key = aggregate_keys.pop().unwrap().0;
-        let shares = db.get_latest_encrypted_dkg_shares().await.unwrap().unwrap();
-        assert_eq!(shares.aggregate_key, key);
-    }
-
-    // 7. Check that they all have the same aggregate keys in the
-    //    `dkg_shares` table.
-    assert_eq!(all_aggregate_keys.len(), 2);
-    let new_aggregate_key = *all_aggregate_keys
-        .iter()
-        .find(|k| *k != &aggregate_key_1)
-        .unwrap();
-    assert_ne!(aggregate_key_1, new_aggregate_key);
-
-    // 8. Check that the coordinator broadcast a rotate key tx
-    broadcast_stacks_txs.verify().unwrap();
-
-    let TransactionPayload::ContractCall(contract_call) = broadcast_stacks_txs.payload else {
-        panic!("unexpected tx payload")
-    };
-    assert_eq!(
-        contract_call.contract_name.to_string(),
-        RotateKeysV1::CONTRACT_NAME
-    );
-    assert_eq!(
-        contract_call.function_name.to_string(),
-        RotateKeysV1::FUNCTION_NAME
-    );
-    let rotate_keys = RotateKeysV1::new(
-        &signer_wallet,
-        signers.first().unwrap().0.config().signer.deployer.clone(),
-        &new_aggregate_key,
-    );
-
-    assert_eq!(contract_call.function_args, rotate_keys.as_contract_args());
-
-    for (_ctx, db, _, _) in signers {
-        testing::storage::drop_db(db).await;
-    }
-}
-
-/// Test that three signers can generate the same DKG shares if DKG is run
-/// with the same signer set during the same bitcoin block.
-///
-/// The test setup is as follows:
-/// 1. There are three "signers" contexts. Each context points to its own
-///    real postgres database, and they have their own private key. Each
-///    database is populated with the same data.
-/// 2. Each context is given to a block observer, a tx signer, and a tx
-///    coordinator, where these event loops are spawned as separate tasks.
-/// 3. The signers communicate with our in-memory network struct.
-/// 4. A real Emily server is running in the background.
-/// 5. A real bitcoin-core node is running in the background.
-/// 6. Stacks-core is mocked.
-///
-/// After the setup, the signers observe a bitcoin block and update their
-/// databases. The coordinator then runs DKG. We then modify the aggregate
-/// key for the DKG shares and trigger the cooridnators so that they run
-/// DKG again and observe that the same secret shares are generated. Then
-/// we observe a bitcoin block so that DKG runs a third time and note that
-/// completely new shares are generated.
-///
-/// To start the test environment do:
-/// ```bash
-/// make integration-env-up
-/// ```
-///
-/// then, once everything is up and running, run the test.
-#[tokio::test]
-async fn pseudo_random_dkg() {
-    let (_, signer_key_pairs): (_, [Keypair; 3]) = testing::wallet::regtest_bootstrap_wallet();
-
-    let stack = TestContainersBuilder::start_bitcoin().await;
-    let bitcoin = stack.bitcoin().await;
-    let rpc = bitcoin.rpc();
-    let faucet = &bitcoin.get_faucet();
-
-    let (emily_client, emily_tables) = new_emily_setup().await;
-
-    let network = WanNetwork::default();
-
-    // We need at least 1 block for the `started_at_bitcoin_block_height`
-    // manipulation
-    faucet.generate_block();
-    let chain_tip_info = get_canonical_chain_tip(rpc);
-
-    // =========================================================================
-    // Step 1 - Create a database, an associated context, and a Keypair for
-    //          each of the signers in the signing set.
-    // -------------------------------------------------------------------------
-    // - We load the database with a bitcoin blocks going back to some
-    //   genesis block.
-    // =========================================================================
-    let mut signers = Vec::new();
-    for kp in signer_key_pairs.iter() {
-        let db = testing::storage::new_test_database().await;
-        let ctx = TestContext::builder()
-            .with_storage(db.clone())
-            .with_bitcoin_client(bitcoin.get_client())
-            .with_emily_client(emily_client.clone())
-            .with_mocked_stacks_client()
-            .with_v1_signing()
-            .modify_settings(|settings| {
-                // We have at least one block, this will not prevent another DKG
-                settings.signer.dkg_min_bitcoin_block_height = Some(1u64.into());
-            })
-            .build();
-
-        backfill_bitcoin_blocks(&db, rpc, &chain_tip_info.hash).await;
-
-        let network = network.connect(&ctx);
-
-        signers.push((ctx, db, kp, network));
-    }
-
-    // =========================================================================
-    // Step 2 - Setup the stacks client mocks.
-    // -------------------------------------------------------------------------
-    // - Set up the mocks to that the block observer fetches at least one
-    //   Stacks block. This is necessary because we need the stacks chain
-    //   tip in the transaction coordinator.
-    // - Set up the current-aggregate-key response to be `None`. This means
-    //   that each coordinator will broadcast a rotate keys transaction.
-    // =========================================================================
-    let (broadcast_stacks_tx, rx) = tokio::sync::broadcast::channel(10);
-    let _stacks_tx_stream = BroadcastStream::new(rx);
-
-    for (ctx, db, _, _) in signers.iter_mut() {
-        let broadcast_stacks_tx = broadcast_stacks_tx.clone();
-        let db = db.clone();
-
-        mock_stacks_core(ctx, chain_tip_info.clone(), db, broadcast_stacks_tx).await;
-    }
-
-    // =========================================================================
-    // Step 3 - Start the TxCoordinatorEventLoop, TxSignerEventLoop, and
-    //          RequestDeciderEventLoop, and BlockObserver processes for
-    //          each signer.
-    // -------------------------------------------------------------------------
-    // - We only proceed with the test after all processes have started,
-    //   and we use a counter to notify us when that happens.
-    // =========================================================================
-    let poller = bitcoin.start_chain_tip_poller().await;
-    let timeout = Duration::from_secs(10);
-
-    for (ctx, _, kp, network) in signers.iter() {
-        ctx.state().set_sbtc_contracts_deployed();
-        start_event_loops(ctx, kp, network, &poller, timeout).await;
-    }
-
-    // =========================================================================
-    // Step 4 - Wait for DKG
-    // -------------------------------------------------------------------------
-    // - Once they are all running, generate a bitcoin block to kick off
-    //   the database updating process.
-    // - After they have the same view of the canonical bitcoin blockchain,
-    //   the signers should all participate in DKG.
-    // =========================================================================
-    let chain_tip = faucet.generate_block().into();
-
-    // Now we wait for DKG to successfully complete by waiting for all
-    // coordinator event loops to finish.
-    wait_for_tenure_completed(&signers, chain_tip).await;
-    let (_, db, _, _) = signers.first().unwrap();
-    let original_shares = db.get_latest_encrypted_dkg_shares().await.unwrap().unwrap();
-    let chain_tip_ref = db
-        .get_bitcoin_canonical_chain_tip_ref()
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(chain_tip_ref.block_hash, chain_tip);
-
-    // =========================================================================
-    // Step 5 - Prepare to re-run DKG with the same bitcoin block
-    // -------------------------------------------------------------------------
-    // - The signers will attempt to run DKG a second time and when they do
-    //   they should generate the same aggregate key and secret shares.
-    //   Unless we do something, this will leave the dkg_shares table
-    //   unchanged, since the aggregate key is the primary key. So we
-    //   modify the aggregate key for the current row so that we get a
-    //   second row when DKG is re-run.
-    // =========================================================================
-
-    // We create a tweak public key which is the generator of the secp256k1
-    // elliptic curve. There is nothing special about the chosen tweak
-    // (TWEAKED_PK), we just need to make sure that the adjusted aggregate
-    // key is neither equal to the original aggregate key nor its negation.
-    let tweak_secret_key = secp256k1::SecretKey::from_slice(&secp256k1::constants::ONE).unwrap();
-    let tweak_public_key = tweak_secret_key.public_key(SECP256K1);
-    let adjusted_aggregate_key: PublicKey = original_shares
-        .aggregate_key
-        .combine(&tweak_public_key)
-        .unwrap()
-        .into();
-
-    // Here we adjust the aggregate key of the first DKG run. Note that
-    // changing the aggregate key in this way leads to an error if we need
-    // to load these shares in the FROST or FIRE coordinators. But we do
-    // not have any signing rounds or DKG verification rounds with these
-    // shares so we are fine.
-    for (_, db, _, _) in signers.iter() {
-        let count = db.get_encrypted_dkg_shares_count().await.unwrap();
-        assert_eq!(count, 1);
-
-        let pg_result = sqlx::query(
-            r#"
-            UPDATE sbtc_signer.dkg_shares
-            SET aggregate_key = $1,
-                started_at_bitcoin_block_height = 0
-            WHERE aggregate_key = $2
-            "#,
-        )
-        .bind(adjusted_aggregate_key)
-        .bind(original_shares.aggregate_key)
-        .execute(db.pool())
-        .await
-        .unwrap();
-
-        assert_eq!(pg_result.rows_affected(), 1);
-
-        let new_shares = db.get_latest_encrypted_dkg_shares().await.unwrap().unwrap();
-        assert_ne!(new_shares, original_shares);
-    }
-
-    // =========================================================================
-    // Step 6 - Re-run DKG with the same bitcoin block
-    // -------------------------------------------------------------------------
-    // - The signers will run DKG a second time without changing the
-    //   bitcoin block hash and block height. When they do they should
-    //   generate the same aggregate key and secret shares. Because of Step
-    //   5 the new shares will be saved.
-    // =========================================================================
-
-    // Okay, now let's see what happens if we run DKG a second time
-    // assuming the same bitcoin block hash and height are used as part of
-    // the process. To kick this off, we just trigger each of the
-    // cooridnators.
-    let event = RequestDeciderEvent::NewRequestsHandled(chain_tip_ref);
-    signers
-        .iter()
-        .try_for_each(|(ctx, _, _, _)| ctx.signal(event.clone().into()).map_err(Box::new))
-        .unwrap();
-
-    wait_for_tenure_completed(&signers, chain_tip_ref.block_hash).await;
-
-    // Okay, DKG should have run for a second time. The generated keys
-    // should be identical to the keys generated the first time.
-    for (_, db, keypair, _) in signers.iter() {
-        let count = db.get_encrypted_dkg_shares_count().await.unwrap();
-        assert_eq!(count, 2);
-
-        let new_shares = db.get_latest_encrypted_dkg_shares().await.unwrap().unwrap();
-        let data = &new_shares.encrypted_private_shares;
-        let new_decrypted_secrets = wsts::util::decrypt(&keypair.secret_bytes(), data).unwrap();
-
-        // We have adjusted the aggregate key of our first DKG run, so we
-        // load them up using the adjusted aggregate key.
-        let first_shares = db
-            .get_encrypted_dkg_shares(&adjusted_aggregate_key)
-            .await
-            .unwrap()
-            .unwrap();
-        // The first aggregate key is the adjusted aggregate key minus the
-        // TWEAK_PK. Basically, AK1 = AK2 - TWEAK_PK = AK2 + (-TWEAK_PK).
-        let unadjusted_aggregate_key: PublicKey = first_shares
-            .aggregate_key
-            .combine(&tweak_public_key.negate(SECP256K1))
-            .unwrap()
-            .into();
-
-        // So we should have the same aggregate key, scriptPubKey,
-        // threshold, signing set and so on.
-        assert_eq!(new_shares.aggregate_key, unadjusted_aggregate_key);
-        assert_eq!(new_shares.script_pubkey, first_shares.script_pubkey);
-        assert_eq!(
-            new_shares.signature_share_threshold,
-            first_shares.signature_share_threshold
-        );
-        assert_eq!(
-            new_shares.signer_set_public_keys,
-            first_shares.signer_set_public_keys
-        );
-        assert_eq!(
-            new_shares.started_at_bitcoin_block_hash,
-            first_shares.started_at_bitcoin_block_hash
-        );
-        // We changed `started_at_bitcoin_block_height` on the original one
-        assert_eq!(first_shares.started_at_bitcoin_block_height, (0u64).into());
-        assert_eq!(
-            new_shares.started_at_bitcoin_block_height,
-            original_shares.started_at_bitcoin_block_height
-        );
-
-        // Let's check to see if the private shares are the same. We cannot
-        // just do a direct comparison because the encryption algorithm
-        // takes some randomness and will generate different encrypted
-        // bytes each time, even when given the same plaintext data.
-        let data = &first_shares.encrypted_private_shares;
-        let original_decrypted_secrets =
-            wsts::util::decrypt(&keypair.secret_bytes(), data).unwrap();
-
-        assert_eq!(new_decrypted_secrets, original_decrypted_secrets);
-    }
-
-    // =========================================================================
-    // Step 7 - Re-run DKG with a new bitcoin block
-    // -------------------------------------------------------------------------
-    // - The signers will run DKG a third time. This will generate a new
-    //   aggregate key and new secret shares.
-    // =========================================================================
-
-    // Let's run DKG a third time, where this time we expect new secret
-    // shares to be generated. We need to change the DKG started at height to
-    // allow a new DKG round.
-    let new_shares = db.get_latest_encrypted_dkg_shares().await.unwrap().unwrap();
-    for (_, db, _, _) in signers.iter() {
-        let count = db.get_encrypted_dkg_shares_count().await.unwrap();
-        assert_eq!(count, 2);
-
-        let pg_result = sqlx::query(
-            r#"
-            UPDATE sbtc_signer.dkg_shares
-            SET started_at_bitcoin_block_height = 0
-            WHERE aggregate_key = $1
-            "#,
-        )
-        .bind(new_shares.aggregate_key)
-        .execute(db.pool())
-        .await
-        .unwrap();
-
-        assert_eq!(pg_result.rows_affected(), 1);
-    }
-    let chain_tip = faucet.generate_block().into();
-
-    // Now we wait for all signers to say that their tenure has completed,
-    // which means that no more actions are going to take place for any of
-    // the signers.
-    wait_for_tenure_completed(&signers, chain_tip).await;
-
-    signers
-        .iter()
-        .map(|(_, db, _, _)| testing::storage::wait_for_dkg(db, 3))
-        .join_all()
-        .await;
-
-    for (_, db, keypair, _) in signers.iter() {
-        let count = db.get_encrypted_dkg_shares_count().await.unwrap();
-        assert_eq!(count, 3);
-
-        let new_shares = db.get_latest_encrypted_dkg_shares().await.unwrap().unwrap();
-        let new_decrypted_secrets = wsts::util::decrypt(
-            &keypair.secret_bytes(),
-            &new_shares.encrypted_private_shares,
-        )
-        .unwrap();
-
-        let first_shares = db
-            .get_encrypted_dkg_shares(&adjusted_aggregate_key)
-            .await
-            .unwrap()
-            .unwrap();
-        let unadjusted_aggregate_key: PublicKey = first_shares
-            .aggregate_key
-            .combine(&tweak_public_key.negate(SECP256K1))
-            .unwrap()
-            .into();
-        let second_shares = db
-            .get_encrypted_dkg_shares(unadjusted_aggregate_key)
-            .await
-            .unwrap()
-            .unwrap();
-
-        // We should have a new aggregate key, so new scriptPubKey.
-        assert_ne!(new_shares.aggregate_key, adjusted_aggregate_key);
-        assert_ne!(new_shares.aggregate_key, unadjusted_aggregate_key);
-        assert_ne!(new_shares.script_pubkey, first_shares.script_pubkey);
-        assert_ne!(new_shares.script_pubkey, second_shares.script_pubkey);
-        // Yes, these are different now too.
-        assert_ne!(
-            new_shares.started_at_bitcoin_block_hash,
-            first_shares.started_at_bitcoin_block_hash
-        );
-        assert_ne!(
-            new_shares.started_at_bitcoin_block_height,
-            first_shares.started_at_bitcoin_block_height
-        );
-        // We didn't change the threshold or the signer set so these should
-        // remain the same.
-        assert_eq!(
-            new_shares.signature_share_threshold,
-            first_shares.signature_share_threshold
-        );
-        assert_eq!(
-            new_shares.signer_set_public_keys,
-            first_shares.signer_set_public_keys
-        );
-
-        // We should have different private shares from the previous two
-        // times.
-        let data = &first_shares.encrypted_private_shares;
-        let first_decrypted_secrets = wsts::util::decrypt(&keypair.secret_bytes(), data).unwrap();
-
-        assert_ne!(new_decrypted_secrets, first_decrypted_secrets);
     }
 
     for (_, db, _, _) in signers {
@@ -2826,291 +1736,6 @@ async fn sign_bitcoin_transaction_multiple_locking_keys() {
     clean_emily_setup(emily_tables).await;
 }
 
-/// Test that three dkg_id and sign_id are set correctly during DKG and
-/// signing rounds.
-///
-/// The test setup is as follows:
-/// 1. There are three "signers" contexts. Each context points to its own
-///    real postgres database, and they have their own private key. Each
-///    database is populated with the same data.
-/// 2. Each context is given to a block observer, a tx signer, and a tx
-///    coordinator, where these event loops are spawned as separate tasks.
-/// 3. The signers communicate with our in-memory network struct.
-/// 4. A real Emily server is running in the background.
-/// 5. A real bitcoin-core node is running in the background.
-/// 6. Stacks-core is mocked.
-///
-/// After the setup, the signers observe a bitcoin block and update their
-/// databases. The coordinator then constructs a bitcoin transaction and
-/// gets it signed. After it is signed the coordinator broadcasts it to
-/// bitcoin-core.
-///
-/// To start the test environment do:
-/// ```bash
-/// make integration-env-up-ci
-/// ```
-///
-/// then, once everything is up and running, run the test.
-#[tokio::test]
-async fn wsts_ids_set_during_dkg_and_signing_rounds() {
-    let (_, signer_key_pairs): (_, [Keypair; 3]) = testing::wallet::regtest_bootstrap_wallet();
-
-    let stack = TestContainersBuilder::start_bitcoin().await;
-    let bitcoin = stack.bitcoin().await;
-    let rpc = bitcoin.rpc();
-    let faucet = &bitcoin.get_faucet();
-
-    let (emily_client, emily_tables) = new_emily_setup().await;
-
-    let network = WanNetwork::default();
-
-    // Ensure we can estimate fees
-    faucet.generate_fee_data();
-
-    let chain_tip_info = get_canonical_chain_tip(rpc);
-
-    // =========================================================================
-    // Step 1 - Create a database, an associated context, and a Keypair for
-    //          each of the signers in the signing set.
-    // -------------------------------------------------------------------------
-    // - We load the database with a bitcoin blocks going back to some
-    //   genesis block.
-    // =========================================================================
-    let mut signers = Vec::new();
-    for kp in signer_key_pairs.iter() {
-        let db = testing::storage::new_test_database().await;
-        let ctx = TestContext::builder()
-            .with_storage(db.clone())
-            .with_bitcoin_client(bitcoin.get_client())
-            .with_emily_client(emily_client.clone())
-            .with_mocked_stacks_client()
-            .with_v1_signing()
-            .modify_settings(|settings| {
-                settings.signer.bitcoin_processing_delay = Duration::from_millis(200);
-            })
-            .build();
-
-        backfill_bitcoin_blocks(&db, rpc, &chain_tip_info.hash).await;
-
-        let network = network.connect(&ctx);
-
-        signers.push((ctx, db, kp, network));
-    }
-
-    // =========================================================================
-    // Step 2 - Setup the stacks client mocks.
-    // -------------------------------------------------------------------------
-    // - Set up the mocks to that the block observer fetches at least one
-    //   Stacks block. This is necessary because we need the stacks chain
-    //   tip in the transaction coordinator.
-    // - Set up the current-aggregate-key response to be `None`. This means
-    //   that each coordinator will broadcast a rotate keys transaction.
-    // =========================================================================
-    let (broadcast_stacks_tx, _rx) = tokio::sync::broadcast::channel(10);
-
-    for (ctx, db, _, _) in signers.iter_mut() {
-        let broadcast_stacks_tx = broadcast_stacks_tx.clone();
-        let db = db.clone();
-
-        mock_stacks_core(ctx, chain_tip_info.clone(), db, broadcast_stacks_tx).await;
-    }
-
-    // =========================================================================
-    // Step 3 - Start the TxCoordinatorEventLoop, TxSignerEventLoop and
-    //          BlockObserver processes for each signer.
-    // -------------------------------------------------------------------------
-    // - We only proceed with the test after all processes have started.
-    // =========================================================================
-    let poller = bitcoin.start_chain_tip_poller().await;
-    let timeout = Duration::from_secs(10);
-
-    for (ctx, _, kp, network) in signers.iter() {
-        ctx.state().set_sbtc_contracts_deployed();
-        start_event_loops(ctx, kp, network, &poller, timeout).await;
-    }
-
-    // =========================================================================
-    // Step 4 - Wait for DKG
-    // -------------------------------------------------------------------------
-    // - Once they are all running, generate a bitcoin block to kick off
-    //   the database updating process.
-    // - After they have the same view of the canonical bitcoin blockchain,
-    //   the signers should all participate in DKG.
-    // =========================================================================
-    let (ctx, db, _, _) = signers.first().unwrap();
-    let stream = BroadcastStream::new(ctx.get_signal_receiver());
-
-    let block_hash = faucet.generate_block().into();
-    wait_for_tenure_completed(&signers, block_hash).await;
-
-    let wsts_message_filter = |msg| {
-        let Ok(SignerSignal::Event(SignerEvent::P2P(P2PEvent::MessageReceived(msg)))) = msg else {
-            return std::future::ready(None);
-        };
-
-        let Payload::WstsMessage(wsts_msg) = msg.inner.payload else {
-            return std::future::ready(None);
-        };
-
-        std::future::ready(Some(wsts_msg))
-    };
-
-    let wsts_messages = stream
-        .take_until(tokio::time::sleep(Duration::from_secs(1)))
-        .filter_map(wsts_message_filter)
-        .collect::<Vec<_>>()
-        .await;
-
-    assert!(!wsts_messages.is_empty());
-
-    let header = rpc.get_block_header_info(&block_hash).unwrap();
-
-    // Let's make sure the DKG ID matched what we expected it to be, which
-    // is the block height of the most recent bitcoin block. We do not
-    // check the sign ID here because these messages should pertain to DKG.
-    // Right now we use the FROST coordinator for the signing round of DKG
-    // and we do not set the sign ID for the FROST coordinator.
-    wsts_messages.iter().for_each(|msg| {
-        let dkg_id = match &msg.inner {
-            wsts::net::Message::DkgBegin(msg) => msg.dkg_id,
-            wsts::net::Message::DkgEndBegin(msg) => msg.dkg_id,
-            wsts::net::Message::DkgEnd(msg) => msg.dkg_id,
-            wsts::net::Message::DkgPrivateBegin(msg) => msg.dkg_id,
-            wsts::net::Message::DkgPrivateShares(msg) => msg.dkg_id,
-            wsts::net::Message::DkgPublicShares(msg) => msg.dkg_id,
-            wsts::net::Message::NonceRequest(msg) => msg.dkg_id,
-            wsts::net::Message::NonceResponse(msg) => msg.dkg_id,
-            wsts::net::Message::SignatureShareRequest(msg) => msg.dkg_id,
-            wsts::net::Message::SignatureShareResponse(msg) => msg.dkg_id,
-        };
-
-        assert_eq!(dkg_id, header.height as u64);
-    });
-
-    let shares = db.get_latest_encrypted_dkg_shares().await.unwrap().unwrap();
-
-    // =========================================================================
-    // Step 5 - Prepare for deposits
-    // -------------------------------------------------------------------------
-    // - Before the signers can process anything, they need a UTXO to call
-    //   their own. For that we make a donation, and confirm it. The
-    //   signers should pick it up.
-    // - Give a "depositor" some UTXOs so that they can make a deposit for
-    //   sBTC.
-    // =========================================================================
-    let script_pub_key = shares.aggregate_key.signers_script_pubkey();
-    let network = bitcoin::Network::Regtest;
-    let address = Address::from_script(&script_pub_key, network).unwrap();
-
-    faucet.send_to(100_000, &address);
-
-    let depositor = Recipient::new(AddressType::P2tr);
-
-    // Start off with some initial UTXOs to work with.
-
-    faucet.send_to(50_000_000, &depositor.address);
-    let chain_tip = faucet.generate_block().into();
-    wait_for_tenure_completed(&signers, chain_tip).await;
-
-    // =========================================================================
-    // Step 6 - Make a proper deposit
-    // -------------------------------------------------------------------------
-    // - Use the UTXOs confirmed in step (5) to construct a proper deposit
-    //   request transaction. Submit it and inform Emily about it.
-    // =========================================================================
-    // Now lets make a deposit transaction and submit it
-    let utxo = depositor.get_utxos(rpc, None).pop().unwrap();
-
-    let amount = 2_500_000;
-    let signers_public_key = shares.aggregate_key.into();
-    let max_fee = amount / 2;
-    let (deposit_tx, deposit_request, deposit_info) =
-        make_deposit_request(&depositor, amount, utxo, max_fee, signers_public_key);
-    rpc.send_raw_transaction(&deposit_tx).unwrap();
-
-    assert_eq!(deposit_tx.compute_txid(), deposit_request.outpoint.txid);
-
-    let body = build_emily_request(&deposit_info, &deposit_tx);
-    let _ = deposit_api::create_deposit(emily_client.config(), body)
-        .await
-        .unwrap();
-
-    // =========================================================================
-    // Step 7 - Confirm the deposit and wait for the signers to do their
-    //          job.
-    // -------------------------------------------------------------------------
-    // - Confirm the deposit request. This will trigger the block observer
-    //   to reach out to Emily about deposits. It will have one so the
-    //   signers should do basic validations and store the deposit request.
-    // - Each TxSigner process should vote on the deposit request and
-    //   submit the votes to each other.
-    // - The coordinator should submit a sweep transaction. We check the
-    //   mempool for its existence.
-    // =========================================================================
-    let stream = BroadcastStream::new(ctx.get_signal_receiver());
-    let block_hash: BitcoinBlockHash = faucet.generate_block().into();
-    wait_for_tenure_completed(&signers, block_hash).await;
-
-    let txids = ctx.bitcoin_client.inner_client().get_raw_mempool().unwrap();
-    assert_eq!(txids.len(), 1);
-
-    // =========================================================================
-    // Step 8 - Check that the WSTS messages have the expected dkg_id and
-    //          sign_id
-    // =========================================================================
-    let wsts_messages = stream
-        .take_until(tokio::time::sleep(Duration::from_secs(1)))
-        .filter_map(wsts_message_filter)
-        .collect::<Vec<_>>()
-        .await;
-
-    assert!(!wsts_messages.is_empty());
-
-    let chain_tip_header = rpc.get_block_header_info(&block_hash).unwrap();
-
-    // Let's check that all of the sign IDs for these signing rounds are the
-    // expected value.
-    for msg in wsts_messages.iter() {
-        let dkg_id = match &msg.inner {
-            wsts::net::Message::DkgBegin(msg) => msg.dkg_id,
-            wsts::net::Message::DkgEndBegin(msg) => msg.dkg_id,
-            wsts::net::Message::DkgEnd(msg) => msg.dkg_id,
-            wsts::net::Message::DkgPrivateBegin(msg) => msg.dkg_id,
-            wsts::net::Message::DkgPrivateShares(msg) => msg.dkg_id,
-            wsts::net::Message::DkgPublicShares(msg) => msg.dkg_id,
-            wsts::net::Message::NonceRequest(msg) => msg.dkg_id,
-            wsts::net::Message::NonceResponse(msg) => msg.dkg_id,
-            wsts::net::Message::SignatureShareRequest(msg) => msg.dkg_id,
-            wsts::net::Message::SignatureShareResponse(msg) => msg.dkg_id,
-        };
-
-        // The DKG ID set here should be the height associated with the
-        // original block when DKG was run.
-        assert_eq!(dkg_id, header.height as u64);
-        more_asserts::assert_lt!(dkg_id, chain_tip_header.height as u64);
-
-        // The signature share response does not contain the message that
-        // was signed, so we skip it in the match below.
-        let (sign_id, message) = match &msg.inner {
-            wsts::net::Message::NonceRequest(msg) => (msg.sign_id, msg.message.clone()),
-            wsts::net::Message::NonceResponse(msg) => (msg.sign_id, msg.message.clone()),
-            wsts::net::Message::SignatureShareRequest(msg) => (msg.sign_id, msg.message.clone()),
-            _ => continue,
-        };
-
-        let expected_sign_id = construct_signing_round_id(&message, &block_hash);
-        // When the WSTS coordinator state machine starts a new signing
-        // round, it automatically increments the sign ID by 1. So we
-        // adjust our expectations here.
-        assert_eq!(sign_id - 1, expected_sign_id);
-    }
-
-    for (_, db, _, _) in signers {
-        testing::storage::drop_db(db).await;
-    }
-    clean_emily_setup(emily_tables).await;
-}
-
 /// Test that coordinator stops their duties after submitting a rotate-keys
 /// contract call.
 ///
@@ -3763,7 +2388,6 @@ async fn test_get_btc_state_with_no_available_sweep_transactions() {
         context_window: 5,
         signing_round_max_duration: std::time::Duration::from_secs(5),
         bitcoin_presign_request_max_duration: Duration::from_secs(5),
-        dkg_max_duration: std::time::Duration::from_secs(5),
         is_epoch3: true,
     };
 
@@ -3916,7 +2540,6 @@ mod serial {
             context_window: 5,
             signing_round_max_duration: std::time::Duration::from_secs(5),
             bitcoin_presign_request_max_duration: Duration::from_secs(5),
-            dkg_max_duration: std::time::Duration::from_secs(5),
             is_epoch3: true,
         };
 
@@ -5071,7 +3694,6 @@ async fn process_rejected_withdrawal(is_completed: bool, is_in_mempool: bool) {
         context_window,
         signing_round_max_duration: Duration::from_secs(5),
         bitcoin_presign_request_max_duration: Duration::from_secs(5),
-        dkg_max_duration: Duration::from_secs(5),
         is_epoch3: true,
     };
     let tx_coordinator_handle = tokio::spawn(async move { tx_coordinator.run().await });
@@ -5275,7 +3897,6 @@ async fn coordinator_skip_onchain_completed_deposits(
         private_key: signers.private_key(),
         signing_round_max_duration,
         bitcoin_presign_request_max_duration: Duration::from_secs(1),
-        dkg_max_duration: Duration::from_secs(1),
         is_epoch3: true,
     };
     tokio::spawn(async move {
@@ -5632,132 +4253,6 @@ mod get_eligible_pending_withdrawal_requests {
 
         testing::storage::drop_db(db).await;
     }
-}
-
-// This test checks that the coordinator attempts to fulfill its
-// other duties if DKG encounters an error but there's an existing
-// aggregate key to fallback on.
-#[test_log::test(tokio::test)]
-async fn should_handle_dkg_coordination_failure() {
-    let db = testing::storage::new_test_database().await;
-
-    let mut rng = get_rng();
-    let context = TestContext::builder()
-        .with_storage(db.clone())
-        .with_mocked_clients()
-        .with_v1_signing()
-        .modify_settings(|settings| {
-            // We make the bootstrap signing set only contain the current
-            // signer so that the current signer is always the coordinator.
-            settings.signer.bootstrap_signing_set =
-                std::iter::once(settings.signer.public_key()).collect();
-            settings.signer.bootstrap_signatures_required = 1;
-            // DKG only runs before v2 activation, and the chain tip below
-            // has a random height.
-            settings.signer.v2_signing_block_height = Some(u64::MAX.into());
-        })
-        .build();
-
-    let storage = context.get_storage_mut();
-
-    // Create a bitcoin block to serve as chain tip
-    let bitcoin_block: model::BitcoinBlock = Faker.fake_with_rng(&mut rng);
-    storage.write_bitcoin_block(&bitcoin_block).await.unwrap();
-
-    // Get chain tip reference
-    let chain_tip = storage
-        .get_bitcoin_canonical_chain_tip_ref()
-        .await
-        .unwrap()
-        .unwrap();
-
-    // Update the context state with the chain tip
-    context.state().set_bitcoin_chain_tip(chain_tip);
-
-    // Mock the stacks client to handle contract source checks
-    context
-        .with_stacks_client(|client| {
-            client.expect_get_contract_source().returning(|_, _| {
-                Box::pin(async {
-                    Ok(ContractSrcResponse {
-                        source: String::new(),
-                        publish_height: 1,
-                        marf_proof: None,
-                    })
-                })
-            });
-
-            client.expect_get_account().returning(|_| {
-                let response = Ok(AccountInfo {
-                    balance: 0,
-                    locked: 0,
-                    unlock_height: 0u64.into(),
-                    // this is the only part used to create the Stacks transaction.
-                    nonce: 12,
-                });
-                Box::pin(std::future::ready(response))
-            });
-        })
-        .await;
-
-    // Verify DKG should run
-    assert!(
-        transaction_coordinator::should_run_dkg(&context, &chain_tip)
-            .await
-            .unwrap(),
-        "DKG should be triggered since no shares exist yet"
-    );
-
-    // We need to set the registry signer set info to something since we
-    // use it on DKG failure
-    let signer_set_info = SignerSetInfo {
-        aggregate_key: context.config().signer.public_key().into(),
-        signer_set: std::iter::once(context.config().signer.public_key()).collect(),
-        signatures_required: 1,
-    };
-
-    context
-        .state()
-        .update_registry_signer_set_info(signer_set_info);
-
-    // Create coordinator with test parameters using SignerNetwork::single
-    let network = SignerNetwork::single(&context);
-    let mut coordinator = TxCoordinatorEventLoop {
-        context: context.clone(),
-        network: network.spawn(),
-        private_key: context.config().signer.private_key,
-        context_window: 5,
-        signing_round_max_duration: std::time::Duration::from_secs(5),
-        bitcoin_presign_request_max_duration: std::time::Duration::from_secs(5),
-        // short be short enough to broadcast, yet fail
-        dkg_max_duration: Duration::from_millis(10),
-        is_epoch3: true,
-    };
-
-    // Coordinator should be the current signer, since the bootstrap
-    // signing set has only the current signer in it.
-    assert!(coordinator.is_coordinator(&chain_tip.block_hash));
-
-    // We're verifying that the coordinator is currently processing
-    // requests correctly. Since we previously checked that
-    // 'should_run_dkg' will trigger and we set the
-    // 'dkg_max_duration' to 10 milliseconds we expect that DKG will run
-    // and fail.
-    coordinator
-        .process_new_blocks(chain_tip)
-        .await
-        .expect("process_new_blocks should complete successfully even with DKG failure");
-
-    // Here we check that DKG ran & correctly failed by fetching
-    // the latest DKG shares from storage. We test it failed
-    // by asserting that the latest row is_none()
-    let dkg_shares = storage.get_latest_encrypted_dkg_shares().await.unwrap();
-    assert!(
-        dkg_shares.is_none(),
-        "DKG shares should not exist since DKG failed to complete"
-    );
-
-    testing::storage::drop_db(db).await;
 }
 
 /// Similar to `create_signers_keys` in `wallet.rs`, but returning also the keypairs
@@ -6473,7 +4968,6 @@ async fn construct_and_sign_bitcoin_sbtc_transactions_fee_logic(
         context_window: 100,
         signing_round_max_duration: Duration::from_millis(100),
         bitcoin_presign_request_max_duration: Duration::from_millis(100),
-        dkg_max_duration: Duration::from_secs(10),
         is_epoch3: true,
     };
 
@@ -6647,7 +5141,6 @@ async fn pending_requests_use_the_signer_utxo_key_set(
         context_window: 100,
         signing_round_max_duration: Duration::from_millis(100),
         bitcoin_presign_request_max_duration: Duration::from_millis(100),
-        dkg_max_duration: Duration::from_secs(10),
         is_epoch3: true,
     };
 
@@ -6778,7 +5271,6 @@ async fn pending_requests_skip_deposits_to_long_contract_names() {
         context_window: 100,
         signing_round_max_duration: Duration::from_millis(100),
         bitcoin_presign_request_max_duration: Duration::from_millis(100),
-        dkg_max_duration: Duration::from_secs(10),
         is_epoch3: true,
     };
 

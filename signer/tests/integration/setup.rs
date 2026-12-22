@@ -1140,7 +1140,7 @@ impl TestSweepSetup2 {
     }
 
     /// Store a rotate keys transaction in the database. The details will
-    /// match the row inserted by the store_dkg_shares function.
+    /// match the key set of the current signers.
     pub async fn store_rotate_keys_event(&self, db: &PgStore) {
         let address = self.signers.address(self.signatures_required);
 

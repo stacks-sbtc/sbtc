@@ -21,7 +21,6 @@ sbtc = { workspace = true, features = ["webhooks"] }
 # External crates
 axum.workspace = true
 bitcoin.workspace = true
-bitcoinconsensus.workspace = true
 bitcoincore-rpc.workspace = true
 bitcoincore-rpc-json.workspace = true
 jsonrpc.workspace = true
@@ -83,6 +82,7 @@ signer = { path = ".", features = ["testing"] }
 
 # External crates
 assert_matches.workspace = true
+bitcoinconsensus.workspace = true
 bitcoincore-rpc.workspace = true
 mockito.workspace = true
 more-asserts.workspace = true

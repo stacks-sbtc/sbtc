@@ -53,7 +53,7 @@ fn setup_logging_pretty(directives: &str) {
 }
 
 /// Logs to standard logging stream information about Bitcoin and Stacks
-/// node versions, chaintips, dkg rounds, etc.
+/// node versions, chaintips, etc.
 async fn log_blockchain_nodes_info<C: Context>(ctx: &C) {
     let info = build_info(ctx).await;
     let json = serde_json::to_string(&info).unwrap_or_else(|_| format!("{info:?}"));
@@ -61,8 +61,7 @@ async fn log_blockchain_nodes_info<C: Context>(ctx: &C) {
 }
 
 /// Simple struct for time to time writing logs
-/// about Stacks and Bitcoin nodes state, info about DKG,
-/// signer config, etc.
+/// about Stacks and Bitcoin nodes state, signer config, etc.
 pub struct SignerInfoLogger<C> {
     /// Signer context.
     context: C,
@@ -79,7 +78,7 @@ where
         Self { context, interval }
     }
     /// Runs SignerInfoLogger which will log info about stacks & bitcoin nodes,
-    /// last dkg, signer config, etc, each [`interval`].
+    /// signer config, etc, each [`interval`].
     pub async fn run(self) {
         let mut term = self.context.get_termination_handle();
         log_blockchain_nodes_info(&self.context).await;

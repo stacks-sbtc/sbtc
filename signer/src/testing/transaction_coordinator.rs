@@ -204,7 +204,6 @@ where
             context_window: self.context_window,
             signing_round_max_duration: Duration::from_millis(500),
             bitcoin_presign_request_max_duration: Duration::from_millis(500),
-            dkg_max_duration: Duration::from_millis(500),
             is_epoch3: true,
         };
 
@@ -392,7 +391,6 @@ where
             context_window: self.context_window,
             signing_round_max_duration: Duration::from_millis(500),
             bitcoin_presign_request_max_duration: Duration::from_millis(500),
-            dkg_max_duration: Duration::from_millis(500),
             is_epoch3: true,
         };
         let (sign_request, multi_tx) = coordinator
@@ -488,7 +486,6 @@ where
             context_window: self.context_window,
             signing_round_max_duration: Duration::from_millis(500),
             bitcoin_presign_request_max_duration: Duration::from_millis(500),
-            dkg_max_duration: Duration::from_millis(500),
             is_epoch3: true,
         };
 
