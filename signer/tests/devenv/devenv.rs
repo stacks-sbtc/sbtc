@@ -18,10 +18,8 @@ use bitcoin::Transaction;
 use bitcoin::TxIn;
 use bitcoin::TxOut;
 use bitcoin::Witness;
-use bitcoin::XOnlyPublicKey;
 use bitcoin::absolute::LockTime;
 use bitcoin::transaction::Version;
-use bitvec::array::BitArray;
 use clarity::vm::Value;
 use clarity::vm::types::PrincipalData;
 use fake::Fake as _;
@@ -29,19 +27,17 @@ use more_asserts::assert_ge;
 use reqwest::Client;
 use sbtc::deposits::CreateDepositRequest;
 use sbtc::deposits::DepositInfo;
-use sbtc::deposits::DepositScriptInputs;
+use sbtc::deposits::DepositScriptInputsV2;
 use sbtc::deposits::ReclaimScriptInputs;
 use sbtc::testing::regtest::AsUtxo;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::to_value;
 use signer::bitcoin::poller::BitcoinChainTipPoller;
-use signer::bitcoin::utxo::DepositRequest;
-use signer::bitcoin::utxo::InputSigners;
+use signer::bitcoin::utxo::BitcoinSignerSet;
 use signer::error::Error;
 use signer::stacks::api::ClarityName;
 use signer::stacks::contracts::SmartContract;
-use signer::storage::model::TaprootScriptHash;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -51,13 +47,11 @@ use bitcoin::Address;
 use bitcoin::AddressType;
 use bitcoin::Amount;
 use bitcoin::ScriptBuf;
-use bitcoin::consensus::encode::serialize_hex;
 use bitcoincore_rpc::RpcApi as _;
 use bitcoincore_rpc_json::Utxo;
 use clarity::types::Address as _;
 use clarity::types::chainstate::StacksAddress;
 use emily_client::apis::deposit_api;
-use emily_client::models::CreateDepositRequestBody;
 use rand::rngs::OsRng;
 use sbtc::testing::regtest;
 use sbtc::testing::regtest::Recipient;
@@ -69,12 +63,12 @@ use signer::context::Context as _;
 use signer::context::SignerEvent;
 use signer::context::SignerSignal;
 use signer::emily_client::EmilyClient;
-use signer::keys::SignerScriptPubKey as _;
 use signer::stacks::api::StacksClient;
 use signer::stacks::api::StacksInteract as _;
 use signer::storage::DbRead as _;
 use signer::storage::model::StacksPrincipal;
 use signer::testing;
+use signer::testing::btc::build_emily_request;
 use signer::testing::context::TestContext;
 use signer::testing::context::*;
 use signer::testing::storage::DbReadTestExt as _;
@@ -185,33 +179,35 @@ async fn process_blocks_simple_fork() {
     testing::storage::drop_db(db).await;
 }
 
-/// Same as `make_deposit_request`, but with a recipient (and no dust change)
+/// Construct a signed deposit transaction that is locked by the given key
+/// set and does not have a dust change output.
 fn make_deposit_request<U>(
     depositor: &Recipient,
     amount: u64,
     utxo: U,
     max_fee: u64,
-    signers_public_key: XOnlyPublicKey,
+    key_set: &sbtc::SignerKeySet,
     recipient_address: PrincipalData,
-) -> (Transaction, DepositRequest, DepositInfo)
+) -> (Transaction, DepositInfo)
 where
     U: AsUtxo,
 {
     let fee = regtest::BITCOIN_CORE_FALLBACK_FEE.to_sat();
-    let deposit_inputs = DepositScriptInputs {
-        signers_public_key,
+    let deposit_inputs = DepositScriptInputsV2::new(
+        key_set.public_keys().clone(),
+        key_set.signatures_required(),
+        recipient_address.clone(),
         max_fee,
-        recipient: recipient_address,
-    };
+    )
+    .unwrap();
     let reclaim_inputs = ReclaimScriptInputs::try_new(50, ScriptBuf::new()).unwrap();
 
     let deposit_script = deposit_inputs.deposit_script();
     let reclaim_script = reclaim_inputs.reclaim_script();
-    let reclaim_script_hash = TaprootScriptHash::from(&reclaim_script);
 
     let mut tx_outs = vec![TxOut {
         value: Amount::from_sat(amount),
-        script_pubkey: sbtc::deposits::to_script_pubkey(
+        script_pubkey: sbtc::deposits::to_v2_script_pubkey(
             deposit_script.clone(),
             reclaim_script.clone(),
         ),
@@ -242,26 +238,13 @@ where
         outpoint: OutPoint::new(deposit_tx.compute_txid(), 0),
         deposit_script,
         reclaim_script,
-        recipient: None,
-        max_fee: None,
+        recipient: Some(recipient_address.clone()),
+        max_fee: Some(max_fee),
     };
 
     let dep = create_req.validate_tx(&deposit_tx, false).unwrap();
 
-    let req = DepositRequest {
-        outpoint: dep.outpoint,
-        max_fee: dep.max_fee,
-        signer_bitmap: BitArray::ZERO,
-        input_signers: InputSigners::unconstrained(),
-        amount: dep.amount,
-        deposit_script: dep.deposit_script.clone(),
-        reclaim_script_hash,
-        signers_public_key: signer::bitcoin::utxo::DepositSigningKey::V1(match &dep.signing_info {
-            sbtc::deposits::DepositSigningInfo::V1 { public_key } => *public_key,
-            sbtc::deposits::DepositSigningInfo::V2 { .. } => unreachable!("v1 test deposit"),
-        }),
-    };
-    (deposit_tx, req, dep)
+    (deposit_tx, dep)
 }
 
 async fn create_nop_transaction<U>(sender: &Recipient, utxo: U, fee: Amount) -> Transaction
@@ -369,18 +352,14 @@ async fn orphaned_deposit() {
 
     // Ensure there's a signers UTXO
     let deployer = StacksAddress::from_string(DEVENV_DEPLOYER).unwrap();
-    let aggregate_key = stacks
-        .get_current_signers_aggregate_key(&deployer)
+    let signer_set_info = stacks
+        .get_current_signer_set_info(&deployer)
         .await
         .unwrap()
-        .expect("no signers aggregate key")
-        .v1_public_key()
-        .expect("test requires a v1 signer key");
-    let signers_address = Address::from_script(
-        &aggregate_key.signers_script_pubkey(),
-        bitcoin::Network::Regtest,
-    )
-    .unwrap();
+        .expect("no signer set in the registry");
+    let key_set = BitcoinSignerSet::new(signer_set_info).unwrap().key_set;
+    let signers_address =
+        Address::from_script(&key_set.script_pubkey(), bitcoin::Network::Regtest).unwrap();
     faucet.send_to(1000, &signers_address);
     faucet.generate_block();
 
@@ -405,25 +384,17 @@ async fn orphaned_deposit() {
         height: 0,
     };
     let max_fee = deposit_amount / 2;
-    let (deposit_tx, deposit_request, deposit_info) = make_deposit_request(
+    let (deposit_tx, deposit_info) = make_deposit_request(
         &depositor,
         deposit_amount,
         depositor_utxo.clone(),
         max_fee,
-        aggregate_key.into(),
+        &key_set,
         recipient.clone().into(),
     );
     rpc.send_raw_transaction(&deposit_tx).unwrap();
 
-    let emily_request = CreateDepositRequestBody {
-        bitcoin_tx_output_index: deposit_request.outpoint.vout,
-        bitcoin_txid: deposit_request.outpoint.txid.to_string(),
-        deposit_script: deposit_request.deposit_script.to_hex_string(),
-        reclaim_script: deposit_info.reclaim_script.to_hex_string(),
-        transaction_hex: serialize_hex(&deposit_tx),
-        recipient: None,
-        max_fee: None,
-    };
+    let emily_request = build_emily_request(&deposit_info, &deposit_tx);
 
     deposit_api::create_deposit(emily_client.config(), emily_request.clone())
         .await

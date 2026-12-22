@@ -1,7 +1,5 @@
 #![doc = include_str!("../README.md")]
 
-use std::num::NonZeroUsize;
-
 pub mod api;
 pub mod bitcoin;
 pub mod block_observer;
@@ -119,14 +117,6 @@ const _: () = assert!(
     "validating fewer deposits than a package sweeps would throttle sweeps"
 );
 
-/// The maximum number of v1 Bitcoin signing rounds retained in the replay
-/// cache. This holds two full Bitcoin blocks, each containing at most 50
-/// deposit inputs and 25 signer inputs: 2 * (50 + 25) = 150 sighashes.
-pub const BITCOIN_SIGN_REQUEST_LRU_SIZE: NonZeroUsize = NonZeroUsize::new(
-    2 * (MAX_DEPOSITS_PER_BITCOIN_PACKAGE + MAX_MEMPOOL_PACKAGE_TX_COUNT as usize),
-)
-.expect("the Bitcoin signing request cache size is non-zero");
-
 /// The number of most recent Bitcoin blocks, including the chain tip, in
 /// which a signer's readiness message counts.
 pub const ROTATION_READINESS_WINDOW: u64 = 6;
@@ -205,15 +195,6 @@ pub const MAX_MEMPOOL_PACKAGE_SIZE: u64 = 101000;
 
 /// This is the maximum size of a bitcoin block in virtual bytes.
 pub const MAX_BITCOIN_BLOCK_VSIZE: u64 = 1_000_000;
-
-/// This is an upper bound on the number of signer state machines needed to
-/// sign every input authorized by one Bitcoin pre-sign request. Each
-/// transaction has one signer input, so a package can authorize at most 50
-/// deposit inputs and 25 signer inputs. We round up to the next power of
-/// two.
-pub const MAX_SIGNER_STATE_MACHINES: u64 = (MAX_DEPOSITS_PER_BITCOIN_PACKAGE as u64)
-    .saturating_add(MAX_MEMPOOL_PACKAGE_TX_COUNT)
-    .next_power_of_two();
 
 /// This is the vsize of a signed key-spend taproot input on bitcoin, which
 /// should be the smallest vsize that a signed taproot input could have on

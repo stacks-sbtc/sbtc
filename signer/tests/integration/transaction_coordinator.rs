@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::collections::HashSet;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
@@ -61,11 +60,9 @@ use signer::bitcoin::rpc::BitcoinCoreClient;
 use signer::bitcoin::utxo::BitcoinInputsOutputs as _;
 use signer::bitcoin::utxo::BitcoinSignerSet;
 use signer::bitcoin::utxo::DepositRequest;
-use signer::bitcoin::utxo::DepositSigningKey;
 use signer::bitcoin::utxo::Fees;
 use signer::bitcoin::utxo::InputSigners;
 use signer::bitcoin::utxo::RequestRef;
-use signer::bitcoin::utxo::SignerUtxoKeySet;
 use signer::bitcoin::utxo::TxDeconstructor as _;
 use signer::bitcoin::validation::WithdrawalValidationResult;
 use signer::block_observer;
@@ -89,7 +86,6 @@ use signer::testing::get_rng;
 
 use signer::testing::FuturesIterExt as _;
 use signer::transaction_coordinator::given_key_is_coordinator;
-use signer::transaction_signer::BITCOIN_SIGN_REQUEST_LRU_SIZE;
 use signer::transaction_signer::STACKS_SIGN_REQUEST_LRU_SIZE;
 use signer::util::FutureExt as _;
 use signer::util::Sleep;
@@ -399,11 +395,9 @@ pub async fn start_event_loops<C>(
         network: network.spawn(),
         context: ctx.clone(),
         context_window: 10000,
-        wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
         signer_private_key,
         last_presign_block: None,
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-        bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
     let counter = start_count.clone();
     tokio::spawn(async move {
@@ -2394,7 +2388,7 @@ async fn test_get_btc_state_with_no_available_sweep_transactions() {
     db.write_signer_key_set(&key_set.clone().into())
         .await
         .unwrap();
-    let output_key_set = SignerUtxoKeySet::V2(key_set.clone());
+    let output_key_set = key_set.clone();
 
     // We create a single Bitcoin block which will be the chain tip and hold
     // our signer UTXO.
@@ -2546,7 +2540,7 @@ mod serial {
         db.write_signer_key_set(&key_set.clone().into())
             .await
             .unwrap();
-        let output_key_set = SignerUtxoKeySet::V2(key_set.clone());
+        let output_key_set = key_set.clone();
 
         let (rpc, faucet) = regtest::initialize_blockchain();
         let addr = Recipient::new(AddressType::P2wpkh);
@@ -2726,8 +2720,6 @@ fn create_test_setup(
         }],
         withdrawal_sender: PrincipalData::from(StacksAddress::burn_address(false)),
         client: bitcoin_client.clone(),
-        signer_utxo_version: model::KeySetVersion::V2,
-        signer_output_version: model::KeySetVersion::V2,
         op_return_version: OpReturnVersion::V1,
     }
 }
@@ -4206,7 +4198,7 @@ mod get_eligible_pending_withdrawal_requests {
             test_setup(&db, params.chain_length + 1).await;
 
         let (bitcoin_chain_tip, stacks_chain_tip) = db.get_chain_tips().await;
-        let active_signer_set = BitcoinSignerSet::V2 {
+        let active_signer_set = BitcoinSignerSet {
             signer_public_keys: signer_set.signer_keys().iter().copied().collect(),
             key_set: testing::signers::v2_key_set(
                 signer_set.signer_keys(),
@@ -4404,10 +4396,8 @@ where
             amount: *amount,
             deposit_script: deposit_script.clone(),
             reclaim_script_hash: model::TaprootScriptHash::from(&reclaim_script),
-            signers_public_key: DepositSigningKey::V2 {
-                key_set: key_set.clone(),
-                recipient: recipient.clone().into(),
-            },
+            key_set: key_set.clone(),
+            recipient: recipient.clone().into(),
         });
     }
 
@@ -4971,7 +4961,7 @@ async fn construct_and_sign_bitcoin_sbtc_transactions_fee_logic(
     // Coordinator should be the current signer, since the bootstrap
     // signing set has only the current signer in it.
     assert!(coordinator.is_coordinator(&bitcoin_chain_tip.block_hash));
-    let active_signer_set = BitcoinSignerSet::V2 {
+    let active_signer_set = BitcoinSignerSet {
         signer_public_keys: context.config().signer.bootstrap_signing_set.clone(),
         key_set,
     };
@@ -5067,7 +5057,7 @@ async fn pending_requests_use_the_signer_utxo_key_set(
     let signer_keys = testing::signers::generate_signer_set_public_keys(&mut rng, 3);
     let signer_set: BTreeSet<PublicKey> = signer_keys.iter().copied().collect();
     let current_key_set = testing::signers::v2_key_set(&signer_keys, 2);
-    let current_signer_set = BitcoinSignerSet::V2 {
+    let current_signer_set = BitcoinSignerSet {
         signer_public_keys: signer_set.clone(),
         key_set: current_key_set.clone(),
     };
@@ -5178,10 +5168,11 @@ async fn pending_requests_use_the_signer_utxo_key_set(
     testing::storage::drop_db(db).await;
 }
 
-/// Check that the coordinator skips stored deposits to contract names
-/// longer than 40 bytes.
+/// Check that the coordinator skips stored deposits that we do not support.
+/// These are deposits to contract names longer than 40 bytes and deposits
+/// that are locked by a v1 key set.
 #[tokio::test]
-async fn pending_requests_skip_deposits_to_long_contract_names() {
+async fn pending_requests_skip_unsupported_deposits() {
     let mut rng = get_rng();
     let db = testing::storage::new_test_database().await;
 
@@ -5205,7 +5196,11 @@ async fn pending_requests_skip_deposits_to_long_contract_names() {
     let key_set = testing::signers::v2_key_set(&signer_keys, 2);
     let model_key_set = model::SignerKeySet::from(key_set.clone());
     db.write_signer_key_set(&model_key_set).await.unwrap();
-    let current_signer_set = BitcoinSignerSet::V2 {
+    // The same signers also have a v1 key set.
+    let aggregate_key: PublicKey = Faker.fake_with_rng(&mut rng);
+    let v1_key_set = testing::signers::v1_key_set(aggregate_key, &signer_keys, 2);
+    db.write_signer_key_set(&v1_key_set).await.unwrap();
+    let current_signer_set = BitcoinSignerSet {
         signer_public_keys: signer_set.clone(),
         key_set: key_set.clone(),
     };
@@ -5230,15 +5225,21 @@ async fn pending_requests_skip_deposits_to_long_contract_names() {
     .await
     .unwrap();
 
-    // Every signer accepts both deposits, which only differ in the
-    // length of their recipient's contract name.
+    // Every signer accepts all three deposits. They only differ in the
+    // length of their recipient's contract name and in the key set that
+    // locks them, and we only support the first one.
     let issuer = StacksAddress::burn_address(false);
     let mut deposit_outpoints = Vec::new();
-    for name_length in [40, 41] {
+    for (name_length, key_set_id) in [
+        (40, model_key_set.key_set_id),
+        (41, model_key_set.key_set_id),
+        (40, v1_key_set.key_set_id),
+    ] {
         let name = "a".repeat(name_length);
         let recipient = PrincipalData::parse(&format!("{issuer}.{name}")).unwrap();
-        let deposit_request =
+        let mut deposit_request =
             make_v2_deposit_model(&mut rng, &key_set, recipient, 1_000_000, 100_000);
+        deposit_request.key_set_id = key_set_id;
         db.write_deposit_request(&deposit_request).await.unwrap();
         db.write_bitcoin_transaction(&model::BitcoinTxRef {
             block_hash: bitcoin_block.block_hash,
@@ -5272,6 +5273,14 @@ async fn pending_requests_skip_deposits_to_long_contract_names() {
     };
 
     let bitcoin_chain_tip = model::BitcoinBlockRef::from(bitcoin_block);
+    // All three deposits are pending and accepted, so the coordinator is
+    // the one that skips them.
+    let pending_deposits = db
+        .get_pending_accepted_deposit_requests(&bitcoin_chain_tip, 100, &signer_keys)
+        .await
+        .unwrap();
+    assert_eq!(pending_deposits.len(), 3);
+
     let stacks_chain_tip: model::StacksBlockHash = Faker.fake_with_rng(&mut rng);
     let requests = coordinator
         .get_pending_requests(&bitcoin_chain_tip, &stacks_chain_tip, &current_signer_set)

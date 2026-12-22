@@ -617,10 +617,7 @@ pub struct ContextConfig<Storage, Bitcoin, Stacks, Emily> {
 
 impl Default for ContextConfig<(), (), (), ()> {
     fn default() -> Self {
-        let mut settings =
-            Settings::new_from_default_config().expect("failed to load default config");
-        // Tests use v2 signing at all block heights.
-        settings.signer.v2_signing_block_height = Some(0u64.into());
+        let settings = Settings::new_from_default_config().expect("failed to load default config");
         Self {
             settings,
             storage: (),

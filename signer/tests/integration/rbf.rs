@@ -22,11 +22,9 @@ mod serial {
     use signer::bitcoin::utxo::SbtcRequests;
     use signer::bitcoin::utxo::SignerBtcState;
     use signer::bitcoin::utxo::SignerUtxo;
-    use signer::bitcoin::utxo::SignerUtxoKeySet;
     use signer::bitcoin::utxo::UnsignedTransaction;
     use signer::bitcoin::utxo::WithdrawalRequest;
     use signer::context::SbtcLimits;
-    use signer::storage::model::KeySetVersion;
     use signer::storage::model::ScriptPubKey;
 
     use crate::setup::TestSignerSet;
@@ -210,7 +208,7 @@ mod serial {
 
         // Okay now we try to peg-in the deposit by making a transaction. Let's
         // start by getting the signer's sole UTXO.
-        let signer_utxo = signers.get_utxos(rpc, KeySetVersion::V2).pop().unwrap();
+        let signer_utxo = signers.get_utxos(rpc).pop().unwrap();
 
         // Now build the struct with the outstanding peg-in and peg-out requests.
         // We only use the specified initial number of deposits and withdrawals.
@@ -226,11 +224,11 @@ mod serial {
                 .take(ctx.initial_withdrawals)
                 .collect(),
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                output_key_set: key_set.clone(),
                 utxo: SignerUtxo {
                     outpoint: OutPoint::new(signer_utxo.txid, signer_utxo.vout),
                     amount: signer_utxo.amount.to_sat(),
-                    key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                    key_set: key_set.clone(),
                 },
                 fee_rate: ctx.initial_fee_rate,
                 last_fees: None,

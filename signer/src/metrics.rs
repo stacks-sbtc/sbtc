@@ -12,7 +12,6 @@ use crate::error::Error;
 use crate::message::StacksTransactionSignRequest;
 use crate::stacks::api::ClarityName;
 use crate::stacks::contracts::SmartContract;
-use crate::transaction_signer::AcceptedSigHash;
 
 /// The buckets used for metric histograms
 const METRIC_BUCKETS: [f64; 9] = [1e-4, 1e-3, 1e-2, 0.1, 0.5, 1.0, 5.0, 20.0, f64::INFINITY];
@@ -38,8 +37,8 @@ pub enum Metrics {
     /// duplicates.
     DepositRequestsTotal,
     /// The total number of signing rounds that have completed
-    /// successfully. This includes WSTS and "regular" multi-sig signing
-    /// rounds on stacks. We use a label to distinguish between the two.
+    /// successfully. This includes signing rounds for bitcoin and stacks
+    /// transactions. We use a label to distinguish between the two.
     SigningRoundsCompletedTotal,
     /// The total number of tenures that this signer has served as
     /// coordinator.
@@ -47,8 +46,8 @@ pub enum Metrics {
     /// The total number of sign requests received from the signer.
     SignRequestsTotal,
     /// The amount of time it took to complete a signing round in seconds.
-    /// This includes WSTS and "regular" multi-sig signing rounds on
-    /// stacks. We use a label to distinguish between the two.
+    /// This includes signing rounds for bitcoin and stacks transactions.
+    /// We use a label to distinguish between the two.
     SigningRoundDurationSeconds,
     /// The amount of time, in seconds for running bitcoin or stacks
     /// validation.
@@ -171,27 +170,6 @@ impl Metrics {
             "blockchain" => STACKS_BLOCKCHAIN,
             "kind" => request.tx_kind(),
             "status" => if validation_result.is_ok() { "success" } else { "failed" },
-        )
-        .increment(1);
-    }
-
-    /// Increment the result of a request to sign a particular sighash of a
-    /// bitcoin transaction.
-    pub fn increment_bitcoin_validation(sighash_result: &Result<AcceptedSigHash, Error>) {
-        let validation_status = match &sighash_result {
-            Ok(_) => "success",
-            Err(Error::SigHashConversion(_)) => "improper-sighash",
-            Err(Error::UnknownSigHash(_)) => "unknown-sighash",
-            Err(Error::InvalidSigHash(_, _)) => "invalid-sighash",
-            Err(Error::SignatureTypeMismatch { .. }) => "signature-type-mismatch",
-            Err(_) => "unexpected-failure",
-        };
-
-        metrics::counter!(
-            Metrics::SignRequestsTotal,
-            "blockchain" => BITCOIN_BLOCKCHAIN,
-            "kind" => "sweep",
-            "status" => validation_status,
         )
         .increment(1);
     }

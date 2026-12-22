@@ -23,14 +23,12 @@ use crate::ecdsa::SignEcdsa as _;
 use crate::error::Error;
 use crate::keys::PrivateKey;
 use crate::keys::PublicKey;
-use crate::keys::PublicKeyXOnly;
 use crate::message;
 use crate::message::BitcoinPreSignAck;
 use crate::message::BitcoinSignatureRequest;
 use crate::message::BitcoinSignatureResponse;
 use crate::message::Payload;
 use crate::message::StacksTransactionSignRequest;
-use crate::message::WstsMessageId;
 use crate::metrics::Metrics;
 use crate::network;
 use crate::stacks::api::SignerSetInfo;
@@ -41,24 +39,16 @@ use crate::stacks::contracts::SmartContract;
 use crate::stacks::contracts::StacksTx;
 use crate::stacks::wallet::MultisigTx;
 use crate::stacks::wallet::SignerWallet;
-use crate::storage::DbRead;
+use crate::storage::DbRead as _;
 use crate::storage::DbWrite as _;
 use crate::storage::model;
 use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::RegistryKey;
-use crate::storage::model::SigHash;
 use crate::storage::model::StacksTxId;
-use crate::wsts_state_machine::SignerStateMachine;
-use crate::wsts_state_machine::StateMachineId;
 
-use bitcoin::TapSighash;
 use bitcoin::hashes::Hash as _;
 use futures::StreamExt as _;
 use lru::LruCache;
-use wsts::net::Message as WstsNetMessage;
-use wsts::net::SignatureType;
-
-pub use crate::BITCOIN_SIGN_REQUEST_LRU_SIZE;
 
 /// LRU cache max size for the stacks signature requests. This is the number of
 /// bitcoin tenures for which we keep track of the signed stacks transactions.
@@ -105,13 +95,13 @@ pub const STACKS_SIGN_REQUEST_LRU_SIZE: NonZeroUsize = NonZeroUsize::new(2).expe
 /// - **Bitcoin sign request**: When receiving a request to sign a bitcoin
 ///   transaction, the signer must verify that it has decided to accept all
 ///   requests that the transaction fulfills. Once verified, the
-///   transaction signer creates a dedicated WSTS state machine to
-///   participate in a signing round for this transaction. Thereafter, the
-///   signer sends a bitcoin transaction sign ack message back over the
-///   network to signal its readiness.
-/// - **WSTS message**: When receiving a WSTS message, the signer will look
-///   up the corresponding state machine and dispatch the WSTS message to
-///   it.
+///   transaction signer stores the sighashes that it will sign and sends
+///   a bitcoin transaction sign ack message back over the network to
+///   signal its readiness.
+/// - **Bitcoin signature request**: When receiving a request to sign a
+///   sighash, the signer must verify that it stored the sighash while
+///   handling an earlier bitcoin sign request, and if it has, send a
+///   signature back over the network.
 ///
 /// The following flowchart illustrates the process.
 ///
@@ -123,10 +113,11 @@ pub const STACKS_SIGN_REQUEST_LRU_SIZE: NonZeroUsize = NonZeroUsize::new(2).expe
 ///     CD1 --> SS(Send signature)
 ///
 ///     SM --> |Bitcoin sign request| CD2(Check decision)
-///     CD2 --> WSM(Create WSTS state machine)
-///     WSM --> ACK(Send Ack message)
+///     CD2 --> PS(Persist sighashes)
+///     PS --> ACK(Send Ack message)
 ///
-///     SM --> |WSTS message| RWSM(Relay to WSTS state machine)
+///     SM --> |Bitcoin signature request| CD3(Check stored sighash)
+///     CD3 --> SBS(Send signature)
 /// ```
 #[derive(Debug)]
 pub struct TxSignerEventLoop<Context, Network> {
@@ -136,8 +127,6 @@ pub struct TxSignerEventLoop<Context, Network> {
     pub network: Network,
     /// Private key of the signer for network communication.
     pub signer_private_key: PrivateKey,
-    /// WSTS state machines for active signing rounds.
-    pub wsts_state_machines: LruCache<StateMachineId, SignerStateMachine>,
     /// Last bitcoin block for which the signer has already processed
     /// presign request.
     pub last_presign_block: Option<BitcoinBlockHash>,
@@ -146,34 +135,11 @@ pub struct TxSignerEventLoop<Context, Network> {
     /// Stacks transactions signed during a bitcoin tenure. We don't allow
     /// signing for the same request multiple times in a tenure.
     pub stacks_sign_request: LruCache<model::BitcoinBlockHash, HashSet<StacksSignRequestId>>,
-    /// The v1 Bitcoin sighashes for which this signer has started a nonce round.
-    /// A sighash authorization can start a signing round only once.
-    pub bitcoin_sign_request: LruCache<(model::BitcoinBlockHash, SigHash), ()>,
-}
-
-/// This struct represents a signature hash and the public key that locks
-/// it.
-///
-/// The struct is only created when the signer has validated the bitcoin
-/// transaction and has agreed to sign the sighash.
-pub struct AcceptedSigHash {
-    /// The signature hash to be signed.
-    sighash: SigHash,
-    /// The public key that is used to lock the above signature hash.
-    public_key: PublicKeyXOnly,
-}
-
-/// The WSTS signature type required for an approved bitcoin prevout.
-fn expected_signature_type(prevout_type: model::TxPrevoutType) -> SignatureType {
-    match prevout_type {
-        model::TxPrevoutType::SignersInput => SignatureType::Taproot,
-        model::TxPrevoutType::Deposit => SignatureType::Schnorr,
-    }
 }
 
 /// Load the signer-set information used to validate a Bitcoin pre-sign
 /// request.
-async fn bitcoin_tx_context<C>(
+fn bitcoin_tx_context<C>(
     context: &C,
     chain_tip: &model::BitcoinBlockRef,
 ) -> Result<BitcoinTxContext, Error>
@@ -185,7 +151,7 @@ where
         chain_tip_height: chain_tip.block_height,
         withdrawal_finality_height: context.state().withdrawal_finality_height(),
         signer_public_key: context.config().signer.public_key(),
-        signer_set: BitcoinSignerSet::load(context, chain_tip).await?,
+        signer_set: BitcoinSignerSet::load(context)?,
     })
 }
 
@@ -288,12 +254,6 @@ where
     /// [`Context`] (and its `config()`),
     /// [`MessageTransfer`](network::MessageTransfer).
     pub fn new(context: C, network: N) -> Result<Self, Error> {
-        // The _ as usize cast is fine, since we know that
-        // MAX_SIGNER_STATE_MACHINES is less than u32::MAX, and we only support
-        // running this binary on 32 or 64-bit CPUs.
-        let max_state_machines = NonZeroUsize::new(crate::MAX_SIGNER_STATE_MACHINES as usize)
-            .ok_or(Error::TypeConversion)?;
-
         let config = context.config();
         let signer_private_key = config.signer.private_key;
         let context_window = config.signer.context_window;
@@ -303,10 +263,8 @@ where
             network,
             signer_private_key,
             context_window,
-            wsts_state_machines: LruCache::new(max_state_machines),
             last_presign_block: None,
             stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
         })
     }
 
@@ -338,8 +296,7 @@ where
                             // unlike some of our other errors.
                             Err(
                                 error @ (Error::InvalidPresignRequest(_)
-                                | Error::StacksRequestAlreadySigned(..)
-                                | Error::MissingStateMachine(_)),
+                                | Error::StacksRequestAlreadySigned(..)),
                             ) => {
                                 tracing::warn!(%error, "minor error processing signer message");
                             }
@@ -395,11 +352,6 @@ where
                 .await?;
             }
 
-            (Payload::WstsMessage(wsts_msg), _, ChainTipStatus::Canonical) => {
-                self.handle_wsts_message(wsts_msg, msg.signer_public_key, &chain_tip_report)
-                    .await?;
-            }
-
             (Payload::BitcoinPreSignRequest(requests), true, ChainTipStatus::Canonical) => {
                 let instant = std::time::Instant::now();
                 let presign_result = self
@@ -412,6 +364,10 @@ where
             (Payload::BitcoinSignatureRequest(request), true, ChainTipStatus::Canonical) => {
                 self.handle_bitcoin_signature_request(request, &chain_tip)
                     .await?;
+            }
+            // Signers that run an older version can still send these.
+            (Payload::WstsMessage(_), _, _) => {
+                tracing::warn!("ignoring a WSTS message; signers no longer use WSTS");
             }
             // Message types ignored by the transaction signer
             (Payload::StacksTransactionSignature(_), _, _)
@@ -428,7 +384,10 @@ where
         Ok(())
     }
 
-    /// Validate and answer an independent v2 Bitcoin signature request.
+    /// Validate and answer a Bitcoin signature request.
+    ///
+    /// We only sign sighashes that were approved in a pre-sign request
+    /// while the given bitcoin block was the chain tip.
     async fn handle_bitcoin_signature_request(
         &mut self,
         request: &BitcoinSignatureRequest,
@@ -443,6 +402,8 @@ where
             return Err(Error::UnknownSigHash(request.sighash));
         };
 
+        // An older version of this binary could have approved a sighash for
+        // a v1 input, and our signature for it would be useless.
         let is_v2 = matches!(signing_info.key_set_id, model::KeySetId::V2(_));
         if !signing_info.will_sign || !is_v2 {
             return Err(Error::InvalidSigHash(
@@ -516,7 +477,7 @@ where
         }
         self.last_presign_block = Some(chain_tip.block_hash);
 
-        let btc_ctx = bitcoin_tx_context(&self.context, chain_tip).await?;
+        let btc_ctx = bitcoin_tx_context(&self.context, chain_tip)?;
 
         tracing::debug!(%request, "validating bitcoin transaction pre-sign");
         let sighashes = request
@@ -717,346 +678,6 @@ where
         Ok(())
     }
 
-    /// Process WSTS messages for signing v1 inputs.
-    #[tracing::instrument(skip_all, fields(
-        wsts_msg_id = %msg.id,
-        wsts_msg_type = %msg.type_id(),
-        wsts_signer_id = tracing::field::Empty,
-        wsts_dkg_id = tracing::field::Empty,
-        wsts_sign_id = tracing::field::Empty,
-        wsts_sign_iter_id = tracing::field::Empty,
-        txid = tracing::field::Empty,
-        sender_public_key = %msg_public_key,
-    ))]
-    pub async fn handle_wsts_message(
-        &mut self,
-        msg: &message::WstsMessage,
-        msg_public_key: PublicKey,
-        chain_tip_report: &MsgChainTipReport,
-    ) -> Result<(), Error> {
-        // Constants for tracing.
-        const WSTS_DKG_ID: &str = "wsts_dkg_id";
-        const WSTS_SIGNER_ID: &str = "wsts_signer_id";
-        const WSTS_SIGN_ID: &str = "wsts_sign_id";
-        const WSTS_SIGN_ITER_ID: &str = "wsts_sign_iter_id";
-        // Get the current tracing span.
-        let span = tracing::Span::current();
-
-        let MsgChainTipReport { chain_tip, .. } = chain_tip_report;
-
-        // Signers no longer run or verify DKG, so the only WSTS rounds left
-        // are the ones for signing sweep transactions.
-        let WstsMessageId::Sweep(txid) = msg.id else {
-            tracing::warn!("ignoring a WSTS message that is not for a sweep transaction");
-            return Ok(());
-        };
-        span.record("txid", txid.to_string());
-
-        match &msg.inner {
-            // === NONCE REQUEST ===
-            WstsNetMessage::NonceRequest(request) => {
-                span.record(WSTS_DKG_ID, request.dkg_id);
-                span.record(WSTS_SIGN_ID, request.sign_id);
-                span.record(WSTS_SIGN_ITER_ID, request.sign_iter_id);
-
-                if !chain_tip_report.is_from_canonical_coordinator() {
-                    tracing::warn!(
-                        ?chain_tip_report,
-                        "received coordinator message from a non canonical coordinator"
-                    );
-                    return Ok(());
-                }
-
-                tracing::debug!(signature_type = ?request.signature_type, "processing message");
-                let db = self.context.get_storage();
-
-                // The data to sign is expected to be an input sighash that
-                // we know.
-                let sighash = TapSighash::from_slice(&request.message)
-                    .map_err(Error::SigHashConversion)?
-                    .into();
-                let request_id = (chain_tip.block_hash, sighash);
-
-                // Reject a repeated nonce request before querying the
-                // database. The cache entry is added below only after the
-                // first request has passed authorization.
-                if self.bitcoin_sign_request.contains(&request_id) {
-                    return Err(Error::BitcoinSigningRoundAlreadyStarted(
-                        sighash,
-                        chain_tip.block_hash,
-                    ));
-                }
-
-                let accepted_sighash = Self::validate_bitcoin_sign_request(
-                    &db,
-                    &request.message,
-                    request.signature_type,
-                    &chain_tip.block_hash,
-                )
-                .await;
-
-                Metrics::increment_bitcoin_validation(&accepted_sighash);
-
-                let accepted_sighash = accepted_sighash?;
-                let state_machine_id =
-                    StateMachineId::BitcoinSign(accepted_sighash.sighash, *chain_tip);
-
-                // Reserve this authorization before processing the request
-                // so that failures cannot lead to fresh nonce generation on
-                // a retry.
-                self.bitcoin_sign_request.put(request_id, ());
-
-                let state_machine = SignerStateMachine::load(
-                    &db,
-                    accepted_sighash.public_key,
-                    self.signer_private_key,
-                )
-                .await?;
-
-                self.wsts_state_machines
-                    .put(state_machine_id, state_machine);
-
-                // Process the message.
-                self.relay_message(
-                    &state_machine_id,
-                    msg.id,
-                    msg_public_key,
-                    None,
-                    &msg.inner,
-                    &chain_tip.block_hash,
-                )
-                .await?;
-            }
-
-            // === SIGNATURE-SHARE REQUEST ===
-            WstsNetMessage::SignatureShareRequest(request) => {
-                span.record(WSTS_DKG_ID, request.dkg_id);
-                span.record(WSTS_SIGN_ID, request.sign_id);
-                span.record(WSTS_SIGN_ITER_ID, request.sign_iter_id);
-
-                if !chain_tip_report.is_from_canonical_coordinator() {
-                    tracing::warn!(
-                        ?chain_tip_report,
-                        "received coordinator message from a non canonical coordinator"
-                    );
-                    return Ok(());
-                }
-
-                tracing::debug!(signature_type = ?request.signature_type, "processing message");
-                let db = self.context.get_storage();
-
-                // The data to sign is expected to be an input sighash that
-                // we know.
-                let sighash = TapSighash::from_slice(&request.message)
-                    .map_err(Error::SigHashConversion)?
-                    .into();
-                let state_machine_id = StateMachineId::BitcoinSign(sighash, *chain_tip);
-
-                // A sweep state machine exists only between the first nonce
-                // request and the first signature-share request. Reject
-                // missing, completed, or replayed rounds before querying
-                // the database.
-                if !self.wsts_state_machines.contains(&state_machine_id) {
-                    return Err(Error::MissingStateMachine(Box::new(state_machine_id)));
-                }
-
-                // Validate the sighash and signature type.
-                Self::validate_bitcoin_sign_request(
-                    &db,
-                    &request.message,
-                    request.signature_type,
-                    &chain_tip.block_hash,
-                )
-                .await?;
-
-                // Process the message in the signer state machine.
-                let response = self
-                    .relay_message(
-                        &state_machine_id,
-                        msg.id,
-                        msg_public_key,
-                        None,
-                        &msg.inner,
-                        &chain_tip.block_hash,
-                    )
-                    .await;
-
-                // We are not interested in `SignatureShareResponse`
-                // messages, so we are done with the state machine.
-                self.wsts_state_machines.pop(&state_machine_id);
-
-                response?;
-            }
-
-            // === NONCE RESPONSE ===
-            WstsNetMessage::NonceResponse(request) => {
-                span.record(WSTS_DKG_ID, request.dkg_id);
-                span.record(WSTS_SIGNER_ID, request.signer_id);
-                span.record(WSTS_SIGN_ID, request.sign_id);
-                span.record(WSTS_SIGN_ITER_ID, request.sign_iter_id);
-
-                let sighash = TapSighash::from_slice(&request.message)
-                    .map_err(Error::SigHashConversion)?
-                    .into();
-                let state_machine_id = StateMachineId::BitcoinSign(sighash, *chain_tip);
-
-                if !self.wsts_state_machines.contains(&state_machine_id) {
-                    tracing::warn!(
-                        %state_machine_id,
-                        "received a sweep NonceResponse without an active signing round"
-                    );
-                    return Ok(());
-                }
-
-                self.relay_message(
-                    &state_machine_id,
-                    msg.id,
-                    msg_public_key,
-                    Some(request.signer_id),
-                    &msg.inner,
-                    &chain_tip.block_hash,
-                )
-                .await?;
-            }
-
-            // === SIGNATURE-SHARE RESPONSE ===
-            //
-            // Only the coordinator needs the signature shares.
-            WstsNetMessage::SignatureShareResponse(_) => {}
-
-            // === DKG ===
-            WstsNetMessage::DkgBegin(_)
-            | WstsNetMessage::DkgPublicShares(_)
-            | WstsNetMessage::DkgPrivateBegin(_)
-            | WstsNetMessage::DkgPrivateShares(_)
-            | WstsNetMessage::DkgEndBegin(_)
-            | WstsNetMessage::DkgEnd(_) => {
-                tracing::warn!("ignoring a DKG message; signers no longer run DKG");
-            }
-        }
-
-        Ok(())
-    }
-
-    /// This function is used to verify that the sender in the message
-    /// matches the signer in the corresponding state machine.
-    fn validate_sender(
-        &mut self,
-        state_machine_id: &StateMachineId,
-        signer_id: u32,
-        sender_public_key: &PublicKey,
-    ) -> Result<(), Error> {
-        let state_machine = match self.wsts_state_machines.get(state_machine_id) {
-            Some(state_machine) => state_machine,
-            None => return Err(Error::MissingStateMachine(Box::new(*state_machine_id))),
-        };
-
-        let wsts_public_key = state_machine
-            .get_signer_public_key(signer_id)
-            .ok_or(Error::MissingPublicKey)?;
-
-        if &wsts_public_key != sender_public_key {
-            let sender = Box::new(*sender_public_key);
-            let wsts = Box::new(wsts_public_key);
-            return Err(Error::PublicKeyMismatch { wsts, sender });
-        }
-
-        Ok(())
-    }
-
-    /// Check whether we will sign the message, which is supposed to be a
-    /// bitcoin sighash, and that the requested signature type matches the
-    /// prevout this sighash was approved for.
-    ///
-    /// We only sign sighashes that were approved in a pre-sign request
-    /// while the given bitcoin block was the chain tip.
-    async fn validate_bitcoin_sign_request<D>(
-        db: &D,
-        msg: &[u8],
-        signature_type: SignatureType,
-        chain_tip: &model::BitcoinBlockHash,
-    ) -> Result<AcceptedSigHash, Error>
-    where
-        D: DbRead,
-    {
-        let sighash = TapSighash::from_slice(msg)
-            .map_err(Error::SigHashConversion)?
-            .into();
-
-        match db.will_sign_bitcoin_tx_sighash(&sighash, chain_tip).await? {
-            Some(signing_info) if signing_info.will_sign => {
-                let model::KeySetId::V1(public_key) = signing_info.key_set_id else {
-                    return Err(Error::InvalidSigHash(
-                        sighash,
-                        signing_info.validation_result,
-                    ));
-                };
-                if signature_type != expected_signature_type(signing_info.prevout_type) {
-                    return Err(Error::SignatureTypeMismatch {
-                        sighash,
-                        prevout_type: signing_info.prevout_type,
-                        signature_type,
-                    });
-                }
-                Ok(AcceptedSigHash { public_key, sighash })
-            }
-            Some(signing_info) => Err(Error::InvalidSigHash(
-                sighash,
-                signing_info.validation_result,
-            )),
-            None => Err(Error::UnknownSigHash(sighash)),
-        }
-    }
-
-    /// Process a WSTS message in the given signer state machine, and send
-    /// its responses to our peers.
-    #[tracing::instrument(skip_all)]
-    async fn relay_message(
-        &mut self,
-        state_machine_id: &StateMachineId,
-        wsts_id: WstsMessageId,
-        sender: PublicKey,
-        signer_id: Option<u32>,
-        msg: &WstsNetMessage,
-        bitcoin_chain_tip: &model::BitcoinBlockHash,
-    ) -> Result<(), Error> {
-        // Validate that the sender is a valid member of the signing set and
-        // has the correct id according to the signer state machine.
-        if let Some(signer_id) = signer_id {
-            self.validate_sender(state_machine_id, signer_id, &sender)?;
-        }
-
-        // Process the message in the WSTS signer state machine.
-        let outbound_messages = match self.wsts_state_machines.get_mut(state_machine_id) {
-            Some(state_machine) => state_machine.process(msg)?,
-            None => {
-                tracing::warn!("missing signing round");
-                return Err(Error::MissingStateMachine(Box::new(*state_machine_id)));
-            }
-        };
-
-        // The WSTS state machines assume we read our own messages, so if the
-        // state machine emitted any outbound messages then we need to process
-        // them manually. We ignore any extra messages emitted from these calls.
-        for outbound_message in outbound_messages.iter() {
-            // Process in the signer state machine.
-            self.wsts_state_machines
-                .get_mut(state_machine_id)
-                .ok_or_else(|| Error::MissingStateMachine(Box::new(*state_machine_id)))?
-                .process(outbound_message)?;
-        }
-
-        // If the state machine emitted any outbound events, we need to send
-        // them to our peers as well.
-        for outbound in outbound_messages {
-            // Publish the message to the network.
-            let msg = message::WstsMessage { id: wsts_id, inner: outbound };
-            self.send_message(msg, bitcoin_chain_tip).await?;
-        }
-
-        Ok(())
-    }
-
     #[tracing::instrument(skip_all)]
     async fn send_message(
         &mut self,
@@ -1094,13 +715,6 @@ pub struct MsgChainTipReport {
     pub chain_tip: model::BitcoinBlockRef,
 }
 
-impl MsgChainTipReport {
-    /// Checks if the message is for the canonical chain tip from the coordinator
-    pub fn is_from_canonical_coordinator(&self) -> bool {
-        self.chain_tip_status == ChainTipStatus::Canonical && self.sender_is_coordinator
-    }
-}
-
 /// The status of a peer's chain tip relative to our canonical chain tip.
 #[derive(Debug, Clone, Copy, PartialEq, strum::Display)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -1114,25 +728,17 @@ pub enum ChainTipStatus {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::num::NonZeroUsize;
     use std::time::Duration;
 
-    use crate::bitcoin::utxo::SignerUtxoKeySet;
-
-    use bitcoin::Txid;
     use blockstack_lib::clarity::vm::types::PrincipalData;
     use fake::{Fake as _, Faker};
     use network::InMemoryNetwork;
     use secp256k1::Keypair;
     use test_case::test_case;
 
-    use crate::bitcoin::MockBitcoinInteract;
-    use crate::emily_client::MockEmilyInteract;
-    use crate::keys::{PublicKey, PublicKeyXOnly};
-    use crate::stacks::api::MockStacksInteract;
+    use crate::keys::PublicKey;
     use crate::stacks::api::SignerSetInfo;
     use crate::stacks::contracts::StxTransferV1;
-    use crate::storage::memory::SharedStore;
     use crate::storage::model;
     use crate::testing::context::*;
     use crate::testing::get_rng;
@@ -1140,15 +746,12 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn v2_bitcoin_context_uses_registry_set_without_dkg_shares() {
-        let activation_height = model::BitcoinBlockHeight::from(100_u64);
+    /// The signer set in the registry authorizes Bitcoin transactions.
+    #[test]
+    fn bitcoin_context_uses_registry_set() {
         let context = TestContext::builder()
             .with_in_memory_storage()
             .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.v2_signing_block_height = Some(activation_height);
-            })
             .build();
         let mut rng = get_rng();
         let signer_public_key: PublicKey = Faker.fake_with_rng(&mut rng);
@@ -1162,87 +765,25 @@ mod tests {
             });
         let chain_tip = model::BitcoinBlockRef {
             block_hash: Faker.fake_with_rng(&mut rng),
-            block_height: activation_height,
+            block_height: Faker.fake_with_rng(&mut rng),
         };
 
-        let btc_context = bitcoin_tx_context(&context, &chain_tip).await.unwrap();
+        let btc_context = bitcoin_tx_context(&context, &chain_tip).unwrap();
 
         assert_eq!(
             btc_context.signer_public_key,
             context.config().signer.public_key()
         );
-        std::assert_matches!(
-            btc_context.signer_set.output_key_set(),
-            SignerUtxoKeySet::V2(_)
-        );
-        let BitcoinSignerSet::V2 { signer_public_keys, .. } = btc_context.signer_set else {
-            panic!("expected a v2 signer set");
-        };
-        assert_eq!(signer_public_keys, signer_set);
-    }
-
-    #[tokio::test]
-    async fn v1_bitcoin_context_uses_dkg_voters_and_registry_output_key() {
-        let activation_height = model::BitcoinBlockHeight::from(100_u64);
-        let context = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.v2_signing_block_height = Some(activation_height);
-            })
-            .build();
-        let mut rng = get_rng();
-        let mut shares: model::EncryptedDkgShares = Faker.fake_with_rng(&mut rng);
-        shares.dkg_shares_status = model::DkgSharesStatus::Verified;
-        context
-            .get_storage_mut()
-            .write_encrypted_dkg_shares(&shares)
-            .await
-            .unwrap();
-
-        let registry_key: PublicKey = Faker.fake_with_rng(&mut rng);
-        context
-            .state()
-            .update_registry_signer_set_info(SignerSetInfo {
-                aggregate_key: registry_key.into(),
-                signer_set: BTreeSet::from([Faker.fake_with_rng(&mut rng)]),
-                signatures_required: 1,
-            });
-        let chain_tip = model::BitcoinBlockRef {
-            block_hash: Faker.fake_with_rng(&mut rng),
-            block_height: model::BitcoinBlockHeight::from(99_u64),
-        };
-
-        let btc_context = bitcoin_tx_context(&context, &chain_tip).await.unwrap();
-
-        assert_eq!(
-            btc_context.signer_set.output_key_set(),
-            SignerUtxoKeySet::V1(registry_key.into())
-        );
-        let BitcoinSignerSet::V1 {
-            aggregate_key,
-            signer_public_keys,
-            signatures_required,
-        } = btc_context.signer_set
-        else {
-            panic!("expected a v1 signer set");
-        };
-        assert_eq!(aggregate_key, registry_key);
-        assert_eq!(signer_public_keys, shares.signer_set_public_keys());
-        assert_eq!(signatures_required, shares.signature_share_threshold);
+        assert_eq!(btc_context.signer_set.signer_public_keys, signer_set);
     }
 
     /// Before the first key rotation, signers validate against the
     /// configured bootstrap signer set.
     #[tokio::test]
-    async fn v2_stacks_sign_request_uses_bootstrap_set_without_registry() {
-        let activation_height = model::BitcoinBlockHeight::from(100_u64);
+    async fn stacks_sign_request_uses_bootstrap_set_without_registry() {
         let context = TestContext::builder()
             .with_in_memory_storage()
             .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.v2_signing_block_height = Some(activation_height);
-            })
             .build();
         context
             .with_stacks_client(|client| {
@@ -1264,7 +805,7 @@ mod tests {
 
         let chain_tip = model::BitcoinBlockRef {
             block_hash: Faker.fake(),
-            block_height: activation_height,
+            block_height: Faker.fake(),
         };
         let request = StacksTransactionSignRequest {
             contract_tx: StacksTx::SmartContract(SmartContract::SbtcRegistry),
@@ -1280,10 +821,8 @@ mod tests {
             network: network.connect(),
             signer_private_key,
             context_window: 1,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
             last_presign_block: None,
             stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
         };
 
         // A signer in the bootstrap set gets past the signer set check,
@@ -1302,193 +841,87 @@ mod tests {
         std::assert_matches!(result, Err(Error::ValidationSignerSet(_)));
     }
 
-    type MemorySigner = TxSignerEventLoop<
-        TestContext<
-            SharedStore,
-            WrappedMock<MockBitcoinInteract>,
-            WrappedMock<MockStacksInteract>,
-            WrappedMock<MockEmilyInteract>,
-        >,
-        network::in_memory::MpmcBroadcaster,
-    >;
-
-    async fn check_bitcoin_sign_request(
-        prevout_type: model::TxPrevoutType,
-        signature_type: SignatureType,
-    ) -> (SigHash, Result<AcceptedSigHash, Error>) {
-        let chain_tip = Faker.fake_with_rng(&mut get_rng());
-        check_bitcoin_sign_request_at(prevout_type, signature_type, chain_tip, chain_tip).await
+    /// The sighash in the signature request test and the key set that locks
+    /// the input that it is for.
+    #[derive(Clone, Copy)]
+    enum StoredSigHash {
+        /// We approved the sighash of a v2 input at the current chain tip.
+        V2,
+        /// We approved the sighash of a v2 input at another chain tip.
+        V2AtAnotherChainTip,
+        /// We approved the sighash of a v1 input at the current chain tip.
+        V1,
     }
 
-    /// Approve a sighash while `approved_at` is the chain tip and then
-    /// validate a sign request for it while `signed_at` is the chain tip.
-    async fn check_bitcoin_sign_request_at(
-        prevout_type: model::TxPrevoutType,
-        signature_type: SignatureType,
-        approved_at: model::BitcoinBlockHash,
-        signed_at: model::BitcoinBlockHash,
-    ) -> (SigHash, Result<AcceptedSigHash, Error>) {
+    /// Signers only sign the sighashes of v2 inputs that they approved at
+    /// the current chain tip.
+    #[test_case(StoredSigHash::V2; "v2 input")]
+    #[test_case(StoredSigHash::V2AtAnotherChainTip; "approved at another chain tip")]
+    #[test_case(StoredSigHash::V1; "v1 input")]
+    #[tokio::test]
+    async fn bitcoin_signature_request_needs_an_approved_sighash(stored: StoredSigHash) {
+        let mut rng = get_rng();
         let context = TestContext::builder()
             .with_in_memory_storage()
             .with_mocked_clients()
             .build();
-        let db = context.get_storage_mut();
-        let mut rng = get_rng();
-        let sighash: SigHash = Faker.fake_with_rng(&mut rng);
-        let key_set_id =
-            PublicKeyXOnly::from(PublicKey::from(Keypair::new_global(&mut rng).public_key()))
-                .into();
-        db.write_bitcoin_txs_sighashes(&[model::BitcoinTxSigHash {
-            txid: Faker.fake_with_rng(&mut rng),
-            chain_tip: approved_at,
-            prevout_txid: Faker.fake_with_rng(&mut rng),
-            prevout_output_index: 0,
-            sighash,
-            prevout_type,
-            validation_result: crate::bitcoin::validation::InputValidationResult::Ok,
-            is_valid_tx: true,
-            will_sign: true,
-            key_set_id,
-        }])
-        .await
-        .unwrap();
-        let result = MemorySigner::validate_bitcoin_sign_request(
-            &db,
-            sighash.as_byte_array(),
-            signature_type,
-            &signed_at,
-        )
-        .await;
-        (sighash, result)
-    }
+        let chain_tip: model::BitcoinBlockRef = Faker.fake_with_rng(&mut rng);
+        let public_key: PublicKey = Faker.fake_with_rng(&mut rng);
 
-    #[tokio::test]
-    async fn bitcoin_sign_request_rejects_sighash_approved_at_another_chain_tip() {
-        let mut rng = get_rng();
-        let approved_at = Faker.fake_with_rng(&mut rng);
-        let signed_at = Faker.fake_with_rng(&mut rng);
-
-        let (sighash, result) = check_bitcoin_sign_request_at(
-            model::TxPrevoutType::SignersInput,
-            SignatureType::Taproot,
-            approved_at,
-            signed_at,
-        )
-        .await;
-
-        assert!(matches!(result, Err(Error::UnknownSigHash(rejected)) if rejected == sighash));
-    }
-
-    #[test_case(model::TxPrevoutType::Deposit, SignatureType::Schnorr ; "deposit-schnorr")]
-    #[test_case(model::TxPrevoutType::SignersInput, SignatureType::Taproot ; "signers-input-taproot")]
-    #[tokio::test]
-    async fn bitcoin_sign_request_accepts_matching_signature_type(
-        prevout_type: model::TxPrevoutType,
-        signature_type: SignatureType,
-    ) {
-        let (sighash, result) = check_bitcoin_sign_request(prevout_type, signature_type).await;
-        let accepted = result.expect("matching signature type should be accepted");
-        assert_eq!(accepted.sighash, sighash);
-    }
-
-    #[test_case(model::TxPrevoutType::Deposit, SignatureType::Taproot ; "deposit-taproot")]
-    #[test_case(model::TxPrevoutType::SignersInput, SignatureType::Schnorr ; "signers-input-schnorr")]
-    #[test_case(model::TxPrevoutType::Deposit, SignatureType::Frost ; "deposit-frost")]
-    #[test_case(model::TxPrevoutType::SignersInput, SignatureType::Frost ; "signers-input-frost")]
-    #[tokio::test]
-    async fn bitcoin_sign_request_rejects_mismatched_signature_type(
-        prevout_type: model::TxPrevoutType,
-        signature_type: SignatureType,
-    ) {
-        let (sighash, result) = check_bitcoin_sign_request(prevout_type, signature_type).await;
-        let error = match result {
-            Err(error) => error,
-            Ok(_) => panic!("mismatched signature type should be rejected"),
+        let key_set_id = match stored {
+            StoredSigHash::V1 => model::KeySetId::V1(public_key.into()),
+            StoredSigHash::V2 | StoredSigHash::V2AtAnotherChainTip => {
+                let key_set = sbtc::SignerKeySet::derive([public_key.into()], 1).unwrap();
+                key_set.id().into()
+            }
         };
-        assert!(matches!(
-            error,
-            Error::SignatureTypeMismatch {
-                sighash: rejected,
-                prevout_type: rejected_prevout,
-                signature_type: rejected_type,
-            } if rejected == sighash
-                && rejected_prevout == prevout_type
-                && rejected_type == signature_type
-        ));
-    }
-
-    #[test_case(
-        WstsNetMessage::NonceRequest(wsts::net::NonceRequest {
-            dkg_id: 0,
-            sign_id: 0,
-            sign_iter_id: 0,
-            message: vec![],
-            signature_type: wsts::net::SignatureType::Schnorr,
-        }); "NonceRequest")]
-    #[test_case(
-        WstsNetMessage::SignatureShareRequest(wsts::net::SignatureShareRequest {
-            dkg_id: 0,
-            sign_id: 0,
-            sign_iter_id: 0,
-            message: vec![],
-            signature_type: wsts::net::SignatureType::Schnorr,
-            nonce_responses: vec![],
-        }); "SignatureShareRequest")]
-    #[tokio::test]
-    async fn test_handle_wsts_message_non_canonical(wsts_message: WstsNetMessage) {
-        let context = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.bootstrap_signatures_required = 1;
-            })
-            .build();
-
-        let storage = context.get_storage_mut();
-        let network = InMemoryNetwork::new();
-
-        let bitcoin_chain_tip: model::BitcoinBlockHash = Faker.fake();
-
-        // Write a bitcoin block at the given height, simulating the chain tip.
-        storage
-            .write_bitcoin_block(&model::BitcoinBlock {
-                block_height: 100u64.into(),
-                parent_hash: Faker.fake(),
-                block_hash: bitcoin_chain_tip,
-            })
+        let approved_at = match stored {
+            StoredSigHash::V2AtAnotherChainTip => Faker.fake_with_rng(&mut rng),
+            StoredSigHash::V1 | StoredSigHash::V2 => chain_tip.block_hash,
+        };
+        let sighash: model::SigHash = Faker.fake_with_rng(&mut rng);
+        context
+            .get_storage_mut()
+            .write_bitcoin_txs_sighashes(&[model::BitcoinTxSigHash {
+                txid: Faker.fake_with_rng(&mut rng),
+                chain_tip: approved_at,
+                prevout_txid: Faker.fake_with_rng(&mut rng),
+                prevout_output_index: 0,
+                sighash,
+                prevout_type: model::TxPrevoutType::Deposit,
+                validation_result: crate::bitcoin::validation::InputValidationResult::Ok,
+                is_valid_tx: true,
+                will_sign: true,
+                key_set_id,
+            }])
             .await
             .unwrap();
 
-        // Create our signer instance.
+        // Sending a message fails if nothing listens for signals.
+        let _signal_receiver = context.get_signal_receiver();
+        let network = InMemoryNetwork::new();
         let mut signer = TxSignerEventLoop {
-            context,
             network: network.connect(),
-            signer_private_key: PrivateKey::new(&mut rand::rngs::OsRng),
+            signer_private_key: context.config().signer.private_key,
+            context,
             context_window: 1,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
             last_presign_block: None,
             stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
         };
+        let request = BitcoinSignatureRequest { sighash };
+        let result = signer
+            .handle_bitcoin_signature_request(&request, &chain_tip)
+            .await;
 
-        let msg = message::WstsMessage {
-            id: Txid::all_zeros().into(),
-            inner: wsts_message,
-        };
-
-        // Create a chain tip report for the message as if it was coming from a
-        // non canonical chain tip
-        let chain_tip_report = MsgChainTipReport {
-            sender_is_coordinator: true,
-            chain_tip_status: ChainTipStatus::NonCanonical,
-            chain_tip: Faker.fake(),
-        };
-
-        // We shouldn't get an error as we stop to process the message early
-        signer
-            .handle_wsts_message(&msg, Faker.fake(), &chain_tip_report)
-            .await
-            .expect("expected success");
+        match stored {
+            StoredSigHash::V2 => result.unwrap(),
+            StoredSigHash::V2AtAnotherChainTip => {
+                std::assert_matches!(result, Err(Error::UnknownSigHash(_)));
+            }
+            StoredSigHash::V1 => {
+                std::assert_matches!(result, Err(Error::InvalidSigHash(..)));
+            }
+        }
     }
 
     /// Verifies that the TxCoordinatorEventLoop::is_coordinator and
@@ -1576,11 +1009,9 @@ mod tests {
                     network: network.connect(),
                     context: context.clone(),
                     context_window: 10000,
-                    wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
                     signer_private_key: kp.secret_key().into(),
                     last_presign_block: None,
                     stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-                    bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
                 };
 
                 // The is_coordinator function checks whether the
@@ -1661,11 +1092,9 @@ mod tests {
                 network: network.connect(),
                 context: context.clone(),
                 context_window: 10000,
-                wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
                 signer_private_key: kp.secret_key().into(),
                 last_presign_block: None,
                 stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-                bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
             };
 
             // Check if the coordinator event loop says this signer is coordinator

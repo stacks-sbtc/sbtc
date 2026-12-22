@@ -7,10 +7,10 @@ use crate::{
     DEPOSIT_LOCKTIME_BLOCK_BUFFER, MAX_MEMPOOL_PACKAGE_TX_COUNT, MAX_REORG_BLOCK_COUNT,
     WITHDRAWAL_BLOCKS_EXPIRY, WITHDRAWAL_FINALITY_MIN_STACKS_BLOCKS,
     bitcoin::{
-        utxo::{SignerUtxo, SignerUtxoKeySet},
+        utxo::SignerUtxo,
         validation::{
-            DepositConfirmationStatus, DepositRequestReport, DepositRequestSigningData,
-            WithdrawalRequestReport, WithdrawalRequestStatus,
+            DepositConfirmationStatus, DepositRequestReport, WithdrawalRequestReport,
+            WithdrawalRequestStatus,
         },
     },
     error::Error,
@@ -21,6 +21,7 @@ use crate::{
             self, BitcoinBlockHash, BitcoinBlockHeight, BitcoinBlockRef, StacksBlockHash,
             StacksBlockHeight,
         },
+        util::new_signer_utxo,
     },
 };
 
@@ -95,32 +96,16 @@ struct PgSignerUtxo {
     output_index: u32,
     #[sqlx(try_from = "i64")]
     amount: u64,
-    key_set_id: model::KeySetId,
-    signer_public_keys: Vec<PublicKeyXOnly>,
-    #[sqlx(try_from = "i32")]
-    signatures_required: u16,
+    /// The key set locking the UTXO.
+    #[sqlx(flatten)]
+    key_set: PgSignerKeySet,
 }
 
-impl From<PgSignerUtxo> for SignerUtxo {
-    fn from(pg_txo: PgSignerUtxo) -> Self {
-        let key_set = match pg_txo.key_set_id {
-            model::KeySetId::V1(public_key) => SignerUtxoKeySet::V1(public_key.into()),
-            model::KeySetId::V2(_) => {
-                // These public keys were read from the signer_key_sets
-                // table, which stores derived public keys, so we build the
-                // key set from them as they are, whatever our current
-                // rules for new key sets are.
-                let public_keys = pg_txo.signer_public_keys.iter().map(Into::into);
-                let key_set =
-                    sbtc::SignerKeySet::new_unchecked(public_keys, pg_txo.signatures_required);
-                SignerUtxoKeySet::V2(key_set)
-            }
-        };
-        SignerUtxo {
-            outpoint: OutPoint::new(pg_txo.txid.into(), pg_txo.output_index),
-            amount: pg_txo.amount,
-            key_set,
-        }
+impl TryFrom<PgSignerUtxo> for SignerUtxo {
+    type Error = Error;
+    fn try_from(pg_txo: PgSignerUtxo) -> Result<Self, Self::Error> {
+        let outpoint = OutPoint::new(pg_txo.txid.into(), pg_txo.output_index);
+        new_signer_utxo(outpoint, pg_txo.amount, &pg_txo.key_set.into())
     }
 }
 
@@ -271,6 +256,8 @@ impl PgRead {
               , bo.output_index
               , bo.amount
               , sks.key_set_id
+              , sks.script_version
+              , sks.script_pubkey
               , sks.signer_public_keys
               , sks.signatures_required
             FROM sbtc_signer.bitcoin_tx_outputs AS bo
@@ -293,7 +280,7 @@ impl PgRead {
         .await
         .map_err(Error::SqlxQuery)?;
 
-        Ok(pg_utxo.map(SignerUtxo::from))
+        pg_utxo.map(SignerUtxo::try_from).transpose()
     }
 
     /// Return the height of the earliest block in which a donation UTXO
@@ -1321,40 +1308,30 @@ impl PgRead {
             None => DepositConfirmationStatus::Unconfirmed,
         };
 
-        let signing_data = match summary.key_set_id {
-            model::KeySetId::V1(key) => {
-                let dkg_shares = Self::get_encrypted_dkg_shares(executor, key).await?;
-                DepositRequestSigningData::V1 {
-                    signers_public_key: key.into(),
-                    dkg_shares_status: dkg_shares.map(|shares| shares.dkg_shares_status),
-                    recipient: summary.recipient,
-                }
-            }
-            model::KeySetId::V2(_) => {
-                let script: bitcoin::ScriptBuf = summary.deposit_script.clone().into();
-                let recipient = summary.recipient.clone().into();
-                let max_fee = u64::from_be_bytes(summary.max_fee);
-                let inputs =
-                    sbtc::deposits::DepositScriptInputsV2::parse(&script, recipient, max_fee)?;
-                DepositRequestSigningData::V2 {
-                    key_set: inputs.signer_key_set,
-                    recipient: summary.recipient,
-                }
-            }
-        };
+        let outpoint = OutPoint::new((*txid).into(), output_index);
+        if summary.key_set_id.version() == model::KeySetVersion::V1 {
+            return Err(Error::V1DepositNotSupported(outpoint));
+        }
+
+        let deposit_script: bitcoin::ScriptBuf = summary.deposit_script.into();
+        let recipient = summary.recipient.clone().into();
+        let max_fee = u64::from_be_bytes(summary.max_fee);
+        let inputs =
+            sbtc::deposits::DepositScriptInputsV2::parse(&deposit_script, recipient, max_fee)?;
 
         Ok(Some(DepositRequestReport {
             status,
             can_sign: summary.can_sign,
             can_accept: summary.can_accept,
             amount: summary.amount,
-            max_fee: u64::from_be_bytes(summary.max_fee),
+            max_fee,
             lock_time: bitcoin::relative::LockTime::from_consensus(summary.lock_time)
                 .map_err(Error::DisabledLockTime)?,
-            outpoint: bitcoin::OutPoint::new((*txid).into(), output_index),
-            deposit_script: summary.deposit_script.into(),
+            outpoint,
+            deposit_script,
             reclaim_script_hash: summary.reclaim_script_hash,
-            signing_data,
+            key_set: inputs.signer_key_set,
+            recipient: summary.recipient,
         }))
     }
 

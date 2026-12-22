@@ -41,13 +41,11 @@ use signer::bitcoin::utxo::InputSigners;
 use signer::bitcoin::utxo::SbtcRequests;
 use signer::bitcoin::utxo::SignerBtcState;
 use signer::bitcoin::utxo::SignerUtxo;
-use signer::bitcoin::utxo::SignerUtxoKeySet;
 use signer::bitcoin::utxo::TxDeconstructor as _;
 use signer::bitcoin::utxo::UnsignedTransaction;
 use signer::bitcoin::validation::WithdrawalValidationResult;
 use signer::block_observer;
 use signer::block_observer::Deposit;
-use signer::codec::Encode as _;
 use signer::config::DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS;
 use signer::config::NetworkKind;
 use signer::context::Context as _;
@@ -55,7 +53,6 @@ use signer::context::SbtcLimits;
 use signer::emily_client::EmilyClient;
 use signer::keys::PrivateKey;
 use signer::keys::PublicKey;
-use signer::keys::SignerScriptPubKey as _;
 use signer::stacks::api::MockStacksInteract;
 use signer::stacks::api::SignerSetInfo;
 use signer::stacks::wallet::SignerWallet;
@@ -69,20 +66,15 @@ use signer::storage::model::BitcoinBlockRef;
 use signer::storage::model::BitcoinTxRef;
 use signer::storage::model::BitcoinTxSigHash;
 use signer::storage::model::BitcoinWithdrawalOutput;
-use signer::storage::model::DkgSharesStatus;
-use signer::storage::model::EncryptedDkgShares;
 use signer::storage::model::KeyRotationEvent;
-use signer::storage::model::KeySetVersion;
 use signer::storage::model::QualifiedRequestId;
 use signer::storage::postgres::PgStore;
 use signer::testing::context::TestContext;
 use signer::testing::context::*;
-use signer::testing::dummy::Unit;
 use signer::testing::set_witness_data_for_key_sets;
 use testing_emily_client::apis::configuration::ApiKey as TestingEmilyApiKey;
 use testing_emily_client::apis::configuration::Configuration as TestingEmilyApiConfiguration;
 
-use crate::utxo_construction::make_deposit_request;
 use crate::utxo_construction::make_v2_deposit_request;
 use crate::utxo_construction::make_withdrawal;
 
@@ -229,16 +221,16 @@ pub async fn set_withdrawal_status<S, B, E>(ctx: &mut MockedStacksContext<S, B, 
     .await;
 }
 
-/// A signer set, with the keys that sign for v1 and v2 inputs.
+/// A signer set, with the keys that sign for its inputs.
 #[derive(Clone)]
 pub struct TestSignerSet {
-    /// The signer object. Its public key is the v1 aggregate key, so it
-    /// signs for v1 inputs on behalf of all the signers.
+    /// The signer object. Its public key is the sum of the public keys in
+    /// `keys`, and it stands in for the current signer in tests.
     pub signer: Recipient,
     /// The public keys of the signer set.
     pub keys: Vec<PublicKey>,
     /// The keypair for each key in `keys`, in the same order, used to
-    /// sign for v2 inputs. This is empty when the private keys are unknown.
+    /// sign transaction inputs. This is empty when the private keys are unknown.
     pub keypairs: Vec<Keypair>,
     /// The signature threshold of the signer set. It is the threshold of
     /// the v2 key set and of [`TestSweepSetup2::signatures_required`].
@@ -299,41 +291,30 @@ impl TestSignerSet {
             .collect()
     }
 
-    /// Return the key set of the given version that locks a signers' UTXO.
-    pub fn utxo_key_set(&self, version: KeySetVersion) -> SignerUtxoKeySet {
-        match version {
-            KeySetVersion::V1 => SignerUtxoKeySet::V1(self.signer.keypair.x_only_public_key().0),
-            KeySetVersion::V2 => SignerUtxoKeySet::V2(self.v2_key_set()),
-        }
+    /// Return the scriptPubKey of a signers' UTXO.
+    pub fn script_pubkey(&self) -> ScriptBuf {
+        self.v2_key_set().script_pubkey()
     }
 
-    /// Return the scriptPubKey of a signers' UTXO locked by the key set of
-    /// the given version.
-    pub fn script_pubkey(&self, version: KeySetVersion) -> ScriptBuf {
-        match self.utxo_key_set(version) {
-            SignerUtxoKeySet::V1(public_key) => public_key.signers_script_pubkey(),
-            SignerUtxoKeySet::V2(key_set) => key_set.script_pubkey(),
-        }
-    }
-
-    /// Return the address of a signers' UTXO locked by the v2 key set.
+    /// Return the address of a signers' UTXO.
     pub fn address_v2(&self) -> Address {
-        let script_pubkey = self.script_pubkey(KeySetVersion::V2);
+        let script_pubkey = self.script_pubkey();
         Address::from_script(&script_pubkey, bitcoin::Network::Regtest).unwrap()
     }
 
-    /// Return the UTXOs locked by the key set of the given version.
-    pub fn get_utxos(&self, rpc: &Client, version: KeySetVersion) -> Vec<Utxo> {
-        let script_pubkey = self.script_pubkey(version);
+    /// Return the UTXOs locked by the signer set's key set.
+    pub fn get_utxos(&self, rpc: &Client) -> Vec<Utxo> {
+        let script_pubkey = self.script_pubkey();
         let descriptor = format!("raw({})", script_pubkey.to_hex_string());
         rpc.scan_tx_out_set_blocking(&[ScanTxOutRequest::Single(descriptor)])
             .unwrap()
             .unspents
     }
 
-    /// Return the total amount of the UTXOs locked by the v2 key set.
+    /// Return the total amount of the UTXOs locked by the signer set's key
+    /// set.
     pub fn get_balance(&self, rpc: &Client) -> Amount {
-        self.get_utxos(rpc, KeySetVersion::V2)
+        self.get_utxos(rpc)
             .into_iter()
             .map(|utxo| utxo.amount)
             .sum()
@@ -342,8 +323,7 @@ impl TestSignerSet {
     /// Sign every input of the given transaction with this signer set's
     /// keys and set its witness data.
     pub fn set_witness_data(&self, unsigned: &mut UnsignedTransaction) {
-        let v2_keypairs = self.v2_signing_keypairs();
-        set_witness_data_for_key_sets(unsigned, &self.signer.keypair, &v2_keypairs);
+        set_witness_data_for_key_sets(unsigned, &self.v2_signing_keypairs());
     }
 
     pub fn aggregate_key(&self) -> PublicKey {
@@ -369,27 +349,6 @@ impl TestSignerSet {
             SignerWallet::new(&self.keys, signatures_required, NetworkKind::Regtest, 0).unwrap();
         wallet.address().clone()
     }
-}
-
-/// Set the dkg_shares_status of the shares associated with the given
-/// aggregate key to the given status.
-pub async fn set_verification_status(
-    db: &PgStore,
-    aggregate_key: PublicKey,
-    status: DkgSharesStatus,
-) {
-    sqlx::query(
-        r#"
-        UPDATE sbtc_signer.dkg_shares
-        SET dkg_shares_status = $1
-        WHERE aggregate_key = $2
-        "#,
-    )
-    .bind(status)
-    .bind(aggregate_key)
-    .execute(db.pool())
-    .await
-    .unwrap();
 }
 
 /// The information about a sweep transaction that has been confirmed.
@@ -423,8 +382,7 @@ pub struct SweepAmounts {
     pub amount: u64,
     /// The maximum fee that the request pays, in sats.
     pub max_fee: u64,
-    /// Whether the request is a withdrawal or a deposit, and the version of
-    /// the key set locking a deposit.
+    /// Whether the request is a withdrawal or a deposit.
     pub kind: SweepRequestKind,
 }
 
@@ -433,22 +391,8 @@ pub struct SweepAmounts {
 pub enum SweepRequestKind {
     /// A withdrawal request.
     Withdrawal,
-    /// A deposit locked by the signers' v1 aggregate key.
-    DepositV1,
     /// A deposit locked by the signers' v2 key set.
     DepositV2,
-}
-
-impl SweepRequestKind {
-    /// Return the version of the key set locking a deposit, or `None` for
-    /// a withdrawal.
-    pub fn deposit_version(self) -> Option<KeySetVersion> {
-        match self {
-            Self::Withdrawal => None,
-            Self::DepositV1 => Some(KeySetVersion::V1),
-            Self::DepositV2 => Some(KeySetVersion::V2),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -497,32 +441,14 @@ pub struct TestSweepSetup2 {
     /// This value affects whether a request is considered "accepted".
     /// During validation, a signer won't sign a transaction if it is not
     /// considered accepted but the collection of signers. Note that this
-    /// threshold is the bitcoin signature threshold, which for v1 matches
-    /// the signatures required on stacks.
+    /// threshold is both the bitcoin signature threshold and the number of
+    /// signatures required on stacks.
     pub signatures_required: u16,
     /// The bitcoin client to use when needed
     pub client: BitcoinCoreClient,
-    /// The version of the key set locking the signers' UTXO that the sweep
-    /// transaction spends.
-    pub signer_utxo_version: KeySetVersion,
-    /// The version of the key set locking the signers' UTXO that the sweep
-    /// transaction creates.
-    pub signer_output_version: KeySetVersion,
     /// The `OP_RETURN` version of the sweep transaction, which determines
     /// how its fee is assessed to each request.
     pub op_return_version: OpReturnVersion,
-}
-
-/// The versions of the key sets locking the signers' UTXOs that the sweep
-/// transaction in a [`TestSweepSetup2`] spends and creates.
-#[derive(Debug, Clone, Copy)]
-pub struct SignerUtxoVersions {
-    /// The version of the key set locking the signers' UTXO that the sweep
-    /// transaction spends.
-    pub signer_utxo: KeySetVersion,
-    /// The version of the key set locking the signers' UTXO that the sweep
-    /// transaction creates.
-    pub signer_output: KeySetVersion,
 }
 
 impl TestSweepSetup2 {
@@ -537,48 +463,24 @@ impl TestSweepSetup2 {
     /// 3. Someone on the stacks network creates a withdrawal request to
     ///    sweep out funds.
     /// 4. Generate a set of "signer keys" that kinda represent the
-    ///    signers. v1 inputs can be signed using only the private keys of
-    ///    the "signer" from (1), while v2 inputs are signed with the signer
-    ///    set's `keypairs`.
-    ///
-    /// The signers' UTXOs are locked by the v2 key set. Use
-    /// [`Self::new_setup_with_key_sets`] to lock them with the v1 aggregate
-    /// key.
+    ///    signers. The signers' UTXOs are locked by the v2 key set, and
+    ///    inputs are signed with the signer set's `keypairs`.
     pub fn new_setup(
         signers: TestSignerSet,
         client: BitcoinCoreClient,
         faucet: &Faucet,
         amounts: &[SweepAmounts],
     ) -> Self {
-        let versions = SignerUtxoVersions {
-            signer_utxo: KeySetVersion::V2,
-            signer_output: KeySetVersion::V2,
-        };
-        Self::new_setup_with_key_sets(signers, client, faucet, amounts, versions)
-    }
-
-    /// Construct a new TestSweepSetup2 like [`Self::new_setup`], except
-    /// that the signers' UTXOs that the sweep spends and creates are locked
-    /// by key sets of the given versions.
-    pub fn new_setup_with_key_sets(
-        signers: TestSignerSet,
-        client: BitcoinCoreClient,
-        faucet: &Faucet,
-        amounts: &[SweepAmounts],
-        versions: SignerUtxoVersions,
-    ) -> Self {
-        let signer = &signers.signer;
         let rpc = faucet.rpc;
-        let signers_public_key = signer.keypair.x_only_public_key().0;
 
         let depositors: Vec<_> = amounts
             .iter()
-            .filter_map(|dep| Some((dep, dep.kind.deposit_version()?)))
-            .map(|(dep, version)| {
+            .filter(|dep| dep.kind == SweepRequestKind::DepositV2)
+            .map(|dep| {
                 more_asserts::assert_lt!(dep.amount, 50_000_000);
                 let depositor = Recipient::new(AddressType::P2tr);
                 faucet.send_to(50_000_000, &depositor.address);
-                (depositor, *dep, version)
+                (depositor, *dep)
             })
             .collect();
         // Each send spends the change from the faucet's previous send, and
@@ -588,24 +490,18 @@ impl TestSweepSetup2 {
 
         // Start off with some initial UTXOs to work with.
 
-        let signers_script_pubkey = signers.script_pubkey(versions.signer_utxo);
+        let signers_script_pubkey = signers.script_pubkey();
         let donation = faucet.send_to_script(Amount::ONE_BTC.to_sat(), signers_script_pubkey);
         let donation_block_hash = faucet.generate_blocks(1)[0];
 
         let mut deposits = Vec::new();
 
-        for (depositor, SweepAmounts { amount, max_fee, .. }, version) in depositors {
+        let key_set = signers.v2_key_set();
+        for (depositor, SweepAmounts { amount, max_fee, .. }) in depositors {
             // Now lets make a deposit transaction and submit it
             let utxo = depositor.get_utxos(rpc, None).pop().unwrap();
-            let (deposit_tx, deposit_request, deposit_info) = match version {
-                KeySetVersion::V1 => {
-                    make_deposit_request(&depositor, amount, utxo, max_fee, signers_public_key)
-                }
-                KeySetVersion::V2 => {
-                    let key_set = signers.v2_key_set();
-                    make_v2_deposit_request(&depositor, amount, utxo, max_fee, &key_set)
-                }
-            };
+            let (deposit_tx, deposit_request, deposit_info) =
+                make_v2_deposit_request(&depositor, amount, utxo, max_fee, &key_set);
 
             rpc.send_raw_transaction(&deposit_tx).unwrap();
             deposits.push((deposit_tx, deposit_request, deposit_info));
@@ -677,19 +573,8 @@ impl TestSweepSetup2 {
             withdrawals,
             withdrawal_sender: PrincipalData::from(StacksAddress::burn_address(false)),
             client,
-            signer_utxo_version: versions.signer_utxo,
-            signer_output_version: versions.signer_output,
             op_return_version: OpReturnVersion::V1,
         }
-    }
-
-    /// Return the scriptPubKeys of the signers' UTXOs that the sweep
-    /// transaction spends and creates.
-    fn signers_script_pubkeys(&self) -> HashSet<ScriptBuf> {
-        [self.signer_utxo_version, self.signer_output_version]
-            .into_iter()
-            .map(|version| self.signers.script_pubkey(version))
-            .collect()
     }
 
     /// Return the expected deposit request that our internal EmilyClient
@@ -787,7 +672,7 @@ impl TestSweepSetup2 {
         let rpc = self.client.inner_client();
         // Okay now we try to peg-in the deposit by making a transaction.
         // Let's start by getting the signer's sole UTXO.
-        let mut signer_utxos = self.signers.get_utxos(rpc, self.signer_utxo_version);
+        let mut signer_utxos = self.signers.get_utxos(rpc);
         let signer_utxo = signer_utxos.pop().unwrap();
 
         let outpoint = OutPoint::new(signer_utxo.txid, signer_utxo.vout);
@@ -816,11 +701,11 @@ impl TestSweepSetup2 {
                 .collect(),
             withdrawals,
             signer_state: SignerBtcState {
-                output_key_set: self.signers.utxo_key_set(self.signer_output_version),
+                output_key_set: self.signers.v2_key_set(),
                 utxo: SignerUtxo {
                     outpoint: OutPoint::new(signer_utxo.txid, signer_utxo.vout),
                     amount: signer_utxo.amount.to_sat(),
-                    key_set: self.signers.utxo_key_set(self.signer_utxo_version),
+                    key_set: self.signers.v2_key_set(),
                 },
                 fee_rate: 10.0,
                 last_fees,
@@ -913,7 +798,7 @@ impl TestSweepSetup2 {
             chain_tip: sweep.block_hash.into(),
             prevout_txid: self.donation.txid.into(),
             prevout_output_index: self.donation.vout,
-            key_set_id: self.signers.utxo_key_set(self.signer_utxo_version).id(),
+            key_set_id: self.signers.v2_key_set().id().into(),
             will_sign: true,
             is_valid_tx: true,
             validation_result: signer::bitcoin::validation::InputValidationResult::Ok,
@@ -928,10 +813,7 @@ impl TestSweepSetup2 {
                 chain_tip: sweep.block_hash.into(),
                 prevout_txid: request.outpoint.txid.into(),
                 prevout_output_index: request.outpoint.vout,
-                key_set_id: match &request.signers_public_key {
-                    utxo::DepositSigningKey::V1(key) => model::KeySetId::V1(key.into()),
-                    utxo::DepositSigningKey::V2 { key_set, .. } => key_set.id().into(),
-                },
+                key_set_id: request.key_set.id().into(),
                 will_sign: true,
                 is_valid_tx: true,
                 validation_result: signer::bitcoin::validation::InputValidationResult::Ok,
@@ -986,7 +868,7 @@ impl TestSweepSetup2 {
         db.write_bitcoin_block(&block).await.unwrap();
         db.write_bitcoin_transaction(&bitcoin_tx_ref).await.unwrap();
 
-        let signer_script_pubkeys = self.signers_script_pubkeys();
+        let signer_script_pubkeys = HashSet::from([self.signers.script_pubkey()]);
 
         for prevout in sweep.tx_info.to_inputs(&signer_script_pubkeys) {
             db.write_tx_prevout(&prevout).await.unwrap();
@@ -1087,49 +969,6 @@ impl TestSweepSetup2 {
                 .await
                 .unwrap();
         }
-    }
-
-    /// We need to have a row in the dkg_shares table for the scriptPubKey
-    /// associated with the signers aggregate key.
-    pub async fn store_dkg_shares(&self, db: &PgStore) {
-        let num_signers = self.signers.keys.len() as u32;
-        let aggregate_key: PublicKey = self.signers.signer.keypair.public_key().into();
-        let private_shares = wsts::traits::SignerState {
-            id: 0,
-            key_ids: self
-                .signers
-                .keys
-                .iter()
-                .enumerate()
-                .map(|(id, _)| id as u32 + 1)
-                .collect(),
-            num_keys: num_signers,
-            num_parties: num_signers,
-            threshold: self.signatures_required as u32,
-            group_key: aggregate_key.into(),
-            party_state: Unit.fake_with_rng(&mut OsRng),
-        };
-        let encoded = private_shares.encode_to_vec();
-        let signer_private_key = self.signers.private_key().to_bytes();
-
-        let encrypted_private_shares =
-            wsts::util::encrypt(&signer_private_key, &encoded, &mut OsRng)
-                .expect("failed to encrypt");
-        let public_shares: BTreeMap<u32, wsts::net::DkgPublicShares> = BTreeMap::new();
-
-        let shares = EncryptedDkgShares {
-            script_pubkey: aggregate_key.signers_script_pubkey().into(),
-            tweaked_aggregate_key: aggregate_key.signers_tweaked_pubkey().unwrap(),
-            encrypted_private_shares,
-            public_shares: public_shares.encode_to_vec(),
-            aggregate_key,
-            signer_set_public_keys: self.signers.keys.clone(),
-            signature_share_threshold: self.signatures_required,
-            dkg_shares_status: DkgSharesStatus::Verified,
-            started_at_bitcoin_block_hash: self.deposit_block_hash.into(),
-            started_at_bitcoin_block_height: 0u64.into(),
-        };
-        db.write_encrypted_dkg_shares(&shares).await.unwrap();
     }
 
     /// Store the signer set's v2 key set in the database, so that we have a

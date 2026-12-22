@@ -56,14 +56,12 @@ use crate::context::Context;
 use crate::context::SbtcLimits;
 use crate::error::Error;
 use crate::keys::PublicKey;
-use crate::keys::PublicKeyXOnly;
-use crate::keys::SignerScriptPubKey as _;
 use crate::proto;
 use crate::stacks::api::SignerSetInfo;
-use crate::storage::DbRead as _;
 use crate::storage::model;
 use crate::storage::model::BitcoinTxId;
 use crate::storage::model::KeySetId;
+use crate::storage::model::KeySetVersion;
 use crate::storage::model::QualifiedRequestId;
 use crate::storage::model::ScriptPubKey;
 use crate::storage::model::SignerVotes;
@@ -118,12 +116,6 @@ pub const PROTOBUF_ENCODED_SIZE_OVERHEAD: usize = 2;
 
 /// The available size for encoded withdrawal IDs in OP_RETURN
 pub(super) const OP_RETURN_AVAILABLE_SIZE: usize = OP_RETURN_MAX_SIZE - OP_RETURN_HEADER_SIZE;
-
-/// A dummy Schnorr signature.
-static DUMMY_SIGNATURE: LazyLock<Signature> = LazyLock::new(|| Signature {
-    signature: secp256k1::schnorr::Signature::from_slice(&[0; 64]).unwrap(),
-    sighash_type: TapSighashType::All,
-});
 
 /// A dummy Schnorr signature for v2 signing.
 static V2_DUMMY_SIGNATURE: LazyLock<Signature> = LazyLock::new(|| Signature {
@@ -372,7 +364,7 @@ pub struct SignerBtcState {
     /// The current market fee rate in sat/vByte.
     pub fee_rate: f64,
     /// The key material and version for newly-created signer outputs.
-    pub output_key_set: SignerUtxoKeySet,
+    pub output_key_set: SignerKeySet,
     /// The total fee amount and the fee rate for the last transaction that
     /// used this UTXO as an input.
     pub last_fees: Option<Fees>,
@@ -427,7 +419,7 @@ impl SbtcRequests {
         let max_votes_against = self.reject_capacity();
         let signer_input_vsize = self.signer_state.utxo.input_vsize();
         let max_signer_input_vsize =
-            signer_input_vsize.max(self.signer_state.output_key_set.input_vsize());
+            signer_input_vsize.max(self::signer_input_vsize(&self.signer_state.output_key_set));
         let request_preprocessor = RequestPreprocessor {
             sbtc_limits: &self.sbtc_limits,
             fee_rate: self.signer_state.fee_rate,
@@ -560,28 +552,11 @@ pub struct DepositRequest {
     pub deposit_script: ScriptBuf,
     /// The hash of the reclaim script for the deposit.
     pub reclaim_script_hash: TaprootScriptHash,
-    /// The signing scheme and key material needed to spend the deposit.
-    ///
-    /// V1 deposits contain the aggregate x-only public key used for WSTS
-    /// signing. V2 deposits contain the independent signer key set and the
-    /// recipient needed to construct the preimage committed to by the
-    /// deposit script.
-    pub signers_public_key: DepositSigningKey,
-}
-
-/// Identifies the signing scheme and key material locking a deposit.
-#[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DepositSigningKey {
-    /// A v1 WSTS aggregate x-only public key.
-    V1(XOnlyPublicKey),
-    /// A v2 key set using independent signatures.
-    V2 {
-        /// The validated key set in the deposit script's `multi_a` script.
-        key_set: SignerKeySet,
-        /// The Stacks principal committed to by the deposit script. The
-        /// deposit-data preimage is derived from it and the max fee.
-        recipient: StacksPrincipal,
-    },
+    /// The key set in the deposit script's `multi_a` script.
+    pub key_set: SignerKeySet,
+    /// The Stacks principal committed to by the deposit script. The
+    /// deposit-data preimage is derived from it and the max fee.
+    pub recipient: StacksPrincipal,
 }
 
 /// The signers in the current signer set that can sign for an input, and
@@ -638,28 +613,15 @@ impl InputSigners {
 }
 
 impl DepositRequest {
-    /// Return the unspendable internal key used by this deposit version.
-    fn internal_key(&self) -> XOnlyPublicKey {
-        match &self.signers_public_key {
-            DepositSigningKey::V1(_) => *sbtc::UNSPENDABLE_TAPROOT_KEY,
-            DepositSigningKey::V2 { .. } => *sbtc::V2_UNSPENDABLE_TAPROOT_KEY,
-        }
-    }
-
     /// Create a transaction input with a correctly-sized witness for fee
-    /// estimation. The v2 witness is intentionally not valid for broadcast.
+    /// estimation. The witness is intentionally not valid for broadcast.
     fn as_tx_input(&self) -> TxIn {
+        let signatures = dummy_threshold_signatures(&self.key_set, *V2_DUMMY_SIGNATURE);
         TxIn {
             previous_output: self.outpoint,
             script_sig: ScriptBuf::new(),
             sequence: Sequence(0),
-            witness: match &self.signers_public_key {
-                DepositSigningKey::V1(_) => self.construct_v1_witness_data(*DUMMY_SIGNATURE),
-                DepositSigningKey::V2 { key_set, recipient } => {
-                    let signatures = dummy_threshold_signatures(key_set, *V2_DUMMY_SIGNATURE);
-                    self.construct_v2_witness_data(key_set, recipient, &signatures)
-                }
-            },
+            witness: self.construct_v2_witness_data(&signatures),
         }
     }
 
@@ -667,7 +629,7 @@ impl DepositRequest {
     fn as_tx_out(&self) -> TxOut {
         let ver = LeafVersion::TapScript;
         let merkle_root = self.construct_taproot_info(ver).merkle_root();
-        let internal_key = self.internal_key();
+        let internal_key = *sbtc::V2_UNSPENDABLE_TAPROOT_KEY;
 
         TxOut {
             value: Amount::from_sat(self.amount),
@@ -675,46 +637,9 @@ impl DepositRequest {
         }
     }
 
-    /// Construct the witness data for the taproot script of the deposit.
-    ///
-    /// Deposit UTXOs are taproot spend with a "null" key spend path,
-    /// a deposit script-path spend, and a reclaim script-path spend. This
-    /// function creates the witness data for the deposit script-path
-    /// spend where the script takes only one piece of data as input, the
-    /// signature. The deposit script is:
-    ///
-    /// ```text
-    ///   <data> OP_DROP <public-key> OP_CHECKSIG
-    /// ```
-    ///
-    /// where `<data>` is the stacks deposit address and <pubkey_hash> is
-    /// given by self.signers_public_key. The public key used for key-path
-    /// spending is self.taproot_public_key, and is supposed to be a dummy
-    /// public key.
-    pub fn construct_v1_witness_data(&self, signature: Signature) -> Witness {
-        let ver = LeafVersion::TapScript;
-        let taproot = self.construct_taproot_info(ver);
-
-        // TaprootSpendInfo::control_block returns None if the key given,
-        // (script, version), is not in the tree. But this key is definitely
-        // in the tree (see the variable leaf1 in the `construct_taproot_info`
-        // function).
-        let control_block = taproot
-            .control_block(&(self.deposit_script.clone(), ver))
-            .expect("We just inserted the deposit script into the tree");
-
-        let witness_data = [
-            signature.to_vec(),
-            self.deposit_script.to_bytes(),
-            control_block.serialize(),
-        ];
-        Witness::from_slice(&witness_data)
-    }
-
-    /// Return the 32-byte preimage that a v2 deposit script commits to,
-    /// given the recipient it commits to.
-    fn deposit_data_preimage(&self, recipient: &StacksPrincipal) -> [u8; 32] {
-        sbtc::deposits::deposit_data_preimage(self.max_fee, recipient)
+    /// Return the 32-byte preimage that the deposit script commits to.
+    fn deposit_data_preimage(&self) -> [u8; 32] {
+        sbtc::deposits::deposit_data_preimage(self.max_fee, &self.recipient)
     }
 
     /// Construct the witness for the v2 deposit script-path spend.
@@ -726,8 +651,6 @@ impl DepositRequest {
     /// the deposit-data preimage, the script, and the control block.
     fn construct_v2_witness_data(
         &self,
-        key_set: &SignerKeySet,
-        recipient: &StacksPrincipal,
         signatures: &BTreeMap<XOnlyPublicKey, Signature>,
     ) -> Witness {
         let ver = LeafVersion::TapScript;
@@ -741,8 +664,8 @@ impl DepositRequest {
             .control_block(&(self.deposit_script.clone(), ver))
             .expect("We just inserted the deposit script into the tree");
 
-        let mut witness_data = multi_a_signatures(key_set, signatures);
-        witness_data.push(self.deposit_data_preimage(recipient).to_vec());
+        let mut witness_data = multi_a_signatures(&self.key_set, signatures);
+        witness_data.push(self.deposit_data_preimage().to_vec());
         witness_data.push(self.deposit_script.to_bytes());
         witness_data.push(control_block.serialize());
         Witness::from_slice(&witness_data)
@@ -761,39 +684,38 @@ impl DepositRequest {
         // never panic.
         let node =
             NodeInfo::combine(leaf1, leaf2).expect("This tree depth greater than max of 128");
-        let internal_key = self.internal_key();
+        let internal_key = *sbtc::V2_UNSPENDABLE_TAPROOT_KEY;
 
         TaprootSpendInfo::from_node_info(SECP256K1, internal_key, node)
     }
 
     /// Try convert from a model::DepositRequest with some additional info.
+    ///
+    /// This returns an error for v1 deposits, since the signers can no
+    /// longer sign for them.
     pub fn from_model(
         request: model::DepositRequest,
         votes: SignerVotes,
         input_signers: InputSigners,
     ) -> Result<Self, Error> {
-        let signers_public_key = match request.key_set_id {
-            KeySetId::V1(public_key) => DepositSigningKey::V1(public_key.into()),
-            KeySetId::V2(_) => {
-                let script = ScriptBuf::from_bytes(request.spend_script.clone());
-                let recipient = request.recipient.clone().into();
-                let inputs = DepositScriptInputsV2::parse(&script, recipient, request.max_fee)?;
+        let outpoint = request.outpoint();
+        if request.key_set_id.version() == KeySetVersion::V1 {
+            return Err(Error::V1DepositNotSupported(outpoint));
+        }
+        let script = ScriptBuf::from_bytes(request.spend_script.clone());
+        let recipient = request.recipient.clone().into();
+        let inputs = DepositScriptInputsV2::parse(&script, recipient, request.max_fee)?;
 
-                DepositSigningKey::V2 {
-                    key_set: inputs.signer_key_set,
-                    recipient: request.recipient.clone(),
-                }
-            }
-        };
         Ok(Self {
-            outpoint: request.outpoint(),
+            outpoint,
             max_fee: request.max_fee,
             signer_bitmap: votes.into(),
             input_signers,
             amount: request.amount,
-            deposit_script: ScriptBuf::from_bytes(request.spend_script),
+            deposit_script: script,
             reclaim_script_hash: request.reclaim_script_hash,
-            signers_public_key,
+            key_set: inputs.signer_key_set,
+            recipient: request.recipient,
         })
     }
 }
@@ -1016,96 +938,49 @@ impl<'a> Requests<'a> {
 /// This object is useful for transforming the UTXO into valid input and
 /// output in another transaction. Some notes:
 ///
-/// This struct assumes that each signer UTXO uses Taproot. Version 1 UTXOs
-/// use a key-path spend, while version 2 UTXOs use a `multi_a` script-path
-/// spend.
+/// This struct assumes that each signer UTXO uses Taproot and is spent
+/// through a `multi_a` script path.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SignerUtxo {
     /// The outpoint of the signers' UTXO
     pub outpoint: OutPoint,
     /// The amount associated with the above UTXO
     pub amount: u64,
-    /// The key-set version and signing material controlling this UTXO.
-    pub key_set: SignerUtxoKeySet,
+    /// The `multi_a` signer key set controlling this UTXO.
+    pub key_set: SignerKeySet,
 }
 
-/// The version-specific signer set used to authorize Bitcoin transactions.
+/// The signer set used to authorize Bitcoin transactions.
 ///
 /// This type keeps the signer identity keys used for request votes together
 /// with the Bitcoin spending material derived from the same active set.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BitcoinSignerSet {
-    /// A legacy signer set that produces a threshold WSTS signature.
-    V1 {
-        /// The aggregate key in the registry, which locks the next signer
-        /// UTXO.
-        ///
-        /// The signer set and threshold below come from the latest verified
-        /// DKG shares instead. Taking this key from the registry prevents an
-        /// in-flight rotation from changing the signer UTXO early.
-        aggregate_key: PublicKey,
-        /// The signer identity keys whose request votes are authoritative.
-        signer_public_keys: BTreeSet<PublicKey>,
-        /// The number of signer approvals and signature shares required.
-        signatures_required: u16,
-    },
-    /// A signer set that produces independent BIP340 signatures.
-    V2 {
-        /// The signer identity keys whose request votes are authoritative.
-        signer_public_keys: BTreeSet<PublicKey>,
-        /// The validated, derived Bitcoin spending key set.
-        key_set: SignerKeySet,
-    },
+pub struct BitcoinSignerSet {
+    /// The signer identity keys whose request votes are authoritative.
+    pub signer_public_keys: BTreeSet<PublicKey>,
+    /// The validated, derived Bitcoin spending key set. It locks the next
+    /// signer UTXO.
+    pub key_set: SignerKeySet,
 }
 
 impl BitcoinSignerSet {
-    /// Load the signer set that authorizes Bitcoin transactions at the
-    /// given chain tip.
-    ///
-    /// Before v2 activation, the latest verified DKG shares give the signer
-    /// set and threshold, and the aggregate key in the registry locks the
-    /// next signer UTXO. At and after activation, the registry signer set
-    /// is authoritative and no DKG material is required.
-    pub async fn load<C>(ctx: &C, chain_tip: &model::BitcoinBlockRef) -> Result<Self, Error>
+    /// Load the signer set that authorizes Bitcoin transactions, which is
+    /// the signer set in the registry.
+    pub fn load<C>(ctx: &C) -> Result<Self, Error>
     where
         C: Context,
     {
-        let signer_set_info = ctx
-            .state()
+        ctx.state()
             .registry_signer_set_info()
-            .ok_or(Error::NoKeyRotationEvent)?;
-        let v2_signing_is_active = ctx
-            .config()
-            .signer
-            .is_v2_signing_active(chain_tip.block_height);
-
-        if v2_signing_is_active {
-            return Self::new_v2(signer_set_info);
-        }
-
-        let aggregate_key = signer_set_info
-            .aggregate_key
-            .v1_public_key()
-            .ok_or(Error::NoKeyRotationEvent)?;
-        let shares = ctx
-            .get_storage()
-            .get_latest_verified_dkg_shares()
-            .await?
-            .ok_or(Error::NoVerifiedDkgShares)?;
-
-        Ok(Self::V1 {
-            aggregate_key,
-            signer_public_keys: shares.signer_set_public_keys(),
-            signatures_required: shares.signature_share_threshold,
-        })
+            .ok_or(Error::NoKeyRotationEvent)
+            .and_then(Self::new)
     }
 
-    /// Construct a v2 Bitcoin signer set from the signer set in the
-    /// registry.
+    /// Construct a Bitcoin signer set from the signer set in the registry.
     ///
-    /// The registry's aggregate-key field is not used, since a v2 key set
+    /// The registry's aggregate-key field is not used, since the key set
     /// is derived from the signer identity keys and the threshold.
-    pub fn new_v2(signer_set_info: SignerSetInfo) -> Result<Self, Error> {
+    pub fn new(signer_set_info: SignerSetInfo) -> Result<Self, Error> {
         let SignerSetInfo {
             signer_set: signer_public_keys,
             signatures_required,
@@ -1116,122 +991,54 @@ impl BitcoinSignerSet {
             .copied()
             .map(secp256k1::PublicKey::from);
         let key_set = SignerKeySet::derive(public_keys, signatures_required)?;
-        Ok(Self::V2 { signer_public_keys, key_set })
-    }
-
-    /// Return the signer identity keys whose request votes are authoritative.
-    pub fn signer_public_keys(&self) -> &BTreeSet<PublicKey> {
-        match self {
-            Self::V1 { signer_public_keys, .. } | Self::V2 { signer_public_keys, .. } => {
-                signer_public_keys
-            }
-        }
+        Ok(Self { signer_public_keys, key_set })
     }
 
     /// Return the number of approvals and signatures required by this set.
     pub fn signatures_required(&self) -> u16 {
-        match self {
-            Self::V1 { signatures_required, .. } => *signatures_required,
-            Self::V2 { key_set, .. } => key_set.signatures_required(),
-        }
-    }
-
-    /// Return the key set that should lock the next signer UTXO.
-    pub fn output_key_set(&self) -> SignerUtxoKeySet {
-        match self {
-            Self::V1 { aggregate_key, .. } => {
-                SignerUtxoKeySet::V1(XOnlyPublicKey::from(*aggregate_key))
-            }
-            Self::V2 { key_set, .. } => SignerUtxoKeySet::V2(key_set.clone()),
-        }
+        self.key_set.signatures_required()
     }
 }
 
-/// The version-specific key material controlling a signer UTXO.
-#[derive(Debug, Clone, PartialEq)]
-pub enum SignerUtxoKeySet {
-    /// A legacy key-path UTXO controlled by a WSTS aggregate key.
-    /// The aggregate x-only public key controlling the UTXO.
-    V1(XOnlyPublicKey),
-    /// A script-path UTXO controlled by independent signatures.
-    /// The validated `multi_a` signer key set controlling the UTXO.
-    V2(SignerKeySet),
+/// Return the virtual size of the input that spends a signer UTXO locked
+/// by the given key set.
+fn signer_input_vsize(key_set: &SignerKeySet) -> u64 {
+    // Every outpoint has the same encoded size, so the null outpoint
+    // gives the same size as the real one.
+    signer_tx_input(OutPoint::null(), key_set)
+        .segwit_weight()
+        .to_vbytes_ceil()
 }
 
-impl SignerUtxoKeySet {
-    /// Return the stable identifier for this key set.
-    pub fn id(&self) -> KeySetId {
-        match self {
-            Self::V1(public_key) => PublicKeyXOnly::from(*public_key).into(),
-            Self::V2(key_set) => key_set.id().into(),
-        }
-    }
-
-    /// Return the witness for spending a signer UTXO locked by this key
-    /// set, with placeholder signatures.
-    ///
-    /// The v1 witness is a key-path spend and the v2 witness is a
-    /// script-path spend, so the variant determines the witness size.
-    fn placeholder_witness(&self) -> Witness {
-        match self {
-            Self::V1(_) => Witness::p2tr_key_spend(&DUMMY_SIGNATURE),
-            Self::V2(key_set) => {
-                let signatures = dummy_threshold_signatures(key_set, *V2_DUMMY_SIGNATURE);
-                SignerUtxo::construct_v2_witness(key_set, &signatures)
-            }
-        }
-    }
-
-    /// Return the virtual size of a signer input controlled by this key set.
-    fn input_vsize(&self) -> u64 {
-        // Every outpoint has the same encoded size, so the null outpoint
-        // gives the same size as the real one.
-        let tx_in = TxIn {
-            previous_output: OutPoint::null(),
-            sequence: Sequence::ZERO,
-            witness: self.placeholder_witness(),
-            script_sig: ScriptBuf::new(),
-        };
-        tx_in.segwit_weight().to_vbytes_ceil()
+/// Return the input that spends a signer UTXO locked by the given key set,
+/// with placeholder signatures.
+fn signer_tx_input(outpoint: OutPoint, key_set: &SignerKeySet) -> TxIn {
+    let signatures = dummy_threshold_signatures(key_set, *V2_DUMMY_SIGNATURE);
+    TxIn {
+        previous_output: outpoint,
+        sequence: Sequence::ZERO,
+        witness: SignerUtxo::construct_v2_witness(key_set, &signatures),
+        script_sig: ScriptBuf::new(),
     }
 }
 
 impl SignerUtxo {
     /// Create a TxIn object for the signers' UTXO
-    ///
-    /// The key-set variant determines whether the witness uses the v1 key
-    /// path or the v2 script path.
     fn as_tx_input(&self) -> TxIn {
-        TxIn {
-            previous_output: self.outpoint,
-            sequence: Sequence::ZERO,
-            witness: self.key_set.placeholder_witness(),
-            script_sig: ScriptBuf::new(),
-        }
+        signer_tx_input(self.outpoint, &self.key_set)
     }
 
     /// Return the virtual size of this UTXO's input in a sweep
     /// transaction.
     fn input_vsize(&self) -> u64 {
-        self.key_set.input_vsize()
+        signer_input_vsize(&self.key_set)
     }
 
     /// Construct the UTXO associated with this outpoint.
     fn as_tx_output(&self) -> TxOut {
-        match &self.key_set {
-            SignerUtxoKeySet::V2(key_set) => TxOut {
-                value: Amount::from_sat(self.amount),
-                script_pubkey: key_set.script_pubkey(),
-            },
-            SignerUtxoKeySet::V1(public_key) => Self::new_tx_output(*public_key, self.amount),
-        }
-    }
-
-    /// Construct a legacy v1 key-path signers' UTXO.
-    fn new_tx_output(public_key: XOnlyPublicKey, sats: u64) -> TxOut {
         TxOut {
-            value: Amount::from_sat(sats),
-            script_pubkey: public_key.signers_script_pubkey(),
+            value: Amount::from_sat(self.amount),
+            script_pubkey: self.key_set.script_pubkey(),
         }
     }
 
@@ -1295,23 +1102,16 @@ fn dummy_threshold_signatures(
 pub enum V2Input<'a> {
     /// A v2 signers' UTXO, spent through its key set's `multi_a` script.
     SignerUtxo(&'a SignerKeySet),
-    /// A v2 deposit, spent through its deposit script. The key set and
-    /// recipient must be the ones in `request.signers_public_key`.
-    Deposit {
-        /// The deposit request being spent.
-        deposit: &'a DepositRequest,
-        /// The key set in the deposit script.
-        key_set: &'a SignerKeySet,
-        /// The recipient committed to by the deposit script.
-        recipient: &'a StacksPrincipal,
-    },
+    /// A v2 deposit, spent through its deposit script.
+    Deposit(&'a DepositRequest),
 }
 
 impl V2Input<'_> {
     /// Return the key set whose signatures authorize this input.
     fn key_set(&self) -> &SignerKeySet {
         match self {
-            Self::SignerUtxo(key_set) | Self::Deposit { key_set, .. } => key_set,
+            Self::SignerUtxo(key_set) => key_set,
+            Self::Deposit(deposit) => &deposit.key_set,
         }
     }
 
@@ -1320,9 +1120,7 @@ impl V2Input<'_> {
     fn construct_witness(&self, signatures: &BTreeMap<XOnlyPublicKey, Signature>) -> Witness {
         match self {
             Self::SignerUtxo(key_set) => SignerUtxo::construct_v2_witness(key_set, signatures),
-            Self::Deposit { deposit, key_set, recipient } => {
-                deposit.construct_v2_witness_data(key_set, recipient, signatures)
-            }
+            Self::Deposit(deposit) => deposit.construct_v2_witness_data(signatures),
         }
     }
 }
@@ -1436,7 +1234,7 @@ pub struct SignatureHashes<'a> {
     /// The sighash of the signers' input UTXO for the transaction.
     pub signers: TapSighash,
     /// The key set controlling the signer input.
-    pub signers_key_set: &'a SignerUtxoKeySet,
+    pub signers_key_set: &'a SignerKeySet,
     /// Each deposit request is associated with a UTXO input for the peg-in
     /// transaction. This field contains digests/signature hashes that need
     /// Schnorr signatures and the associated deposit request for each hash.
@@ -1465,18 +1263,12 @@ impl SignatureHashes<'_> {
         self.deposits.sort_by_key(|(x, _)| x.outpoint);
         self.deposits
             .into_iter()
-            .map(|(deposit, sighash)| {
-                let key_set_id = match &deposit.signers_public_key {
-                    DepositSigningKey::V1(key) => KeySetId::V1(key.into()),
-                    DepositSigningKey::V2 { key_set, .. } => KeySetId::V2(key_set.id()),
-                };
-                SignatureHash {
-                    txid: self.txid,
-                    outpoint: deposit.outpoint,
-                    sighash,
-                    prevout_type: TxPrevoutType::Deposit,
-                    key_set_id,
-                }
+            .map(|(deposit, sighash)| SignatureHash {
+                txid: self.txid,
+                outpoint: deposit.outpoint,
+                sighash,
+                prevout_type: TxPrevoutType::Deposit,
+                key_set_id: deposit.key_set.id().into(),
             })
             .collect()
     }
@@ -1488,7 +1280,7 @@ impl SignatureHashes<'_> {
             outpoint: self.signer_outpoint,
             sighash: self.signers,
             prevout_type: TxPrevoutType::SignersInput,
-            key_set_id: self.signers_key_set.id(),
+            key_set_id: self.signers_key_set.id().into(),
         }
     }
 }
@@ -1567,9 +1359,6 @@ impl<'a> UnsignedTransaction<'a> {
     ///    UTXO.
     /// 2. The other inputs to the Transaction in the `tx` field are ordered
     ///    the same order as DepositRequests in the `requests` field.
-    ///
-    /// The signers' input is a v1 key-path spend or a v2 script-path spend,
-    /// as recorded in its persisted key set.
     pub fn construct_digests(&self) -> Result<SignatureHashes<'_>, Error> {
         let deposit_requests = self.requests.iter().filter_map(RequestRef::as_deposit);
         let deposit_utxos = deposit_requests.clone().map(DepositRequest::as_tx_out);
@@ -1582,23 +1371,14 @@ impl<'a> UnsignedTransaction<'a> {
         let prevouts = Prevouts::All(input_utxos.as_slice());
         let mut sighasher = SighashCache::new(&self.tx);
         // The signers' UTXO is always the first input in the transaction.
-        // Its persisted key set selects the legacy key-spend sighash or the
-        // v2 script-spend sighash.
-        let signer_sighash = match &self.signer_utxo.utxo.key_set {
-            SignerUtxoKeySet::V2(key_set) => {
-                let signing_script = key_set.signing_script();
-                let leaf_hash = TapLeafHash::from_script(&signing_script, LeafVersion::TapScript);
-                sighasher.taproot_script_spend_signature_hash(
-                    0,
-                    &prevouts,
-                    leaf_hash,
-                    TapSighashType::Default,
-                )?
-            }
-            SignerUtxoKeySet::V1(_) => {
-                sighasher.taproot_key_spend_signature_hash(0, &prevouts, TapSighashType::All)?
-            }
-        };
+        let signing_script = self.signer_utxo.utxo.key_set.signing_script();
+        let leaf_hash = TapLeafHash::from_script(&signing_script, LeafVersion::TapScript);
+        let signer_sighash = sighasher.taproot_script_spend_signature_hash(
+            0,
+            &prevouts,
+            leaf_hash,
+            TapSighashType::Default,
+        )?;
         // Each deposit UTXO is spendable by using the script path spend
         // of the taproot address. These UTXO inputs are after the sole
         // signer UTXO input.
@@ -1609,10 +1389,7 @@ impl<'a> UnsignedTransaction<'a> {
                 let script = deposit.deposit_script.as_script();
                 let leaf_hash = TapLeafHash::from_script(script, LeafVersion::TapScript);
 
-                let sighash_type = match deposit.signers_public_key {
-                    DepositSigningKey::V1(_) => TapSighashType::All,
-                    DepositSigningKey::V2 { .. } => TapSighashType::Default,
-                };
+                let sighash_type = TapSighashType::Default;
 
                 sighasher
                     .taproot_script_spend_signature_hash(index, &prevouts, leaf_hash, sighash_type)
@@ -1658,16 +1435,11 @@ impl<'a> UnsignedTransaction<'a> {
     fn new_transaction(reqs: &Requests, state: &SignerBtcState) -> Result<Transaction, Error> {
         let signer_input = state.utxo.as_tx_input();
         let signer_output_sats = Self::compute_signer_amount(reqs, state)?;
-        // Select the output independently of the input key set so that the
-        // first sweep at the activation height spends v1 and creates v2.
-        let signer_output = match &state.output_key_set {
-            SignerUtxoKeySet::V2(key_set) => TxOut {
-                value: Amount::from_sat(signer_output_sats),
-                script_pubkey: key_set.script_pubkey(),
-            },
-            SignerUtxoKeySet::V1(public_key) => {
-                SignerUtxo::new_tx_output(*public_key, signer_output_sats)
-            }
+        // The output key set may differ from the input's, since the first
+        // sweep after a key rotation moves the funds to the new key set.
+        let signer_output = TxOut {
+            value: Amount::from_sat(signer_output_sats),
+            script_pubkey: state.output_key_set.script_pubkey(),
         };
 
         Ok(Transaction {
@@ -2206,7 +1978,6 @@ impl TxDeconstructor for BitcoinTxInfo {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::str::FromStr as _;
     use std::sync::atomic::AtomicU64;
 
     use super::*;
@@ -2224,7 +1995,6 @@ mod tests {
     use rand::distributions::Distribution as _;
     use rand::distributions::Uniform;
     use rand::rngs::OsRng;
-    use sbtc::deposits::DepositScriptInputs;
     use sbtc::deposits::DepositScriptInputsV2;
     use secp256k1::Keypair;
     use secp256k1::SecretKey;
@@ -2234,9 +2004,9 @@ mod tests {
     use crate::DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX;
     use crate::MAX_MEMPOOL_PACKAGE_TX_COUNT;
     use crate::context::RollingWithdrawalLimits;
-    use crate::storage::model::KeySetVersion;
     use crate::testing;
     use crate::testing::btc::base_signer_transaction;
+    use crate::testing::signers::v2_deposit_request;
 
     /// The base transaction vsize for the expected largest 11-of-15 signer
     /// set.
@@ -2249,9 +2019,6 @@ mod tests {
     /// The maximum virtual size of a transaction package in v-bytes.
     const MEMPOOL_MAX_PACKAGE_SIZE: u32 = 101000;
 
-    const X_ONLY_PUBLIC_KEY1: &str =
-        "2e58afe51f9ed8ad3cc7897f634d881fdbe49a81564629ded8156bebd2ffd1af";
-
     static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
 
     /// The signing keys of the signers in [`TEST_KEY_SET`].
@@ -2263,14 +2030,14 @@ mod tests {
         LazyLock::new(|| SignerKeySet::new(TEST_KEYPAIRS.keys().copied(), 2).unwrap());
 
     /// Return [`TEST_KEY_SET`] as the key set of a signers' UTXO.
-    fn signer_utxo_key_set() -> SignerUtxoKeySet {
-        SignerUtxoKeySet::V2(TEST_KEY_SET.clone())
+    fn signer_utxo_key_set() -> SignerKeySet {
+        TEST_KEY_SET.clone()
     }
 
     /// Return a preprocessor for a sweep of a signers' UTXO that is locked
     /// by [`TEST_KEY_SET`].
     fn test_preprocessor(sbtc_limits: &SbtcLimits, fee_rate: f64) -> RequestPreprocessor<'_> {
-        let signer_input_vsize = signer_utxo_key_set().input_vsize() as f64;
+        let signer_input_vsize = super::signer_input_vsize(&TEST_KEY_SET) as f64;
         RequestPreprocessor {
             sbtc_limits,
             fee_rate,
@@ -2286,8 +2053,7 @@ mod tests {
 
     /// Sign every input of `unsigned` with the keys of [`TEST_KEY_SET`].
     fn sign_with_test_key_set(unsigned: &mut UnsignedTransaction) {
-        let v1_keypair = Keypair::new_global(&mut OsRng);
-        testing::set_witness_data_for_key_sets(unsigned, &v1_keypair, &TEST_KEYPAIRS);
+        testing::set_witness_data_for_key_sets(unsigned, &TEST_KEYPAIRS);
     }
 
     fn generate_x_only_public_key() -> XOnlyPublicKey {
@@ -2476,19 +2242,9 @@ mod tests {
             amount: 100_000,
             deposit_script: inputs.deposit_script(),
             reclaim_script_hash: TaprootScriptHash::from(&reclaim_script),
-            signers_public_key: DepositSigningKey::V2 {
-                key_set: inputs.signer_key_set,
-                recipient: recipient.into(),
-            },
+            key_set: inputs.signer_key_set,
+            recipient: inputs.recipient.into(),
         }
-    }
-
-    /// Return the collector input for a v2 deposit.
-    fn deposit_input(deposit: &DepositRequest) -> V2Input<'_> {
-        let DepositSigningKey::V2 { key_set, recipient } = &deposit.signers_public_key else {
-            panic!("expected a v2 deposit");
-        };
-        V2Input::Deposit { deposit, key_set, recipient }
     }
 
     /// A v2 script-path spend uses each derived key directly. In particular,
@@ -2501,7 +2257,7 @@ mod tests {
         let utxo = SignerUtxo {
             outpoint: OutPoint::null(),
             amount: 100_000,
-            key_set: SignerUtxoKeySet::V2(key_set.clone()),
+            key_set: key_set.clone(),
         };
         let prevout = utxo.as_tx_output();
         let mut tx = spending_transaction(utxo.outpoint);
@@ -2530,7 +2286,7 @@ mod tests {
         let mut tx = spending_transaction(deposit.outpoint);
         let sighash = script_spend_sighash(&tx, &prevout, &deposit.deposit_script);
 
-        let mut collector = SignatureCollector::new(deposit_input(&deposit), sighash);
+        let mut collector = SignatureCollector::new(V2Input::Deposit(&deposit), sighash);
         let mut keypairs = keypairs.iter();
         let (key, keypair) = keypairs.next().unwrap();
         let result = collector.add_signature(*key, sign_sighash(keypair, sighash));
@@ -2546,16 +2302,13 @@ mod tests {
     /// witnesses, and check with libbitcoinconsensus that each input
     /// validly spends its prevout given all of the transaction's prevouts.
     ///
-    /// The v1 signers' input and v1 deposits are signed by `v1_keypair`,
-    /// which stands in for the WSTS aggregate key. v2 inputs are signed by
-    /// the last threshold-many keys of their key set, so that the witness
-    /// has empty elements for the leading keys.
+    /// Inputs are signed by the last threshold-many keys of their key set,
+    /// so that the witness has empty elements for the leading keys.
     fn sign_and_verify_sweep(
         unsigned: &mut UnsignedTransaction,
-        v1_keypair: &Keypair,
-        v2_keypairs: &BTreeMap<XOnlyPublicKey, Keypair>,
+        keypairs: &BTreeMap<XOnlyPublicKey, Keypair>,
     ) {
-        crate::testing::set_witness_data_for_key_sets(unsigned, v1_keypair, v2_keypairs);
+        testing::set_witness_data_for_key_sets(unsigned, keypairs);
 
         let prevouts: Vec<TxOut> = std::iter::once(unsigned.signer_utxo.utxo.as_tx_output())
             .chain(
@@ -2593,53 +2346,33 @@ mod tests {
         }
     }
 
-    /// A sweep that spends the signers' UTXO together with a v1 and a v2
-    /// deposit is valid under consensus rules, both for the sweep at the
-    /// activation height, which spends a v1 signers' UTXO and creates a v2
-    /// one, and for a later sweep, which spends a v2 signers' UTXO.
-    #[test_case(false; "v1 signers' input to a v2 output")]
-    #[test_case(true; "v2 signers' input to a v2 output")]
-    fn sweep_with_v1_and_v2_deposits_is_valid(v2_signer_input: bool) {
-        let v1_keypair = Keypair::new_global(&mut OsRng);
-        let v1_key = v1_keypair.x_only_public_key().0;
+    /// A sweep that spends the signers' UTXO together with a deposit is
+    /// valid under consensus rules, both when the signers' UTXO keeps its
+    /// key set and when it moves to a new one.
+    #[test_case(false; "same key set")]
+    #[test_case(true; "new key set")]
+    fn sweep_is_valid(new_output_key_set: bool) {
         // The production signer set is 11-of-15.
-        let v2_keypairs = generate_keypairs(15);
-        let key_set = SignerKeySet::new(v2_keypairs.keys().copied(), 11).unwrap();
+        let keypairs = generate_keypairs(15);
+        let key_set = SignerKeySet::new(keypairs.keys().copied(), 11).unwrap();
 
-        let v1_deposit = {
-            let inputs = DepositScriptInputs {
-                signers_public_key: v1_key,
-                max_fee: 100_000,
-                recipient: PrincipalData::from(StacksAddress::burn_address(false)),
-            };
-            DepositRequest {
-                outpoint: generate_outpoint(100_000, 0),
-                max_fee: inputs.max_fee,
-                signer_bitmap: BitArray::ZERO,
-                input_signers: InputSigners::unconstrained(),
-                amount: 100_000,
-                deposit_script: inputs.deposit_script(),
-                reclaim_script_hash: TaprootScriptHash::zeros(),
-                signers_public_key: DepositSigningKey::V1(v1_key),
-            }
-        };
-        let mut v2_deposit = v2_deposit(&key_set);
-        v2_deposit.outpoint = generate_outpoint(v2_deposit.amount, 0);
+        let mut deposit = v2_deposit(&key_set);
+        deposit.outpoint = generate_outpoint(deposit.amount, 0);
 
-        let signer_input_key_set = if v2_signer_input {
-            SignerUtxoKeySet::V2(key_set.clone())
+        let output_key_set = if new_output_key_set {
+            signer_utxo_key_set()
         } else {
-            SignerUtxoKeySet::V1(v1_key)
+            key_set.clone()
         };
         let requests = SbtcRequests {
-            deposits: vec![v1_deposit, v2_deposit],
+            deposits: vec![deposit],
             withdrawals: Vec::new(),
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                output_key_set: output_key_set.clone(),
                 utxo: SignerUtxo {
                     outpoint: generate_outpoint(550_000_000, 0),
                     amount: 550_000_000,
-                    key_set: signer_input_key_set.clone(),
+                    key_set: key_set.clone(),
                 },
                 fee_rate: 1.0,
                 last_fees: None,
@@ -2656,15 +2389,15 @@ mod tests {
         let mut transactions = requests.construct_transactions().unwrap();
         assert_eq!(transactions.len(), 1);
         let mut unsigned = transactions.pop().unwrap();
-        assert_eq!(unsigned.tx.input.len(), 3);
-        assert_eq!(unsigned.signer_utxo.utxo.key_set, signer_input_key_set);
-        assert_eq!(unsigned.tx.output[0].script_pubkey, key_set.script_pubkey());
+        assert_eq!(unsigned.tx.input.len(), 2);
+        assert_eq!(unsigned.signer_utxo.utxo.key_set, key_set);
         assert_eq!(
-            unsigned.new_signer_utxo().key_set,
-            SignerUtxoKeySet::V2(key_set.clone())
+            unsigned.tx.output[0].script_pubkey,
+            output_key_set.script_pubkey()
         );
+        assert_eq!(unsigned.new_signer_utxo().key_set, output_key_set);
 
-        sign_and_verify_sweep(&mut unsigned, &v1_keypair, &v2_keypairs);
+        sign_and_verify_sweep(&mut unsigned, &keypairs);
     }
 
     /// Check [`BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT`] against a signed sweep
@@ -2708,7 +2441,7 @@ mod tests {
         let utxo = SignerUtxo {
             outpoint: OutPoint::null(),
             amount: 0,
-            key_set: SignerUtxoKeySet::V2(key_set.clone()),
+            key_set: key_set.clone(),
         };
 
         assert_eq!(
@@ -2730,7 +2463,7 @@ mod tests {
         let utxo = SignerUtxo {
             outpoint: OutPoint::null(),
             amount: 0,
-            key_set: SignerUtxoKeySet::V2(key_set),
+            key_set,
         };
 
         let base_tx_vsize = BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT
@@ -2753,11 +2486,11 @@ mod tests {
             deposits: vec![deposit],
             withdrawals: Vec::new(),
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                output_key_set: key_set.clone(),
                 utxo: SignerUtxo {
                     outpoint: generate_outpoint(550_000_000, 0),
                     amount: 550_000_000,
-                    key_set: SignerUtxoKeySet::V2(key_set),
+                    key_set,
                 },
                 fee_rate,
                 last_fees: None,
@@ -2902,27 +2635,26 @@ mod tests {
     #[test]
     fn even_fee_assessment_accounts_for_chained_signer_input() {
         let fee_rate = 10.0;
-        let signer_public_key = generate_x_only_public_key();
         let current_utxo = SignerUtxo {
             outpoint: generate_outpoint(550_000_000, 0),
             amount: 550_000_000,
-            key_set: SignerUtxoKeySet::V1(signer_public_key),
+            key_set: signer_utxo_key_set(),
         };
         let mut deposits = vec![
             create_deposit(10_000_000, u64::MAX, 0),
             create_deposit(11_000_000, u64::MAX, 0),
         ];
-        let v1_solo_tx_vsize = BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT
+        let solo_tx_vsize_with_current_input = BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT
             + current_utxo.input_vsize() as f64
             + deposits[0].vsize() as f64;
-        let v1_solo_fee = compute_transaction_fee(v1_solo_tx_vsize, fee_rate, None);
+        let solo_fee_with_current_input =
+            compute_transaction_fee(solo_tx_vsize_with_current_input, fee_rate, None);
         for deposit in &mut deposits {
-            deposit.max_fee = v1_solo_fee;
+            deposit.max_fee = solo_fee_with_current_input;
         }
 
-        let output_key_set = SignerUtxoKeySet::V2(
-            SignerKeySet::new((0..15).map(|_| generate_x_only_public_key()), 11).unwrap(),
-        );
+        let output_key_set =
+            SignerKeySet::new((0..15).map(|_| generate_x_only_public_key()), 11).unwrap();
         let mut requests = SbtcRequests {
             deposits,
             withdrawals: Vec::new(),
@@ -2943,7 +2675,7 @@ mod tests {
 
         assert!(requests.construct_transactions().unwrap().is_empty());
 
-        requests.signer_state.output_key_set = SignerUtxoKeySet::V1(signer_public_key);
+        requests.signer_state.output_key_set = signer_utxo_key_set();
         assert_eq!(requests.construct_transactions().unwrap().len(), 2);
     }
 
@@ -2997,8 +2729,9 @@ mod tests {
         amount: u64,
         /// How much the request is willing to pay in fees.
         fee_budget: FeeBudget,
-        /// Whether the deposit uses the v2 signing path.
-        is_v2: bool,
+        /// Whether an 11-of-15 key set locks the deposit, instead of a
+        /// 2-of-3 one.
+        key_set_is_large: bool,
         /// The signers that voted against the request.
         signer_bitmap: u16,
     }
@@ -3006,11 +2739,13 @@ mod tests {
     impl From<(u64, FeeBudget, bool, u16)> for EvenFeeDepositSpec {
         /// Convert the values produced by the deposit strategy into a named
         /// test input.
-        fn from((amount, fee_budget, is_v2, signer_bitmap): (u64, FeeBudget, bool, u16)) -> Self {
+        fn from(
+            (amount, fee_budget, key_set_is_large, signer_bitmap): (u64, FeeBudget, bool, u16),
+        ) -> Self {
             Self {
                 amount,
                 fee_budget,
-                is_v2,
+                key_set_is_large,
                 signer_bitmap,
             }
         }
@@ -3022,16 +2757,18 @@ mod tests {
         ///
         /// The max fee depends on the signer state, so the test sets it
         /// later.
-        fn to_request(&self, signer_key_set: &SignerKeySet) -> DepositRequest {
-            let mut deposit = if self.is_v2 {
-                v2_deposit_with_max_fee(signer_key_set, 0)
+        fn to_request(&self, large_key_set: &SignerKeySet) -> DepositRequest {
+            let key_set = if self.key_set_is_large {
+                large_key_set
             } else {
-                create_deposit(self.amount, 0, u128::from(self.signer_bitmap))
+                &TEST_KEY_SET
             };
-            deposit.outpoint = generate_outpoint(self.amount, 1);
-            deposit.amount = self.amount;
-            deposit.signer_bitmap = BitArray::new(u128::from(self.signer_bitmap).to_le_bytes());
-            deposit
+            DepositRequest {
+                outpoint: generate_outpoint(self.amount, 1),
+                amount: self.amount,
+                signer_bitmap: BitArray::new(u128::from(self.signer_bitmap).to_le_bytes()),
+                ..v2_deposit_with_max_fee(key_set, 0)
+            }
         }
     }
 
@@ -3077,10 +2814,12 @@ mod tests {
         withdrawals: Vec<EvenFeeWithdrawalSpec>,
         /// The target fee rate in satoshis per virtual byte.
         fee_rate: u16,
-        /// Whether the current signer input uses the v2 signing path.
-        current_signer_input_is_v2: bool,
-        /// Whether the next signer input uses the v2 signing path.
-        next_signer_input_is_v2: bool,
+        /// Whether an 11-of-15 key set locks the current signer input,
+        /// instead of a 2-of-3 one.
+        current_key_set_is_large: bool,
+        /// Whether an 11-of-15 key set locks the next signer input,
+        /// instead of a 2-of-3 one.
+        next_key_set_is_large: bool,
         /// The maximum deposits allowed in one Bitcoin transaction.
         max_deposits_per_bitcoin_tx: u16,
     }
@@ -3099,15 +2838,15 @@ mod tests {
             let (
                 (deposits, withdrawals),
                 fee_rate,
-                (current_signer_input_is_v2, next_signer_input_is_v2),
+                (current_key_set_is_large, next_key_set_is_large),
                 max_deposits_per_bitcoin_tx,
             ) = generated;
             let mut test_case = Self {
                 deposits,
                 withdrawals,
                 fee_rate,
-                current_signer_input_is_v2,
-                next_signer_input_is_v2,
+                current_key_set_is_large,
+                next_key_set_is_large,
                 max_deposits_per_bitcoin_tx,
             };
             test_case.ensure_payable_request();
@@ -3143,9 +2882,9 @@ mod tests {
                 "a package needs at least one request",
                 |(deposits, withdrawals)| !deposits.is_empty() || !withdrawals.is_empty(),
             );
-        let signer_input_versions = (any::<bool>(), any::<bool>());
+        let signer_input_sizes = (any::<bool>(), any::<bool>());
 
-        (requests, 1_u16..100, signer_input_versions, 1_u16..=4)
+        (requests, 1_u16..100, signer_input_sizes, 1_u16..=4)
             .prop_map(EvenFeePackageTestCase::from_generated)
     }
 
@@ -3193,7 +2932,7 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(32))]
 
-        /// Across varying request sets, signer-input versions, package sizes,
+        /// Across varying request sets, signer-input sizes, package sizes,
         /// and RBF state, every constructed request can pay its even fee share.
         #[test]
         fn even_fee_packages_respect_every_request_max_fee(
@@ -3203,24 +2942,23 @@ mod tests {
             // value type through the `proptest!` macro.
             let test_case: EvenFeePackageTestCase = test_case;
 
-            let signer_public_key = generate_x_only_public_key();
-            let signer_key_set =
+            let large_key_set =
                 SignerKeySet::new((0..15).map(|_| generate_x_only_public_key()), 11).unwrap();
-            let current_key_set = if test_case.current_signer_input_is_v2 {
-                SignerUtxoKeySet::V2(signer_key_set.clone())
+            let current_key_set = if test_case.current_key_set_is_large {
+                large_key_set.clone()
             } else {
-                SignerUtxoKeySet::V1(signer_public_key)
+                signer_utxo_key_set()
             };
-            let output_key_set = if test_case.next_signer_input_is_v2 {
-                SignerUtxoKeySet::V2(signer_key_set.clone())
+            let output_key_set = if test_case.next_key_set_is_large {
+                large_key_set.clone()
             } else {
-                SignerUtxoKeySet::V1(signer_public_key)
+                signer_utxo_key_set()
             };
 
             let deposits: Vec<DepositRequest> = test_case
                 .deposits
                 .iter()
-                .map(|spec| spec.to_request(&signer_key_set))
+                .map(|spec| spec.to_request(&large_key_set))
                 .collect();
             let withdrawals: Vec<WithdrawalRequest> = test_case
                 .withdrawals
@@ -3285,10 +3023,14 @@ mod tests {
     fn create_taproot_utxo_min_size() {
         // This generates a UTXO with the same vsize as the signers input
         // or donation. This is smaller than the min deposit vsize.
+        let dummy_signature = Signature {
+            sighash_type: TapSighashType::All,
+            ..*V2_DUMMY_SIGNATURE
+        };
         let utxo = TxIn {
             previous_output: OutPoint::null(),
             sequence: Sequence::ZERO,
-            witness: Witness::p2tr_key_spend(&DUMMY_SIGNATURE),
+            witness: Witness::p2tr_key_spend(&dummy_signature),
             script_sig: ScriptBuf::new(),
         };
         println!("Min input vsize: {}", utxo.segwit_weight().to_vbytes_ceil());
@@ -3366,7 +3108,7 @@ mod tests {
             .map(|(_, key)| key)
             .chain([&outsider]);
         let key_set = model::SignerKeySet {
-            key_set_id: KeySetId::from(PublicKeyXOnly::from(outsider)),
+            key_set_id: KeySetId::V1(outsider.into()),
             version,
             script_pubkey: generate_address(),
             public_keys: members.map(|key| version.member_key(key)).collect(),
@@ -3638,20 +3380,11 @@ mod tests {
     #[test]
     fn deposit_witness_data_no_error() {
         let deposit = DepositRequest {
-            outpoint: OutPoint::null(),
-            max_fee: 0,
-            signer_bitmap: BitArray::ZERO,
-            input_signers: InputSigners::unconstrained(),
-            amount: 100_000,
             deposit_script: ScriptBuf::from_bytes(vec![1, 2, 3]),
-            reclaim_script_hash: TaprootScriptHash::zeros(),
-            signers_public_key: DepositSigningKey::V1(
-                XOnlyPublicKey::from_str(X_ONLY_PUBLIC_KEY1).unwrap(),
-            ),
+            ..create_deposit(100_000, 0, 0)
         };
 
-        let sig = Signature::from_slice(&[0u8; 64]).unwrap();
-        let witness = deposit.construct_v1_witness_data(sig);
+        let witness = deposit.construct_v2_witness_data(&BTreeMap::new());
         assert!(witness.tapscript().is_some());
 
         let tx_in = deposit.as_tx_input();
@@ -3669,12 +3402,12 @@ mod tests {
         let utxo = SignerUtxo {
             outpoint: OutPoint::null(),
             amount: 100_000,
-            key_set: SignerUtxoKeySet::V2(key_set.clone()),
+            key_set: key_set.clone(),
         };
         let sighash = TapSighash::from_byte_array([1; 32]);
 
         let cases = [
-            (deposit.as_tx_input(), deposit_input(&deposit)),
+            (deposit.as_tx_input(), V2Input::Deposit(&deposit)),
             (utxo.as_tx_input(), V2Input::SignerUtxo(&key_set)),
         ];
         for (dummy_input, input) in cases {
@@ -4506,7 +4239,7 @@ mod tests {
 
         // Create deposit and withdrawal requests, some with too low of a
         // max fees and some with a good max fee.
-        let signer_input_vsize = signer_utxo_key_set().input_vsize() as f64;
+        let signer_input_vsize = super::signer_input_vsize(&TEST_KEY_SET) as f64;
         let base_tx_vsize = BASE_TX_VSIZE_WITHOUT_SIGNER_INPUT + signer_input_vsize;
         let deposit_vsize = create_deposit(0, 0, 0).vsize() as f64;
         let deposit_low_fee = ((base_tx_vsize + deposit_vsize - 1.0) * fee_rate) as u64;
@@ -4574,6 +4307,20 @@ mod tests {
         assert_eq!(unsigned.tx.output.len(), 2 + good_withdrawal_count);
     }
 
+    /// We cannot sweep a v1 deposit, so there is no deposit request to
+    /// package for one.
+    #[test]
+    fn v1_deposit_from_model_is_an_error() {
+        let mut request: model::DepositRequest = fake::Faker.fake_with_rng(&mut OsRng);
+        let aggregate_key: PublicKey = fake::Faker.fake_with_rng(&mut OsRng);
+        request.key_set_id = KeySetId::V1(aggregate_key.into());
+
+        let outpoint = request.outpoint();
+        let votes = SignerVotes::from(Vec::new());
+        let result = DepositRequest::from_model(request, votes, InputSigners::unconstrained());
+        std::assert_matches!(result, Err(Error::V1DepositNotSupported(error)) if error == outpoint);
+    }
+
     /// Check that the signer bitmap is recoded correctly when going from
     /// the model type to the required type here.
     #[test]
@@ -4601,7 +4348,7 @@ mod tests {
             },
         ];
         let votes = SignerVotes::from(signer_votes.to_vec());
-        let request: model::DepositRequest = fake::Faker.fake_with_rng(&mut OsRng);
+        let request = v2_deposit_request(&mut OsRng, &TEST_KEY_SET);
         let deposit_request =
             DepositRequest::from_model(request, votes.clone(), InputSigners::unconstrained())
                 .unwrap();

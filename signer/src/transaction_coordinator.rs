@@ -6,13 +6,11 @@
 //! For more details, see the [`TxCoordinatorEventLoop`] documentation.
 
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::time::Duration;
 
 use blockstack_lib::chainstate::stacks::StacksTransaction;
 use blockstack_lib::types::chainstate::StacksAddress;
-use futures::Stream;
 use futures::StreamExt as _;
 use sha2::Digest as _;
 
@@ -27,10 +25,8 @@ use crate::bitcoin::BitcoinInteract as _;
 use crate::bitcoin::rpc::assess_mempool_sweep_transaction_fees;
 use crate::bitcoin::utxo;
 use crate::bitcoin::utxo::BitcoinSignerSet;
-use crate::bitcoin::utxo::DepositSigningKey;
 use crate::bitcoin::utxo::FeeAssessmentError;
 use crate::bitcoin::utxo::SignatureCollector;
-use crate::bitcoin::utxo::SignerUtxoKeySet;
 use crate::bitcoin::utxo::V2Input;
 use crate::config::NetworkKind;
 use crate::context::Context;
@@ -48,19 +44,16 @@ use crate::emily_client::EmilyInteract as _;
 use crate::error::Error;
 use crate::keys::PrivateKey;
 use crate::keys::PublicKey;
-use crate::message;
 use crate::message::BitcoinPreSignRequest;
 use crate::message::BitcoinSignatureRequest;
 use crate::message::Payload;
 use crate::message::SignerMessage;
 use crate::message::StacksTransactionSignRequest;
-use crate::message::WstsMessageId;
 use crate::metrics::BITCOIN_BLOCKCHAIN;
 use crate::metrics::Metrics;
 use crate::metrics::STACKS_BLOCKCHAIN;
 use crate::network;
 use crate::rotation_readiness::num_ready_signers;
-use crate::signature::TaprootSignature;
 use crate::stacks::api::FeePriority;
 use crate::stacks::api::StacksEpochStatus;
 use crate::stacks::api::StacksInteract as _;
@@ -82,14 +75,10 @@ use crate::storage::DbRead;
 use crate::storage::model;
 use crate::storage::model::BitcoinBlockRef;
 use crate::storage::model::StacksTxId;
-use crate::wsts_state_machine::FireCoordinator;
-use crate::wsts_state_machine::WstsCoordinator;
+use sbtc::SignerKeySet;
 use sbtc::WITHDRAWAL_MIN_CONFIRMATIONS;
 
 use bitcoin::Witness;
-use bitcoin::hashes::Hash as _;
-use wsts::net::SignatureType;
-use wsts::state_machine::OperationResult as WstsOperationResult;
 
 /// The rejection reason for a transaction that is rejected from the mempool
 /// because of a conflicting nonce.
@@ -141,7 +130,7 @@ const FEE_RETRY_TARGET_BLOCKS: u16 = {
 /// pending requests that end up in the transaction package depends on the
 /// amount of signers deciding to accept the request, and on the maximum fee
 /// allowed in the requests. Once the package has been constructed, the
-/// coordinator proceeds by coordinating WSTS signing rounds for each of the
+/// coordinator proceeds by coordinating signing rounds for each of the
 /// transactions in the package. The signed transactions are then broadcast to
 /// bitcoin.
 ///
@@ -150,7 +139,7 @@ const FEE_RETRY_TARGET_BLOCKS: u16 = {
 /// these requests. The fulfillment of pending requests in the transaction
 /// package depends on the number of signers agreeing to accept each request and
 /// the maximum fee stipulated in the request. Once the package is assembled,
-/// the coordinator coordinates WSTS signing rounds for each transaction within
+/// the coordinator coordinates signing rounds for each transaction within
 /// the package. The successfully signed transactions are then broadcast to the
 /// Bitcoin network.
 ///
@@ -218,7 +207,7 @@ pub struct GetPendingRequestsParams<'a> {
     pub bitcoin_chain_tip: &'a model::BitcoinBlockRef,
     /// The current stacks chain tip (hash).
     pub stacks_chain_tip: &'a model::StacksBlockHash,
-    /// The active signer set and its version-specific Bitcoin signing material.
+    /// The active signer set and its Bitcoin signing material.
     pub signer_set: &'a BitcoinSignerSet,
     /// The current sBTC limits.
     pub sbtc_limits: &'a SbtcLimits,
@@ -406,7 +395,7 @@ where
             tracing::warn!(%error, "failed to recover STX from old signer principals");
         }
 
-        let bitcoin_signer_set = BitcoinSignerSet::load(&self.context, &bitcoin_chain_tip).await?;
+        let bitcoin_signer_set = BitcoinSignerSet::load(&self.context)?;
         let bitcoin_processing_fut = self
             .construct_and_sign_bitcoin_sbtc_transactions(&bitcoin_chain_tip, &bitcoin_signer_set);
 
@@ -595,7 +584,7 @@ where
         res?
     }
 
-    /// Construct and coordinate WSTS signing rounds for sBTC transactions on Bitcoin,
+    /// Construct and coordinate signing rounds for sBTC transactions on Bitcoin,
     /// fulfilling pending deposit and withdraw requests.
     #[tracing::instrument(skip_all, fields(
         stacks_tip_hash = tracing::field::Empty,
@@ -1497,36 +1486,14 @@ where
         bitcoin_chain_tip: &model::BitcoinBlockHash,
         transaction: &mut utxo::UnsignedTransaction<'_>,
     ) -> Result<(), Error> {
-        let db = self.context.get_storage();
         let sighashes = transaction.construct_digests()?;
-        let msg = sighashes.signers.to_raw_hash().to_byte_array();
 
-        let txid = transaction.tx.compute_txid();
-        let message_id = txid.into();
         let instant = std::time::Instant::now();
-        let signer_witness = match sighashes.signers_key_set {
-            SignerUtxoKeySet::V1(public_key) => {
-                let locking_public_key = (*public_key).into();
-                let mut fire_coordinator =
-                    FireCoordinator::load(&db, locking_public_key, self.private_key).await?;
-                let signature = self
-                    .coordinate_signing_round(
-                        bitcoin_chain_tip,
-                        &mut fire_coordinator,
-                        message_id,
-                        &msg,
-                        SignatureType::Taproot,
-                    )
-                    .await?;
-                Witness::p2tr_key_spend(&signature.into())
-            }
-            SignerUtxoKeySet::V2(key_set) => {
-                let input = V2Input::SignerUtxo(key_set);
-                let collector = SignatureCollector::new(input, sighashes.signers);
-                self.coordinate_independent_signatures(bitcoin_chain_tip, collector)
-                    .await?
-            }
-        };
+        let input = V2Input::SignerUtxo(sighashes.signers_key_set);
+        let collector = SignatureCollector::new(input, sighashes.signers);
+        let signer_witness = self
+            .coordinate_independent_signatures(bitcoin_chain_tip, collector)
+            .await?;
 
         metrics::histogram!(
             Metrics::SigningRoundDurationSeconds,
@@ -1545,32 +1512,11 @@ where
         let mut deposit_witness = Vec::new();
 
         for (deposit, sighash) in sighashes.deposits.into_iter() {
-            let msg = sighash.to_raw_hash().to_byte_array();
-
             let instant = std::time::Instant::now();
-            let witness = match &deposit.signers_public_key {
-                DepositSigningKey::V1(locking_public_key) => {
-                    let locking_public_key = (*locking_public_key).into();
-                    let mut fire_coordinator =
-                        FireCoordinator::load(&db, locking_public_key, self.private_key).await?;
-                    let signature = self
-                        .coordinate_signing_round(
-                            bitcoin_chain_tip,
-                            &mut fire_coordinator,
-                            message_id,
-                            &msg,
-                            SignatureType::Schnorr,
-                        )
-                        .await?;
-                    deposit.construct_v1_witness_data(signature.into())
-                }
-                DepositSigningKey::V2 { key_set, recipient } => {
-                    let input = V2Input::Deposit { deposit, key_set, recipient };
-                    let collector = SignatureCollector::new(input, sighash);
-                    self.coordinate_independent_signatures(bitcoin_chain_tip, collector)
-                        .await?
-                }
-            };
+            let collector = SignatureCollector::new(V2Input::Deposit(deposit), sighash);
+            let witness = self
+                .coordinate_independent_signatures(bitcoin_chain_tip, collector)
+                .await?;
 
             metrics::histogram!(
                 Metrics::SigningRoundDurationSeconds,
@@ -1626,8 +1572,8 @@ where
         response
     }
 
-    /// Collect independent BIP340 signatures for a v2 input and return
-    /// its witness.
+    /// Collect independent BIP340 signatures for an input and return its
+    /// witness.
     async fn coordinate_independent_signatures(
         &mut self,
         bitcoin_chain_tip: &model::BitcoinBlockHash,
@@ -1669,7 +1615,7 @@ where
                     Ok(Some(witness)) => return Ok(witness),
                     Ok(None) => {}
                     Err(error) => {
-                        tracing::warn!(%error, %signer_public_key, %sighash, "rejected v2 signature");
+                        tracing::warn!(%error, %signer_public_key, %sighash, "rejected signature");
                     }
                 }
             }
@@ -1678,189 +1624,6 @@ where
         tokio::time::timeout(self.signing_round_max_duration, collect)
             .await
             .map_err(|_| Error::CoordinatorTimeout(self.signing_round_max_duration.as_secs()))?
-    }
-
-    #[tracing::instrument(skip_all)]
-    async fn coordinate_signing_round<Coordinator>(
-        &mut self,
-        bitcoin_chain_tip: &model::BitcoinBlockHash,
-        coordinator: &mut Coordinator,
-        id: WstsMessageId,
-        msg: &[u8],
-        signature_type: SignatureType,
-    ) -> Result<TaprootSignature, Error>
-    where
-        Coordinator: WstsCoordinator,
-    {
-        let outbound = coordinator.start_signing_round(msg, bitcoin_chain_tip, signature_type)?;
-
-        // We create a signal stream before sending a message so that there
-        // is no race condition with the steam and the getting a response.
-        let signal_stream = self
-            .context
-            .as_signal_stream(signed_message_filter)
-            .filter_map(Self::to_signed_message);
-
-        let msg = message::WstsMessage { id, inner: outbound };
-        self.send_message(msg, bitcoin_chain_tip).await?;
-
-        let max_duration = self.signing_round_max_duration;
-        let run_signing_round =
-            self.drive_wsts_state_machine(signal_stream, bitcoin_chain_tip, coordinator, id);
-
-        let operation_result = tokio::time::timeout(max_duration, run_signing_round)
-            .await
-            .map_err(|_| Error::CoordinatorTimeout(max_duration.as_secs()))??;
-
-        match operation_result {
-            WstsOperationResult::SignTaproot(sig) | WstsOperationResult::SignSchnorr(sig) => {
-                Ok(sig.into())
-            }
-            result => Err(Error::UnexpectedOperationResult(Box::new(result))),
-        }
-    }
-
-    #[tracing::instrument(skip_all)]
-    async fn drive_wsts_state_machine<S, Coordinator>(
-        &mut self,
-        signal_stream: S,
-        bitcoin_chain_tip: &model::BitcoinBlockHash,
-        coordinator: &mut Coordinator,
-        id: WstsMessageId,
-    ) -> Result<WstsOperationResult, Error>
-    where
-        S: Stream<Item = Signed<SignerMessage>>,
-        Coordinator: WstsCoordinator,
-    {
-        // We only allow the coordinator to send us certain kinds of
-        // messages. So later, we need to check whether the sender is the
-        // coordinator, and for that we need to use the "coordinator signer
-        // set", which may differ from the set of signers sending us
-        // messages right now.
-        let signer_set = self.context.coordinator_signer_set();
-        tokio::pin!(signal_stream);
-
-        // Let's get the next message from the network or the
-        // TxSignerEventLoop.
-        //
-        // If signal_stream.next() returns None then one of the underlying
-        // streams has closed. That means either the internal message
-        // channel, or the termination handler channel has closed. This is
-        // all bad, so we trigger a shutdown.
-        while let Some(msg) = signal_stream.next().await {
-            if &msg.bitcoin_chain_tip != bitcoin_chain_tip {
-                tracing::warn!(sender = %msg.signer_public_key, "concurrent WSTS activity observed");
-                continue;
-            }
-
-            let Payload::WstsMessage(wsts_msg) = msg.inner.payload else {
-                continue;
-            };
-
-            let msg_public_key = msg.signer_public_key;
-
-            let sender_is_coordinator =
-                given_key_is_coordinator(msg_public_key, bitcoin_chain_tip, &signer_set);
-
-            let public_keys = &coordinator.get_config().signer_public_keys;
-            let public_key_point = p256k1::point::Point::from(msg_public_key);
-
-            let msg = wsts_msg.inner;
-
-            // check that messages were signed by correct key
-            let is_authenticated = Self::authenticate_message(
-                &msg,
-                public_keys,
-                public_key_point,
-                sender_is_coordinator,
-            );
-
-            if !is_authenticated {
-                continue;
-            }
-
-            let (outbound_message, operation_result) = match coordinator.process_message(&msg) {
-                Ok(val) => val,
-                Err(err) => {
-                    tracing::warn!(?msg, reason = %err, "ignoring message");
-                    continue;
-                }
-            };
-
-            if let Some(message) = outbound_message {
-                let msg = message::WstsMessage { id, inner: message };
-                self.send_message(msg, bitcoin_chain_tip).await?;
-            }
-
-            match operation_result {
-                Some(res) => return Ok(res),
-                None => continue,
-            }
-        }
-
-        tracing::warn!("signal stream returned None, shutting down");
-        self.context.get_termination_handle().signal_shutdown();
-        Err(Error::SignerShutdown)
-    }
-
-    fn authenticate_message(
-        msg: &wsts::net::Message,
-        public_keys: &HashMap<u32, p256k1::point::Point>,
-        public_key_point: p256k1::point::Point,
-        sender_is_coordinator: bool,
-    ) -> bool {
-        let check_signer_public_key = |signer_id| match public_keys.get(&signer_id) {
-            Some(signer_public_key) if public_key_point != *signer_public_key => {
-                tracing::warn!(
-                    ?msg,
-                    reason = "message was signed by the wrong signer",
-                    "ignoring packet"
-                );
-                false
-            }
-            None => {
-                tracing::warn!(
-                    ?msg,
-                    reason = "no public key for signer",
-                    %signer_id,
-                    "ignoring packet"
-                );
-                false
-            }
-            _ => true,
-        };
-        match msg {
-            wsts::net::Message::DkgBegin(_)
-            | wsts::net::Message::DkgPrivateBegin(_)
-            | wsts::net::Message::DkgEndBegin(_)
-            | wsts::net::Message::NonceRequest(_)
-            | wsts::net::Message::SignatureShareRequest(_) => {
-                if !sender_is_coordinator {
-                    tracing::warn!(
-                        ?msg,
-                        reason = "got coordinator message from sender who is not coordinator",
-                        "ignoring packet"
-                    );
-                    false
-                } else {
-                    true
-                }
-            }
-
-            wsts::net::Message::DkgPublicShares(dkg_public_shares) => {
-                check_signer_public_key(dkg_public_shares.signer_id)
-            }
-            wsts::net::Message::DkgPrivateShares(dkg_private_shares) => {
-                check_signer_public_key(dkg_private_shares.signer_id)
-            }
-            wsts::net::Message::DkgEnd(dkg_end) => check_signer_public_key(dkg_end.signer_id),
-            wsts::net::Message::NonceResponse(nonce_response) => {
-                check_signer_public_key(nonce_response.signer_id)
-            }
-            wsts::net::Message::SignatureShareResponse(sig_share_response) => {
-                check_signer_public_key(sig_share_response.signer_id)
-            }
-        }
     }
 
     /// Determine if this signer is the signer set's coordinator for the
@@ -1877,13 +1640,13 @@ where
         given_key_is_coordinator(signer_public_key, bitcoin_chain_tip, &signer_public_keys)
     }
 
-    /// Load the signer UTXO state and choose the output key set active at the
-    /// supplied Bitcoin chain tip.
+    /// Load the signer UTXO state at the supplied Bitcoin chain tip. The
+    /// given key set locks the next signer UTXO.
     #[tracing::instrument(skip_all)]
     pub async fn get_btc_state(
         &self,
         chain_tip: &model::BitcoinBlockRef,
-        output_key_set: &SignerUtxoKeySet,
+        output_key_set: &SignerKeySet,
     ) -> Result<utxo::SignerBtcState, Error> {
         let bitcoin_client = self.context.get_bitcoin_client();
         // Target next block confirmation
@@ -2074,7 +1837,7 @@ where
             let votes = storage
                 .get_withdrawal_request_signer_votes(
                     &req.qualified_id(),
-                    params.signer_set.signer_public_keys(),
+                    &params.signer_set.signer_public_keys,
                 )
                 .await?;
 
@@ -2131,7 +1894,7 @@ where
         tracing::debug!("fetching eligible deposit requests");
         let mut eligible_deposits: Vec<utxo::DepositRequest> = Vec::new();
 
-        let signer_set = params.signer_set.signer_public_keys();
+        let signer_set = &params.signer_set.signer_public_keys;
         let signer_public_keys: Vec<PublicKey> = signer_set.iter().copied().collect();
 
         // First, we fetch pending deposit requests with initial filtering
@@ -2153,6 +1916,13 @@ where
         // Iterate through each deposit request and fetch its votes from storage
         // for the public keys in the active signer set.
         for model::DepositRequestWithKeySet { request, key_set } in pending_deposit_requests {
+            // We could have stored these before we stopped using WSTS. We
+            // can't sign for them, so the depositor has to reclaim them.
+            if key_set.version == model::KeySetVersion::V1 {
+                let outpoint = request.outpoint();
+                tracing::warn!(%outpoint, "skipping a v1 deposit");
+                continue;
+            }
             // Stacks 4.1 can't mint to these; they may predate validation.
             if !sbtc::deposits::has_supported_contract_name(&request.recipient) {
                 let outpoint = request.outpoint();
@@ -2228,24 +1998,24 @@ where
 
         // Get the current signers' BTC state.
         let signer_state = self
-            .get_btc_state(bitcoin_chain_tip, &signer_set.output_key_set())
+            .get_btc_state(bitcoin_chain_tip, &signer_set.key_set)
             .await?;
 
         // The signers' UTXO may be locked by an older key set, so the
         // current signer set's threshold doesn't tell us how many votes
         // against it can tolerate.
-        let signer_utxo_key_set_id = signer_state.utxo.key_set.id();
+        let signer_utxo_key_set_id = signer_state.utxo.key_set.id().into();
         let signer_utxo_key_set = storage
             .get_signer_key_set(&signer_utxo_key_set_id)
             .await?
             .ok_or(Error::MissingSignerKeySet(signer_utxo_key_set_id))?;
         let signer_utxo_signers =
-            utxo::InputSigners::new(&signer_utxo_key_set, signer_set.signer_public_keys());
+            utxo::InputSigners::new(&signer_utxo_key_set, &signer_set.signer_public_keys);
 
         // Count the number of signers in the current signer set. Note that
         // the number of signers is capped at [`sbtc::MAX_SIGNERS`], so,
         // the value here is well under the u16::MAX limit.
-        let num_signers = signer_set.signer_public_keys().len() as u16;
+        let num_signers = signer_set.signer_public_keys.len() as u16;
 
         let max_deposits_per_bitcoin_tx = config.signer.max_deposits_per_bitcoin_tx.get();
 
@@ -2554,8 +2324,6 @@ mod tests {
     use crate::transaction_signer::STACKS_SIGN_REQUEST_LRU_SIZE;
     use crate::transaction_signer::TxSignerEventLoop;
 
-    use std::num::NonZeroUsize;
-
     use bitvec::array::BitArray;
     use blockstack_lib::chainstate::stacks::TransactionPayload;
     use blockstack_lib::clarity::vm::types::PrincipalData;
@@ -2817,10 +2585,10 @@ mod tests {
             utxo: SignerUtxo {
                 outpoint: bitcoin::OutPoint::null(),
                 amount: 1_000_000,
-                key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                key_set: key_set.clone(),
             },
             fee_rate: 1.0,
-            output_key_set: SignerUtxoKeySet::V2(key_set),
+            output_key_set: key_set,
             last_fees: None,
             magic_bytes: *b"T3",
             op_return_version: OpReturnVersion::V1,
@@ -3087,11 +2855,9 @@ mod tests {
                 network: net.spawn(),
                 context: ctx.clone(),
                 context_window: 10,
-                wsts_state_machines: lru::LruCache::new(NonZeroUsize::new(10).unwrap()),
                 signer_private_key: *key,
                 last_presign_block: None,
                 stacks_sign_request: lru::LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-                bitcoin_sign_request: lru::LruCache::new(crate::BITCOIN_SIGN_REQUEST_LRU_SIZE),
             };
             tokio::spawn(signer.run());
             while !matches!(

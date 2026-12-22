@@ -180,11 +180,6 @@ pub enum Error {
     #[error("bitcoin push-bytes error: {0}")]
     BitcoinPushBytes(#[from] PushBytesError),
 
-    /// This can only be thrown when the number of bytes for a sighash or
-    /// not exactly equal to 32. This should never occur.
-    #[error("could not convert message in nonce request to sighash {0}")]
-    SigHashConversion(#[source] bitcoin::hashes::FromSliceError),
-
     /// This happens when the tx-signer is validating the sighash and it is
     /// known but has failed validation.
     #[error("the given sighash is known and failed validation: {0}, reason: {1}")]
@@ -194,25 +189,6 @@ pub enum Error {
     /// does not have a row for it in the database.
     #[error("the given sighash is unknown: {0}")]
     UnknownSigHash(SigHash),
-
-    /// A v1 WSTS signing round has already been started for this sighash at
-    /// the given Bitcoin chain tip.
-    #[error("a bitcoin signing round for sighash {0} was already started at chain tip {1}")]
-    BitcoinSigningRoundAlreadyStarted(SigHash, BitcoinBlockHash),
-
-    /// This happens when the coordinator requested a WSTS signature type
-    /// that does not match the prevout type this sighash was approved for.
-    #[error(
-        "signature type {signature_type:?} does not match prevout type {prevout_type} for sighash {sighash}"
-    )]
-    SignatureTypeMismatch {
-        /// The sighash the coordinator asked this signer to participate in.
-        sighash: SigHash,
-        /// The prevout type stored when this signer approved the sighash.
-        prevout_type: crate::storage::model::TxPrevoutType,
-        /// The signature type in the coordinator's WSTS request.
-        signature_type: wsts::net::SignatureType,
-    },
 
     /// This should never happen
     #[error("observed a tenure identified by a StacksBlockId with with no blocks")]
@@ -552,21 +528,20 @@ pub enum Error {
     #[error("missing signer utxo")]
     MissingSignerUtxo,
 
+    /// This happens when we try to sweep a deposit that is locked by a WSTS
+    /// aggregate key, since the signers can no longer sign for it.
+    #[error("v1 deposits are not supported; outpoint {0}")]
+    V1DepositNotSupported(bitcoin::OutPoint),
+
+    /// This happens when the signers' UTXO is locked by a WSTS aggregate
+    /// key, since the signers can no longer sign for it.
+    #[error("a v1 signers' UTXO is not supported; outpoint {0}")]
+    V1SignerUtxoNotSupported(bitcoin::OutPoint),
+
     /// This happens when we cannot find the key set locking the signers'
     /// UTXO.
     #[error("missing key set for the signers' UTXO; key set ID {0}")]
     MissingSignerKeySet(KeySetId),
-
-    /// The public key indicated in the message does not match the sender
-    /// public key.
-    #[error("public key from sender does not match one in state machine {wsts} {sender}")]
-    PublicKeyMismatch {
-        /// The sender sent a signer_id in their WSTS message, and this
-        /// corresponds to the following public key. It is s
-        wsts: Box<PublicKey>,
-        /// This is the public key of the sender of the WSTS message.
-        sender: Box<PublicKey>,
-    },
 
     /// This should only happen during the bootstrap phase of signer set or
     /// during the addition of a new signer. It arises when a signer is the
@@ -574,12 +549,6 @@ pub enum Error {
     /// database.
     #[error("no key rotation event in database")]
     NoKeyRotationEvent,
-
-    /// This arises when a signer gets a message that requires DKG to have
-    /// been run with output shares that have passed verification, but no
-    /// such shares exist.
-    #[error("no DKG shares exist that have passed verification")]
-    NoVerifiedDkgShares,
 
     /// Too many signer utxos
     #[error("too many signer utxos")]
@@ -722,10 +691,6 @@ pub enum Error {
     /// Transaction coordinator timed out
     #[error("coordinator timed out after {0} seconds")]
     CoordinatorTimeout(u64),
-
-    /// Wsts state machine returned unexpected operation result
-    #[error("unexpected operation result: {0:?}")]
-    UnexpectedOperationResult(Box<wsts::state_machine::OperationResult>),
 
     /// The smart contract has already been deployed
     #[error("smart contract already deployed, contract name: {0}")]

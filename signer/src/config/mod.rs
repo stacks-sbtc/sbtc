@@ -53,15 +53,6 @@ pub const MAX_BITCOIN_CHAIN_TIP_POLLING_INTERVAL_SECONDS: u64 = 10;
 /// deposits, so it lists at most twice this many in total.
 pub const DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
 
-/// The default mainnet activation height for v2 signer UTXOs.
-///
-/// This block height corresponds to around 2026-10-20 15:00 UTC.
-const DEFAULT_MAINNET_V2_SIGNING_BLOCK_HEIGHT: BitcoinBlockHeight =
-    BitcoinBlockHeight::new(972_295);
-
-/// The default testnet activation height for v2 signer UTXOs.
-const DEFAULT_TESTNET_V2_SIGNING_BLOCK_HEIGHT: BitcoinBlockHeight = BitcoinBlockHeight::new(245);
-
 /// The default mainnet activation height for even fee assessment.
 const DEFAULT_MAINNET_EVEN_FEES_BLOCK_HEIGHT: BitcoinBlockHeight = BitcoinBlockHeight::new(980_570);
 
@@ -397,9 +388,6 @@ impl Validatable for EmilyClientConfig {
 /// Signer-specific configuration
 #[derive(Deserialize, Clone, Debug)]
 pub struct SignerConfig {
-    /// Activation height for v2 signer UTXOs.
-    #[serde(default)]
-    pub v2_signing_block_height: Option<BitcoinBlockHeight>,
     /// Bitcoin chain-tip height at which newly proposed sweeps split
     /// transaction fees evenly across requests. If omitted, the compiled
     /// default for the configured network is used.
@@ -552,21 +540,6 @@ impl SignerConfig {
     /// Return the public key of the signer.
     pub fn public_key(&self) -> PublicKey {
         PublicKey::from_private_key(&self.private_key)
-    }
-
-    /// Return the Bitcoin height at which signer outputs switch to v2.
-    pub fn v2_signing_block_height(&self) -> BitcoinBlockHeight {
-        let default = if self.network.is_mainnet() {
-            DEFAULT_MAINNET_V2_SIGNING_BLOCK_HEIGHT
-        } else {
-            DEFAULT_TESTNET_V2_SIGNING_BLOCK_HEIGHT
-        };
-        self.v2_signing_block_height.unwrap_or(default)
-    }
-
-    /// Return whether newly-created signer outputs should use v2.
-    pub fn is_v2_signing_active(&self, block_height: BitcoinBlockHeight) -> bool {
-        block_height >= self.v2_signing_block_height()
     }
 
     /// Return the pre-sign chain-tip height at which request fees are split
@@ -1010,9 +983,9 @@ mod tests {
     }
 
     /// Operators can upgrade without editing their config files, since we
-    /// ignore the parameters that we used for DKG.
+    /// ignore the parameters that we used for WSTS.
     #[test]
-    fn removed_dkg_parameters_are_ignored() {
+    fn removed_wsts_parameters_are_ignored() {
         clear_env();
 
         let config_file = format!("{}.toml", crate::testing::DEFAULT_CONFIG_PATH.unwrap());
@@ -1025,6 +998,7 @@ mod tests {
             ("dkg_max_duration", 120),
             ("dkg_min_bitcoin_block_height", 880_088),
             ("dkg_verification_window", 10),
+            ("v2_signing_block_height", 245),
         ] {
             let signer_config = signer_config.as_table_mut().unwrap();
             signer_config.insert(parameter, toml_edit::value(value));
@@ -1046,10 +1020,6 @@ mod tests {
         set_var("SIGNER_SIGNER__EVEN_FEES_BLOCK_HEIGHT", "42");
         let settings = Settings::new_from_default_config().unwrap();
         assert_eq!(settings.signer.even_fees_block_height(), 42_u64.into());
-        assert_ne!(
-            settings.signer.even_fees_block_height(),
-            settings.signer.v2_signing_block_height()
-        );
     }
 
     #[test]
@@ -1463,17 +1433,12 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_uses_configured_activation_heights() {
+    fn mainnet_uses_configured_activation_height() {
         clear_env();
         let mut settings = Settings::new_from_default_config().unwrap();
         settings.signer.network = NetworkKind::Mainnet;
-        settings.signer.v2_signing_block_height = Some(300_u64.into());
         settings.signer.even_fees_block_height = Some(350_u64.into());
 
-        assert_eq!(
-            settings.signer.v2_signing_block_height(),
-            BitcoinBlockHeight::from(300_u64)
-        );
         assert_eq!(
             settings.signer.even_fees_block_height(),
             BitcoinBlockHeight::from(350_u64)
@@ -1481,15 +1446,11 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_uses_compiled_activation_defaults_when_unconfigured() {
+    fn mainnet_uses_compiled_activation_default_when_unconfigured() {
         clear_env();
         let mut settings = Settings::new_from_default_config().unwrap();
         settings.signer.network = NetworkKind::Mainnet;
 
-        assert_eq!(
-            settings.signer.v2_signing_block_height(),
-            DEFAULT_MAINNET_V2_SIGNING_BLOCK_HEIGHT
-        );
         assert_eq!(
             settings.signer.even_fees_block_height(),
             DEFAULT_MAINNET_EVEN_FEES_BLOCK_HEIGHT

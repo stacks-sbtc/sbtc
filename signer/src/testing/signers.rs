@@ -3,10 +3,15 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use fake::Fake as _;
+use fake::Faker;
 use sbtc::SignerKeySet;
+use sbtc::deposits::DepositScriptInputsV2;
 
 use crate::keys::PrivateKey;
 use crate::keys::PublicKey;
+use crate::keys::SignerScriptPubKey as _;
+use crate::storage::model;
 
 /// Signer info
 #[derive(Debug, Clone)]
@@ -73,4 +78,44 @@ pub fn signer_keys(signers: &[SignerInfo]) -> Vec<PublicKey> {
 pub fn v2_key_set(signer_public_keys: &[PublicKey], signatures_required: u16) -> SignerKeySet {
     let public_keys = signer_public_keys.iter().copied();
     SignerKeySet::derive(public_keys.map(PublicKey::into), signatures_required).unwrap()
+}
+
+/// Return a v1 key set of the given signers, as we stored them after a
+/// successful WSTS DKG run with the given aggregate key.
+///
+/// The signers cannot sign for inputs that are locked by a v1 key set, but
+/// their databases still have them.
+pub fn v1_key_set(
+    aggregate_key: PublicKey,
+    signer_public_keys: &[PublicKey],
+    signatures_required: u16,
+) -> model::SignerKeySet {
+    let version = model::KeySetVersion::V1;
+    model::SignerKeySet {
+        key_set_id: model::KeySetId::V1(aggregate_key.into()),
+        version,
+        script_pubkey: aggregate_key.signers_script_pubkey().into(),
+        public_keys: signer_public_keys
+            .iter()
+            .map(|key| version.member_key(key))
+            .collect(),
+        signatures_required,
+    }
+}
+
+/// Generate a random deposit request with a deposit script that is locked
+/// by the given v2 key set.
+pub fn v2_deposit_request<R>(rng: &mut R, key_set: &SignerKeySet) -> model::DepositRequest
+where
+    R: rand::Rng,
+{
+    let mut request: model::DepositRequest = Faker.fake_with_rng(rng);
+    let inputs = DepositScriptInputsV2 {
+        signer_key_set: key_set.clone(),
+        recipient: request.recipient.clone().into(),
+        max_fee: request.max_fee,
+    };
+    request.spend_script = inputs.deposit_script().to_bytes();
+    request.key_set_id = key_set.id().into();
+    request
 }

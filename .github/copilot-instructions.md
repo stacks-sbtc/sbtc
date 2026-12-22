@@ -31,7 +31,7 @@ signers, security and compatibility ahead of maintainability and style.
   release. Check that changes to P2P messages, protobufs, config and
   decision logic still work in a mixed set. Behavior that every signer must
   switch at the same moment should be gated on a Bitcoin activation height,
-  as v2 signing is with `MAINNET_V2_SIGNING_BLOCK_HEIGHT`. Flag changes
+  as even fees are with `DEFAULT_MAINNET_EVEN_FEES_BLOCK_HEIGHT`. Flag changes
   that need coordinated operator action, and check that the PR says so
   (the `breaking-protocol` or `breaking-local` label feeds the release
   notes).

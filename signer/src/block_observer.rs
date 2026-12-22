@@ -57,6 +57,7 @@ use bitcoin::hashes::Hash as _;
 use futures::stream::StreamExt as _;
 use sbtc::deposits::CreateDepositRequest;
 use sbtc::deposits::DepositInfo;
+use sbtc::deposits::DepositScriptVersion;
 use sha2::Digest as _;
 use std::collections::HashSet;
 
@@ -246,8 +247,8 @@ impl<C: Context, B> BlockObserver<C, B> {
     /// Fetch deposit requests from Emily and store the ones that pass
     /// validation into the database.
     ///
-    /// Requests already stored within the context window are skipped. Of
-    /// the rest, we validate the [`MAX_DEPOSIT_VALIDATIONS_PER_BLOCK`]
+    /// We skip v1 deposits and requests already stored within the context
+    /// window. Of the rest, we validate the [`MAX_DEPOSIT_VALIDATIONS_PER_BLOCK`]
     /// with the lowest [`deposit_request_rank`] at the given chain tip.
     #[tracing::instrument(skip_all)]
     async fn load_latest_deposit_requests(&self, chain_tip: &BitcoinBlockRef) -> Result<(), Error> {
@@ -259,9 +260,13 @@ impl<C: Context, B> BlockObserver<C, B> {
             .get_confirmed_deposit_outpoints(context_window)
             .await?;
 
+        // The signers cannot sign for v1 deposits, so we leave them out
+        // here. That way they cannot take the place of deposits that we
+        // can sweep.
         let fetched = requests.len();
         let mut selected: Vec<CreateDepositRequest> = requests
             .into_iter()
+            .filter(|request| request.deposit_script_version() != Some(DepositScriptVersion::V1))
             .filter(|request| !known.contains(&request.outpoint))
             .collect();
 
@@ -930,10 +935,15 @@ mod tests {
     use bitcoin::absolute;
     use bitcoin::taproot::LeafVersion;
     use bitcoin::transaction;
+    use blockstack_lib::clarity::vm::types::PrincipalData;
     use fake::Dummy as _;
     use fake::Fake as _;
     use model::BitcoinTxId;
     use model::ScriptPubKey;
+    use rand::rngs::OsRng;
+    use sbtc::deposits::DepositScriptInputsV2;
+    use sbtc::deposits::ReclaimScriptInputs;
+    use stacks_common::types::chainstate::StacksAddress;
 
     use crate::bitcoin::rpc::GetTxResponse;
     use crate::context::SignerSignal;
@@ -945,6 +955,8 @@ mod tests {
     use crate::testing::block_observer::TestHarness;
     use crate::testing::context::*;
     use crate::testing::get_rng;
+    use crate::testing::signers::generate_signer_set_public_keys;
+    use crate::testing::signers::v2_key_set;
 
     use super::*;
 
@@ -1218,44 +1230,29 @@ mod tests {
         // invalid requests (even though it should've validated them) and
         // BitcoinClient will return the right transaction for both of
         // them.
-        let tx_setup0 = sbtc::testing::deposits::tx_setup(lock_time, max_fee, &[amount]);
-        let deposit_request0 = CreateDepositRequest {
-            outpoint: bitcoin::OutPoint {
-                txid: tx_setup0.tx.compute_txid(),
-                vout: 0,
-            },
-            deposit_script: tx_setup0.deposits.first().unwrap().deposit_script(),
-            reclaim_script: tx_setup0.reclaims.first().unwrap().reclaim_script(),
-            recipient: None,
-            max_fee: None,
-        };
+        let (tx0, requests0) = v2_deposits(lock_time, max_fee, &[amount]);
+        let deposit_request0 = requests0[0].clone();
         let req0 = deposit_request0.clone();
         // When we validate the deposit request, we fetch the transaction
         // from bitcoin-core's blockchain. The stubs out that response.
         let get_tx_resp0 = GetTxResponse {
-            tx: tx_setup0.tx.clone(),
+            tx: tx0.clone(),
             block_hash,
             confirmations: None,
             block_time: None,
         };
 
-        let tx_setup1 = sbtc::testing::deposits::tx_setup(300, 2000, &[amount]);
+        let (tx1, requests1) = v2_deposits(300, 2000, &[amount]);
         // This one is an invalid deposit request because the deposit
         // script is wrong
         let deposit_request1 = CreateDepositRequest {
-            outpoint: bitcoin::OutPoint {
-                txid: tx_setup1.tx.compute_txid(),
-                vout: 0,
-            },
             deposit_script: bitcoin::ScriptBuf::new(),
-            reclaim_script: tx_setup1.reclaims.first().unwrap().reclaim_script(),
-            recipient: None,
-            max_fee: None,
+            ..requests1[0].clone()
         };
         // The transaction is also in the mempool, even though it is an
         // invalid deposit.
         let get_tx_resp1 = GetTxResponse {
-            tx: tx_setup1.tx.clone(),
+            tx: tx1.clone(),
             block_hash: None,
             confirmations: None,
             block_time: None,
@@ -1263,46 +1260,28 @@ mod tests {
 
         // This deposit transaction is a fine deposit, it just hasn't been
         // confirmed yet.
-        let tx_setup2 = sbtc::testing::deposits::tx_setup(400, 3000, &[amount]);
+        let (tx2, requests2) = v2_deposits(400, 3000, &[amount]);
         let get_tx_resp2 = GetTxResponse {
-            tx: tx_setup2.tx.clone(),
+            tx: tx2.clone(),
             block_hash: None,
             confirmations: None,
             block_time: None,
         };
 
-        let deposit_request2 = CreateDepositRequest {
-            outpoint: bitcoin::OutPoint {
-                txid: tx_setup2.tx.compute_txid(),
-                vout: 0,
-            },
-            deposit_script: tx_setup2.deposits.first().unwrap().deposit_script(),
-            reclaim_script: tx_setup2.reclaims.first().unwrap().reclaim_script(),
-            recipient: None,
-            max_fee: None,
-        };
+        let deposit_request2 = requests2[0].clone();
 
         // This deposit transaction is a fine deposit, it just hasn't been
         // confirmed yet.
         let max_fee = u64::MAX;
-        let tx_setup3 = sbtc::testing::deposits::tx_setup(400, max_fee, &[amount]);
+        let (tx3, requests3) = v2_deposits(400, max_fee, &[amount]);
         let get_tx_resp3 = GetTxResponse {
-            tx: tx_setup3.tx.clone(),
+            tx: tx3.clone(),
             block_hash,
             confirmations: None,
             block_time: None,
         };
 
-        let deposit_request3 = CreateDepositRequest {
-            outpoint: bitcoin::OutPoint {
-                txid: tx_setup3.tx.compute_txid(),
-                vout: 0,
-            },
-            deposit_script: tx_setup3.deposits.first().unwrap().deposit_script(),
-            reclaim_script: tx_setup3.reclaims.first().unwrap().reclaim_script(),
-            recipient: None,
-            max_fee: None,
-        };
+        let deposit_request3 = requests3[0].clone();
         let req3 = deposit_request3.clone();
 
         // Let's add the "responses" to the field that feeds the
@@ -1350,7 +1329,7 @@ mod tests {
             .load_latest_deposit_requests(&chain_tip)
             .await
             .unwrap();
-        // Only the transactions from tx_setup0 and tx_setup3 were valid.
+        // Only the transactions from tx0 and tx3 were valid.
         // Note that, since we are not using a real block hash stored in
         // the database. Our DbRead function won't actually find it. And in
         // prod we won't actually store the deposit request transaction.
@@ -1393,22 +1372,13 @@ mod tests {
         // invalid requests (even though it should've validated them) and
         // BitcoinClient will return the right transaction for both of
         // them.
-        let tx_setup0 = sbtc::testing::deposits::tx_setup(lock_time, max_fee, &[amount]);
-        let deposit_request0 = CreateDepositRequest {
-            outpoint: bitcoin::OutPoint {
-                txid: tx_setup0.tx.compute_txid(),
-                vout: 0,
-            },
-            deposit_script: tx_setup0.deposits.first().unwrap().deposit_script(),
-            reclaim_script: tx_setup0.reclaims.first().unwrap().reclaim_script(),
-            recipient: None,
-            max_fee: None,
-        };
+        let (tx0, requests0) = v2_deposits(lock_time, max_fee, &[amount]);
+        let deposit_request0 = requests0[0].clone();
         // When we validate the deposit request, we fetch the transaction
         // from bitcoin-core's blockchain. The stubs out that
         // response.
         let get_tx_resp0 = GetTxResponse {
-            tx: tx_setup0.tx.clone(),
+            tx: tx0.clone(),
             block_hash,
             confirmations: None,
             block_time: None,
@@ -1445,7 +1415,7 @@ mod tests {
 
         let storage = storage.lock().await;
         assert_eq!(storage.deposit_requests.len(), 1);
-        let db_outpoint: (BitcoinTxId, u32) = (tx_setup0.tx.compute_txid().into(), 0);
+        let db_outpoint: (BitcoinTxId, u32) = (tx0.compute_txid().into(), 0);
         assert!(storage.deposit_requests.contains_key(&db_outpoint));
 
         assert!(
@@ -1453,6 +1423,106 @@ mod tests {
                 .bitcoin_transactions_to_blocks
                 .contains_key(&db_outpoint.0)
         );
+    }
+
+    /// Return a transaction with one v2 deposit output for each of the
+    /// given amounts, and the deposit requests for those outputs.
+    fn v2_deposits(
+        lock_time: u32,
+        max_fee: u64,
+        amounts: &[u64],
+    ) -> (bitcoin::Transaction, Vec<CreateDepositRequest>) {
+        let recipient = PrincipalData::from(StacksAddress::burn_address(false));
+        let public_keys = generate_signer_set_public_keys(&mut OsRng, 3);
+        let deposit = DepositScriptInputsV2 {
+            signer_key_set: v2_key_set(&public_keys, 2),
+            recipient: recipient.clone(),
+            max_fee,
+        };
+        let reclaim = ReclaimScriptInputs::try_new(lock_time, bitcoin::ScriptBuf::new()).unwrap();
+        let deposit_script = deposit.deposit_script();
+        let reclaim_script = reclaim.reclaim_script();
+
+        let script_pubkey =
+            sbtc::deposits::to_v2_script_pubkey(deposit_script.clone(), reclaim_script.clone());
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: Vec::new(),
+            output: amounts
+                .iter()
+                .map(|amount| TxOut {
+                    value: Amount::from_sat(*amount),
+                    script_pubkey: script_pubkey.clone(),
+                })
+                .collect(),
+        };
+
+        let txid = tx.compute_txid();
+        let requests = (0..)
+            .zip(amounts)
+            .map(|(vout, _)| CreateDepositRequest {
+                outpoint: OutPoint { txid, vout },
+                deposit_script: deposit_script.clone(),
+                reclaim_script: reclaim_script.clone(),
+                recipient: Some(recipient.clone()),
+                max_fee: Some(max_fee),
+            })
+            .collect();
+        (tx, requests)
+    }
+
+    /// Emily requests for v1 deposits are not stored, and they don't take
+    /// the place of requests for v2 deposits, however many there are.
+    #[tokio::test]
+    async fn v1_deposits_are_skipped() {
+        let mut rng = get_rng();
+        let mut test_harness = TestHarness::generate(&mut rng, 20, 0..5);
+        let deposit_block = test_harness.bitcoin_blocks()[5].block_hash;
+
+        // The v1 deposits are confirmed and valid.
+        let amounts = [500_000; MAX_DEPOSIT_VALIDATIONS_PER_BLOCK];
+        let setup = sbtc::testing::deposits::tx_setup(150, 32_000, &amounts);
+        let v1_txid = setup.tx.compute_txid();
+        let v1_requests: Vec<CreateDepositRequest> = (0..)
+            .zip(setup.deposits.iter().zip(&setup.reclaims))
+            .map(|(vout, (deposit, reclaim))| CreateDepositRequest {
+                outpoint: OutPoint { txid: v1_txid, vout },
+                deposit_script: deposit.deposit_script(),
+                reclaim_script: reclaim.reclaim_script(),
+                recipient: None,
+                max_fee: None,
+            })
+            .collect();
+        for request in v1_requests.iter() {
+            request.validate_tx(&setup.tx, false).unwrap();
+        }
+        test_harness.add_pending_deposits(&v1_requests);
+
+        // There are exactly as many v2 deposits as we validate per block.
+        let (tx, v2_requests) = v2_deposits(150, 32_000, &amounts);
+        test_harness.add_pending_deposits(&v2_requests);
+
+        for tx in [setup.tx, tx] {
+            let response = GetTxResponse {
+                tx: tx.clone(),
+                block_hash: Some(deposit_block),
+                confirmations: None,
+                block_time: None,
+            };
+            test_harness.add_deposit(tx.compute_txid(), response);
+        }
+
+        let storage = storage::memory::Store::new_shared();
+        let block_observer = observer_on_harness_chain(&test_harness, &storage).await;
+        let chain_tip: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut rng);
+        block_observer
+            .load_latest_deposit_requests(&chain_tip)
+            .await
+            .unwrap();
+
+        let expected: BTreeSet<_> = v2_requests.iter().map(|req| req.outpoint).collect();
+        assert_eq!(stored_outpoints(&storage).await, expected);
     }
 
     /// Emily requests past the per-block cap wait for a later block, and
@@ -1466,21 +1536,11 @@ mod tests {
         // Without the stored-request filter, the second call ranks the
         // same 100 requests first again.
         let amounts = [500_000; MAX_DEPOSIT_VALIDATIONS_PER_BLOCK * 3 / 2];
-        let setup = sbtc::testing::deposits::tx_setup(150, 32_000, &amounts);
-        let txid = setup.tx.compute_txid();
-        let requests: Vec<CreateDepositRequest> = (0..)
-            .zip(setup.deposits.iter().zip(&setup.reclaims))
-            .map(|(vout, (deposit, reclaim))| CreateDepositRequest {
-                outpoint: OutPoint { txid, vout },
-                deposit_script: deposit.deposit_script(),
-                reclaim_script: reclaim.reclaim_script(),
-                recipient: None,
-                max_fee: None,
-            })
-            .collect();
+        let (tx, requests) = v2_deposits(150, 32_000, &amounts);
+        let txid = tx.compute_txid();
 
         let response = GetTxResponse {
-            tx: setup.tx.clone(),
+            tx,
             block_hash: Some(deposit_block),
             confirmations: None,
             block_time: None,
@@ -1519,16 +1579,10 @@ mod tests {
         let mut test_harness = TestHarness::generate(&mut rng, 20, 0..5);
         let deposit_block = test_harness.bitcoin_blocks()[5].block_hash;
 
-        let setup = sbtc::testing::deposits::tx_setup(150, 32_000, &[500_000]);
-        let deposit = CreateDepositRequest {
-            outpoint: OutPoint::new(setup.tx.compute_txid(), 0),
-            deposit_script: setup.deposits[0].deposit_script(),
-            reclaim_script: setup.reclaims[0].reclaim_script(),
-            recipient: None,
-            max_fee: None,
-        };
+        let (tx, requests) = v2_deposits(150, 32_000, &[500_000]);
+        let deposit = requests[0].clone();
         let response = GetTxResponse {
-            tx: setup.tx.clone(),
+            tx,
             block_hash: Some(deposit_block),
             confirmations: None,
             block_time: None,
@@ -1579,21 +1633,11 @@ mod tests {
         let deposit_block = test_harness.bitcoin_blocks()[5].block_hash;
 
         let amounts = [500_000; MAX_DEPOSIT_VALIDATIONS_PER_BLOCK * 3 / 2];
-        let setup = sbtc::testing::deposits::tx_setup(150, 32_000, &amounts);
-        let txid = setup.tx.compute_txid();
-        let requests: Vec<CreateDepositRequest> = (0..)
-            .zip(setup.deposits.iter().zip(&setup.reclaims))
-            .map(|(vout, (deposit, reclaim))| CreateDepositRequest {
-                outpoint: OutPoint { txid, vout },
-                deposit_script: deposit.deposit_script(),
-                reclaim_script: reclaim.reclaim_script(),
-                recipient: None,
-                max_fee: None,
-            })
-            .collect();
+        let (tx, requests) = v2_deposits(150, 32_000, &amounts);
+        let txid = tx.compute_txid();
 
         let response = GetTxResponse {
-            tx: setup.tx.clone(),
+            tx,
             block_hash: Some(deposit_block),
             confirmations: None,
             block_time: None,
