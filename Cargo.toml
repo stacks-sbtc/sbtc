@@ -11,7 +11,6 @@ members = [
     "emily/openapi-gen",
     "sbtc",
     "signer",
-    "wsts",
 ]
 
 [workspace.dependencies]
@@ -22,7 +21,6 @@ emily-client = { path = "./.generated-sources/emily/client/rust/public" }
 emily-handler = { path = "./emily/handler" }
 sbtc = { path = "./sbtc" }
 testing-emily-client = { path = "./.generated-sources/emily/client/rust/testing" }
-wsts = { path = "./wsts" }
 
 # Stacks-Core Dependencies
 clarity = { git = "https://github.com/stacks-network/stacks-core", rev = "1cba695b09690790b1220b0f5d149f70f78ddea5", default-features = false }
@@ -30,7 +28,6 @@ stacks-common = { git = "https://github.com/stacks-network/stacks-core", rev = "
 stackslib = { git = "https://github.com/stacks-network/stacks-core", rev = "1cba695b09690790b1220b0f5d149f70f78ddea5", default-features = false }
 
 # Crates.io
-aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc", "getrandom"] }
 argon2 = { version = "0.5.3", default-features = false, features = ["alloc"] }
 assert_matches = { version = "1.5.0", default-features = false }
 aws-config = { version = "1.8.15", default-features = false, features = ["rustls", "rt-tokio"] }
@@ -62,14 +59,9 @@ libp2p-identity = { version = "0.3.1", default-features = false, features = ["se
 lru = { version = "0.12.5", default-features = false }
 metrics = { version = "0.24.3", default-features = false }
 metrics-exporter-prometheus = { version = "0.18.1", default-features = false, features = ["http-listener"] }
-num-traits = { version = "0.2.19", default-features = false }
-p256k1 = { version = "7.2.2", default-features = false }
-polynomial = { version = "0.2.6", default-features = false, features = ["serde"] }
 proptest = { version = "1.6.0", default-features = false, features = ["std"] }
 prost = { version = "0.13.4", default-features = false, features = ["derive"] }
 rand = { version = "0.8.5", default-features = false }
-rand_chacha = { version = "0.3.1", default-features = false }
-rand_core = { version = "0.6.4", default-features = false }
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "rustls"] }
 secp256k1 = { version = "0.29.0", default-features = false, features = ["std", "rand", "alloc", "serde", "global-context", "recovery"] }
 serde = { version = "1.0.217", default-features = false, features = ["derive"] }
