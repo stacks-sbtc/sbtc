@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::ops::Deref as _;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -1040,7 +1041,6 @@ async fn block_observer_handles_update_limits(deployed: bool, sbtc_limits: SbtcL
     // information about the Stacks blockchain, so we need to prep it, even
     // though it isn't necessary for our test.
     let chain_tip = get_canonical_chain_tip(rpc);
-    let db2 = db.clone();
     ctx.with_stacks_client(|client| {
         client
             .expect_get_tenure_info()
@@ -1065,20 +1065,10 @@ async fn block_observer_handles_update_limits(deployed: bool, sbtc_limits: SbtcL
             })))
         });
 
-        // The coordinator broadcasts a rotate keys transaction if it is
-        // not up-to-date with their view of the current aggregate key. The
-        // response of here means that the stacks node has a record of a
-        // rotate keys contract call being executed once we have verified
-        // shares.
+        // The registry has no signer set info until the first key rotation.
         client
             .expect_get_current_signer_set_info()
-            .returning(move |_| {
-                let db = db2.clone();
-                Box::pin(async move {
-                    let shares = db.get_latest_verified_dkg_shares().await?;
-                    Ok(shares.map(SignerSetInfo::from))
-                })
-            });
+            .returning(|_| Box::pin(std::future::ready(Ok(None))));
     })
     .await;
 
@@ -1361,7 +1351,8 @@ async fn block_observer_updates_state_after_observing_bitcoin_block() {
     // We need to set up the stacks client as well. We use it to fetch
     // information about the Stacks blockchain, so we need to prep it, even
     // though it isn't necessary for our test.
-    let db2 = db.clone();
+    let registry: Arc<Mutex<Option<SignerSetInfo>>> = Arc::new(Mutex::new(None));
+    let mocked_registry = registry.clone();
     let chain_tip = get_canonical_chain_tip(rpc);
     ctx.with_stacks_client(|client| {
         client
@@ -1393,12 +1384,8 @@ async fn block_observer_updates_state_after_observing_bitcoin_block() {
         client
             .expect_get_current_signer_set_info()
             .returning(move |_| {
-                let db2 = db2.clone();
-
-                Box::pin(async move {
-                    let info = db2.get_latest_verified_dkg_shares().await?;
-                    Ok(info.map(Into::into))
-                })
+                let info = mocked_registry.lock().unwrap().clone();
+                Box::pin(std::future::ready(Ok(info)))
             });
 
         client.expect_get_contract_source().returning(|_, _| {
@@ -1466,19 +1453,20 @@ async fn block_observer_updates_state_after_observing_bitcoin_block() {
     assert_eq!(db_chain_tip, Some(chain_tip));
 
     // There is no aggregate key since there aren't any key rotation
-    // contract calls and no DKG shares. But the current signer set should
-    // be the bootstrap signing set now.
+    // contract calls.
     assert_eq!(state.get_current_limits(), SbtcLimits::unlimited());
     assert!(state.registry_signer_set_info().is_none());
 
     // Okay now we're going to show what happens if we the stacks node has
-    // received a key-rotation contract call. However, we are mocking
-    // stacks and using entries in the DKG shares table as a proxy for the
-    // key rotation contract call.
-    let mut dkg_shares: EncryptedDkgShares = Faker.fake_with_rng(&mut rng);
-    dkg_shares.dkg_shares_status = model::DkgSharesStatus::Verified;
+    // received a key-rotation contract call.
+    let public_keys = testing::signers::generate_signer_set_public_keys(&mut rng, 3);
+    let rotated_info = SignerSetInfo {
+        aggregate_key: chain_tip.into(),
+        signer_set: public_keys.into_iter().collect(),
+        signatures_required: 2,
+    };
+    registry.lock().unwrap().replace(rotated_info.clone());
 
-    db.write_encrypted_dkg_shares(&dkg_shares).await.unwrap();
     // We need to set this to true so that the block observer updates the
     // signer state with the correct signer set info.
     ctx.state().set_sbtc_contracts_deployed();
@@ -1495,20 +1483,10 @@ async fn block_observer_updates_state_after_observing_bitcoin_block() {
         .expect("cannot get chain tip");
     assert_eq!(db_chain_tip, Some(chain_tip));
 
-    // We expect the signer state to be the same as what is in the rotate
-    // keys event in the database.
-    let signer_set = dkg_shares.signer_set_public_keys();
-    let signer_set_info = state.registry_signer_set_info().unwrap();
+    // We expect the signer state to be the same as what is in the
+    // registry.
     assert_eq!(state.get_current_limits(), SbtcLimits::unlimited());
-    assert_eq!(
-        signer_set_info.aggregate_key,
-        dkg_shares.aggregate_key.into()
-    );
-    assert_eq!(
-        signer_set_info.signatures_required,
-        dkg_shares.signature_share_threshold
-    );
-    assert_eq!(signer_set_info.signer_set, signer_set);
+    assert_eq!(state.registry_signer_set_info(), Some(rotated_info));
 
     testing::storage::drop_db(db).await;
 }

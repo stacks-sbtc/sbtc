@@ -1161,7 +1161,7 @@ impl TestSweepSetup2 {
     pub async fn store_happy_path_data(&self, db: &PgStore) {
         self.store_deposit_txs(db).await;
         self.store_sweep_tx(db).await;
-        self.store_dkg_shares(db).await;
+        self.store_key_set(db).await;
         self.store_deposit_request(db).await;
         self.store_deposit_decisions(db).await;
         self.store_withdrawal_requests(db).await;
