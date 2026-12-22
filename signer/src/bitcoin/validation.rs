@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use bitcoin::Amount;
 use bitcoin::OutPoint;
 use bitcoin::ScriptBuf;
-use bitcoin::XOnlyPublicKey;
 use bitcoin::relative::LockTime;
 use bitvec::array::BitArray;
 
@@ -18,7 +17,6 @@ use crate::MAX_MEMPOOL_PACKAGE_TX_COUNT;
 use crate::WITHDRAWAL_BLOCKS_EXPIRY;
 use crate::bitcoin::rpc::assess_mempool_sweep_transaction_fees;
 use crate::bitcoin::utxo::BitcoinSignerSet;
-use crate::bitcoin::utxo::DepositSigningKey;
 use crate::bitcoin::utxo::FeeAssessment;
 use crate::bitcoin::utxo::SignerBtcState;
 use crate::context::Context;
@@ -33,7 +31,6 @@ use crate::storage::model::BitcoinTxId;
 use crate::storage::model::BitcoinTxRef;
 use crate::storage::model::BitcoinTxSigHash;
 use crate::storage::model::BitcoinWithdrawalOutput;
-use crate::storage::model::DkgSharesStatus;
 use crate::storage::model::QualifiedRequestId;
 use crate::storage::model::SignerVotes;
 use crate::storage::model::StacksPrincipal;
@@ -222,7 +219,7 @@ impl BitcoinPreSignRequest {
                     .get_deposit_request_signer_votes(
                         &txid,
                         output_index,
-                        btc_ctx.signer_set.signer_public_keys(),
+                        &btc_ctx.signer_set.signer_public_keys,
                     )
                     .await?;
 
@@ -244,7 +241,7 @@ impl BitcoinPreSignRequest {
                 let votes = db
                     .get_withdrawal_request_signer_votes(
                         qualified_id,
-                        btc_ctx.signer_set.signer_public_keys(),
+                        &btc_ctx.signer_set.signer_public_keys,
                     )
                     .await?;
 
@@ -334,7 +331,7 @@ impl BitcoinPreSignRequest {
         let last_fees =
             assess_mempool_sweep_transaction_fees(&bitcoin_client, &signer_utxo).await?;
 
-        let output_key_set = btc_ctx.signer_set.output_key_set();
+        let output_key_set = btc_ctx.signer_set.key_set.clone();
         let op_return_version = ctx
             .config()
             .signer
@@ -561,10 +558,8 @@ impl BitcoinTxValidationData {
     ///
     /// This checks that all deposits and withdrawals pass validation. Note
     /// that the transaction can still pass validation if this signer is
-    /// not a part of the signing set locking one or more deposits, or if
-    /// the DKG shares locking one of the deposit inputs have not passed
-    /// verification for the signer. In such cases, it will just sign for
-    /// the deposits that it can.
+    /// not a part of the signing set locking one or more deposits. In such
+    /// cases, it will just sign for the deposits that it can.
     pub fn is_valid_tx(&self) -> bool {
         // A transaction is invalid if it is not servicing any deposit or
         // withdrawal requests. Doing so costs fees and the signers do not
@@ -582,10 +577,7 @@ impl BitcoinTxValidationData {
         let deposit_validation_results = self.reports.deposits.iter().all(|(_, report)| {
             matches!(
                 report.validate(chain_tip_height, tx, tx_fee, sbtc_limits),
-                InputValidationResult::Ok
-                    | InputValidationResult::CannotSignUtxo
-                    | InputValidationResult::DkgSharesUnverified
-                    | InputValidationResult::DkgSharesVerifyFailed
+                InputValidationResult::Ok | InputValidationResult::CannotSignUtxo
             )
         });
 
@@ -660,27 +652,14 @@ pub enum InputValidationResult {
     AmountTooHigh,
     /// The assessed fee exceeds the max-fee in the deposit request.
     FeeTooHigh,
-    /// The signer is not part of the signer set that generated the
-    /// aggregate public key used to lock the deposit funds.
-    ///
-    /// TODO: For v1 every signer should be able to sign for all deposits,
-    /// but for v2 this will not be the case. So we'll need to decide
-    /// whether a particular deposit cannot be signed by a particular
-    /// signers means that the entire transaction is rejected from that
-    /// signer.
+    /// The signer is not part of the signer set that locks the deposit
+    /// funds.
     CannotSignUtxo,
     /// The deposit transaction has been confirmed on a bitcoin block
     /// that is not part of the canonical bitcoin blockchain.
     TxNotOnBestChain,
     /// The deposit UTXO has already been spent.
     DepositUtxoSpent,
-    /// The DKG shares associated with the aggregate key locking the
-    /// deposit spend path of the deposit UTXO has failed verification.
-    DkgSharesVerifyFailed,
-    /// The DKG shares associated with the aggregate key locking the
-    /// deposit spend path has not been verified. We are not sure whether
-    /// the signers can produce a signature for these shares.
-    DkgSharesUnverified,
     /// Given the current time and block height, it would be imprudent to
     /// attempt to sweep in a deposit request with the given lock-time.
     LockTimeExpiry,
@@ -866,38 +845,10 @@ pub struct DepositRequestReport {
     pub deposit_script: ScriptBuf,
     /// The reclaim script hash for the deposit.
     pub reclaim_script_hash: TaprootScriptHash,
-    /// Version-specific signing data for the deposit.
-    pub signing_data: DepositRequestSigningData,
-}
-
-/// Version-specific data needed to validate and sign a deposit input.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DepositRequestSigningData {
-    /// A legacy deposit locked by a WSTS aggregate key.
-    V1 {
-        /// The aggregate x-only public key locking the deposit.
-        signers_public_key: XOnlyPublicKey,
-        /// The status of the DKG shares associated with the aggregate key.
-        dkg_shares_status: Option<DkgSharesStatus>,
-        /// The Stacks principal in the deposit script.
-        recipient: StacksPrincipal,
-    },
-    /// A deposit locked by independent signatures over a `multi_a` script.
-    V2 {
-        /// The key set in the deposit script's `multi_a` script.
-        key_set: SignerKeySet,
-        /// The Stacks principal committed to by the deposit script.
-        recipient: StacksPrincipal,
-    },
-}
-
-impl DepositRequestSigningData {
-    /// The Stacks principal that receives the minted sBTC.
-    fn recipient(&self) -> &StacksPrincipal {
-        match self {
-            Self::V1 { recipient, .. } | Self::V2 { recipient, .. } => recipient,
-        }
-    }
+    /// The key set in the deposit script's `multi_a` script.
+    pub key_set: SignerKeySet,
+    /// The Stacks principal committed to by the deposit script.
+    pub recipient: StacksPrincipal,
 }
 
 impl DepositRequestReport {
@@ -970,7 +921,7 @@ impl DepositRequestReport {
             return InputValidationResult::MintAmountBelowDustLimit;
         }
 
-        if !sbtc::deposits::has_supported_contract_name(self.signing_data.recipient()) {
+        if !sbtc::deposits::has_supported_contract_name(&self.recipient) {
             return InputValidationResult::RecipientContractNameTooLong;
         }
 
@@ -996,42 +947,19 @@ impl DepositRequestReport {
             None => return InputValidationResult::NoVote,
         }
 
-        // Only legacy deposits depend on verified DKG shares. V2 deposits
-        // use the independently derived key material validated by `can_sign`.
-        if let DepositRequestSigningData::V1 { dkg_shares_status, .. } = &self.signing_data {
-            match dkg_shares_status {
-                Some(DkgSharesStatus::Verified) => {}
-                Some(DkgSharesStatus::Unverified) => {
-                    return InputValidationResult::DkgSharesUnverified;
-                }
-                Some(DkgSharesStatus::Failed) => {
-                    return InputValidationResult::DkgSharesVerifyFailed;
-                }
-                None => return InputValidationResult::CannotSignUtxo,
-            }
-        }
-
         InputValidationResult::Ok
     }
 
     /// As deposit request.
     fn to_deposit_request(&self, votes: &SignerVotes) -> DepositRequest {
-        let signers_public_key = match &self.signing_data {
-            DepositRequestSigningData::V1 { signers_public_key, .. } => {
-                DepositSigningKey::V1(*signers_public_key)
-            }
-            DepositRequestSigningData::V2 { key_set, recipient } => DepositSigningKey::V2 {
-                key_set: key_set.clone(),
-                recipient: recipient.clone(),
-            },
-        };
         DepositRequest {
             outpoint: self.outpoint,
             max_fee: self.max_fee,
             amount: self.amount,
             deposit_script: self.deposit_script.clone(),
             reclaim_script_hash: self.reclaim_script_hash.clone(),
-            signers_public_key,
+            key_set: self.key_set.clone(),
+            recipient: self.recipient.clone(),
             signer_bitmap: votes.into(),
             // Unused, since the transaction signer doesn't package
             // requests. Saying that no one can sign fails closed.
@@ -1214,21 +1142,14 @@ mod tests {
             .into()
     }
 
-    /// Construct v2 signing data for deposit-report validation tests.
-    fn v2_signing_data() -> DepositRequestSigningData {
-        DepositRequestSigningData::V2 {
-            key_set: SignerKeySet::new([*sbtc::UNSPENDABLE_TAPROOT_KEY], 1).unwrap(),
-            recipient: PrincipalData::from(StacksAddress::burn_address(false)).into(),
-        }
+    /// Return a key set for deposit-report validation tests.
+    fn test_key_set() -> SignerKeySet {
+        SignerKeySet::new([*sbtc::UNSPENDABLE_TAPROOT_KEY], 1).unwrap()
     }
 
-    /// Construct legacy signing data for deposit-report validation tests.
-    fn v1_signing_data(dkg_shares_status: Option<DkgSharesStatus>) -> DepositRequestSigningData {
-        DepositRequestSigningData::V1 {
-            signers_public_key: *sbtc::UNSPENDABLE_TAPROOT_KEY,
-            dkg_shares_status,
-            recipient: PrincipalData::from(StacksAddress::burn_address(false)).into(),
-        }
+    /// Return a recipient for deposit-report validation tests.
+    fn test_recipient() -> StacksPrincipal {
+        PrincipalData::from(StacksAddress::burn_address(false)).into()
     }
 
     #[test_case(DepositReportErrorMapping {
@@ -1242,7 +1163,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::TxNotOnBestChain,
         chain_tip_height: 2u64.into(),
@@ -1259,7 +1181,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::DepositUtxoSpent,
         chain_tip_height: 2u64.into(),
@@ -1276,7 +1199,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::NoVote,
         chain_tip_height: 2u64.into(),
@@ -1293,7 +1217,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::CannotSignUtxo,
         chain_tip_height: 2u64.into(),
@@ -1310,7 +1235,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::RejectedRequest,
         chain_tip_height: 2u64.into(),
@@ -1327,7 +1253,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::LockTimeExpiry,
         chain_tip_height: 2u64.into(),
@@ -1344,7 +1271,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::LockTimeExpiry,
         chain_tip_height: 2u64.into(),
@@ -1361,7 +1289,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::UnsupportedLockTime,
         chain_tip_height: 2u64.into(),
@@ -1378,7 +1307,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::Ok,
         chain_tip_height: 2u64.into(),
@@ -1395,27 +1325,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
-        },
-        status: InputValidationResult::Ok,
-        chain_tip_height: 2u64.into(),
-        limits: SbtcLimits::new_per_deposit(0, u64::MAX),
-    } ; "v2-does-not-require-dkg-shares")]
-    #[test_case(DepositReportErrorMapping {
-        report: DepositRequestReport {
-            status: DepositConfirmationStatus::Confirmed(0u64.into(), BitcoinBlockHash::from([0; 32])),
-            can_sign: Some(true),
-            can_accept: Some(true),
-            amount: 100_000_000,
-            max_fee: u64::MAX,
-            lock_time: LockTime::from_height(DEPOSIT_LOCKTIME_BLOCK_BUFFER + 3),
-            outpoint: OutPoint::null(),
-            deposit_script: ScriptBuf::new(),
-            reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: DepositRequestSigningData::V2 {
-                key_set: SignerKeySet::new([*sbtc::UNSPENDABLE_TAPROOT_KEY], 1).unwrap(),
-                recipient: contract_recipient(41),
-            },
+            key_set: SignerKeySet::new([*sbtc::UNSPENDABLE_TAPROOT_KEY], 1).unwrap(),
+            recipient: contract_recipient(41),
         },
         status: InputValidationResult::RecipientContractNameTooLong,
         chain_tip_height: 2u64.into(),
@@ -1432,10 +1343,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: DepositRequestSigningData::V2 {
-                key_set: SignerKeySet::new([*sbtc::UNSPENDABLE_TAPROOT_KEY], 1).unwrap(),
-                recipient: contract_recipient(40),
-            },
+            key_set: SignerKeySet::new([*sbtc::UNSPENDABLE_TAPROOT_KEY], 1).unwrap(),
+            recipient: contract_recipient(40),
         },
         status: InputValidationResult::Ok,
         chain_tip_height: 2u64.into(),
@@ -1452,7 +1361,8 @@ mod tests {
             outpoint: OutPoint::new(bitcoin::Txid::from_byte_array([1; 32]), 0),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::Unknown,
         chain_tip_height: 2u64.into(),
@@ -1469,7 +1379,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::Ok,
         chain_tip_height: 2u64.into(),
@@ -1486,7 +1397,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::FeeTooHigh,
         chain_tip_height: 2u64.into(),
@@ -1503,7 +1415,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::MintAmountBelowDustLimit,
         chain_tip_height: 2u64.into(),
@@ -1520,7 +1433,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::Ok,
         chain_tip_height: 2u64.into(),
@@ -1537,7 +1451,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::FeeTooHigh,
         chain_tip_height: 2u64.into(),
@@ -1554,7 +1469,8 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::AmountTooHigh,
         chain_tip_height: 2u64.into(),
@@ -1571,63 +1487,13 @@ mod tests {
             outpoint: OutPoint::null(),
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         },
         status: InputValidationResult::AmountTooLow,
         chain_tip_height: 2u64.into(),
         limits: SbtcLimits::new_per_deposit(100_000_000, u64::MAX),
     } ; "amount-too-low")]
-    #[test_case(DepositReportErrorMapping {
-        report: DepositRequestReport {
-            status: DepositConfirmationStatus::Confirmed(0u64.into(), BitcoinBlockHash::from([0; 32])),
-            can_sign: Some(true),
-            can_accept: Some(true),
-            amount: 100_000_000,
-            max_fee: u64::MAX,
-            lock_time: LockTime::from_height(DEPOSIT_LOCKTIME_BLOCK_BUFFER + 3),
-            outpoint: OutPoint::null(),
-            deposit_script: ScriptBuf::new(),
-            reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v1_signing_data(Some(DkgSharesStatus::Unverified)),
-        },
-        status: InputValidationResult::DkgSharesUnverified,
-        chain_tip_height: 2u64.into(),
-        limits: SbtcLimits::new_per_deposit(0, u64::MAX),
-    } ; "unverified-dkg-shares")]
-    #[test_case(DepositReportErrorMapping {
-        report: DepositRequestReport {
-            status: DepositConfirmationStatus::Confirmed(0u64.into(), BitcoinBlockHash::from([0; 32])),
-            can_sign: Some(true),
-            can_accept: Some(true),
-            amount: 100_000_000,
-            max_fee: u64::MAX,
-            lock_time: LockTime::from_height(DEPOSIT_LOCKTIME_BLOCK_BUFFER + 3),
-            outpoint: OutPoint::null(),
-            deposit_script: ScriptBuf::new(),
-            reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v1_signing_data(Some(DkgSharesStatus::Failed)),
-        },
-        status: InputValidationResult::DkgSharesVerifyFailed,
-        chain_tip_height: 2u64.into(),
-        limits: SbtcLimits::new_per_deposit(0, u64::MAX),
-    } ; "dkg-shares-failed-verification")]
-    #[test_case(DepositReportErrorMapping {
-        report: DepositRequestReport {
-            status: DepositConfirmationStatus::Confirmed(0u64.into(), BitcoinBlockHash::from([0; 32])),
-            can_sign: Some(true),
-            can_accept: Some(true),
-            amount: 100_000_000,
-            max_fee: u64::MAX,
-            lock_time: LockTime::from_height(DEPOSIT_LOCKTIME_BLOCK_BUFFER + 3),
-            outpoint: OutPoint::null(),
-            deposit_script: ScriptBuf::new(),
-            reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v1_signing_data(None),
-        },
-        status: InputValidationResult::CannotSignUtxo,
-        chain_tip_height: 2u64.into(),
-        limits: SbtcLimits::new_per_deposit(0, u64::MAX),
-    } ; "no-dkg-shares-status")]
     fn deposit_report_validation(mapping: DepositReportErrorMapping) {
         let mut tx = crate::testing::btc::base_signer_transaction();
         tx.input.push(TxIn {
@@ -1687,7 +1553,8 @@ mod tests {
             outpoint: deposit_outpoint,
             deposit_script: ScriptBuf::new(),
             reclaim_script_hash: TaprootScriptHash::zeros(),
-            signing_data: v2_signing_data(),
+            key_set: test_key_set(),
+            recipient: test_recipient(),
         };
         let chain_tip_height = 2_u64.into();
         let limits = SbtcLimits::new_per_deposit(0, u64::MAX);
@@ -2511,7 +2378,8 @@ mod tests {
                 lock_time: LockTime::from_height(100),
                 deposit_script: ScriptBuf::new(),
                 reclaim_script_hash: TaprootScriptHash::zeros(),
-                signing_data: v2_signing_data(),
+                key_set: test_key_set(),
+                recipient: test_recipient(),
             },
             SignerVotes::from(Vec::new()),
         )

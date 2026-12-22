@@ -5,7 +5,7 @@ use sha2::{Digest as _, Sha256};
 use crate::{
     DEPOSIT_LOCKTIME_BLOCK_BUFFER, WITHDRAWAL_FINALITY_MIN_STACKS_BLOCKS,
     bitcoin::{
-        utxo::{SignerUtxo, SignerUtxoKeySet},
+        utxo::SignerUtxo,
         validation::{DepositRequestReport, WithdrawalRequestReport},
     },
     error::Error,
@@ -19,24 +19,12 @@ use crate::{
 
 use super::{SharedStore, store::InMemoryTransaction, store::Store};
 
-/// Return the signer key material indexed by the scriptPubKey that it controls.
-fn signer_utxo_key_sets(store: &Store) -> BTreeMap<bitcoin::ScriptBuf, SignerUtxoKeySet> {
+/// Return the signer key sets indexed by the scriptPubKeys that they control.
+fn signer_utxo_key_sets(store: &Store) -> BTreeMap<bitcoin::ScriptBuf, &model::SignerKeySet> {
     store
         .signer_key_sets
         .values()
-        .map(|(_, stored_key_set)| {
-            let key_set = match stored_key_set.key_set_id {
-                model::KeySetId::V1(public_key) => SignerUtxoKeySet::V1(public_key.into()),
-                model::KeySetId::V2(_) => {
-                    let public_keys = stored_key_set.public_keys.iter().map(Into::into);
-                    SignerUtxoKeySet::V2(sbtc::SignerKeySet::new_unchecked(
-                        public_keys,
-                        stored_key_set.signatures_required,
-                    ))
-                }
-            };
-            (stored_key_set.script_pubkey.clone().into(), key_set)
-        })
+        .map(|(_, key_set)| (key_set.script_pubkey.clone().into(), key_set))
         .collect()
 }
 

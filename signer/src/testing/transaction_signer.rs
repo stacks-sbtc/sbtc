@@ -1,6 +1,5 @@
 //! Test utilities for the transaction signer
 
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use crate::blocklist_client;
@@ -12,7 +11,6 @@ use crate::error::Error;
 use crate::keys::PrivateKey;
 use crate::network::MessageTransfer;
 use crate::transaction_signer;
-use crate::transaction_signer::BITCOIN_SIGN_REQUEST_LRU_SIZE;
 use crate::transaction_signer::STACKS_SIGN_REQUEST_LRU_SIZE;
 
 use lru::LruCache;
@@ -43,10 +41,8 @@ where
                 network,
                 signer_private_key,
                 context_window,
-                wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
                 last_presign_block: None,
                 stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-                bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
             },
             context,
         }

@@ -64,7 +64,7 @@ where
         .signer
         .op_return_version(btc_ctx.chain_tip_height);
     SignerBtcState {
-        output_key_set: btc_ctx.signer_set.output_key_set(),
+        output_key_set: btc_ctx.signer_set.key_set.clone(),
         utxo: signer_utxo,
         fee_rate: request.fee_rate,
         last_fees: request
@@ -163,8 +163,6 @@ async fn one_tx_per_request_set(
     let stacks_chain_tip = db.get_stacks_chain_tip(&chain_tip).await.unwrap().unwrap();
     ctx.state().set_stacks_chain_tip(stacks_chain_tip.into());
 
-    let aggregate_key = setup.signers.signer.keypair.public_key().into();
-
     let request = BitcoinPreSignRequest {
         request_package: vec![TxRequestIds {
             deposits: setup.deposit_outpoints(),
@@ -179,11 +177,7 @@ async fn one_tx_per_request_set(
         chain_tip_height: chain_tip_block.block_height,
         withdrawal_finality_height: None,
         signer_public_key: setup.signers.keys[0],
-        signer_set: BitcoinSignerSet::V1 {
-            aggregate_key,
-            signer_public_keys: setup.signers.keys.iter().copied().collect(),
-            signatures_required: setup.signatures_required,
-        },
+        signer_set: BitcoinSignerSet::new(setup.signers.signer_set_info()).unwrap(),
     };
 
     let validation_data = request
@@ -283,8 +277,6 @@ async fn one_invalid_deposit_invalidates_tx() {
     let stacks_chain_tip = db.get_stacks_chain_tip(&chain_tip).await.unwrap().unwrap();
     ctx.state().set_stacks_chain_tip(stacks_chain_tip.into());
 
-    let aggregate_key = setup.signers.signer.keypair.public_key().into();
-
     let request = BitcoinPreSignRequest {
         request_package: vec![TxRequestIds {
             deposits: setup.deposit_outpoints(),
@@ -299,11 +291,7 @@ async fn one_invalid_deposit_invalidates_tx() {
         chain_tip_height: chain_tip_block.block_height,
         withdrawal_finality_height: None,
         signer_public_key: setup.signers.keys[0],
-        signer_set: BitcoinSignerSet::V1 {
-            aggregate_key,
-            signer_public_keys: setup.signers.keys.iter().copied().collect(),
-            signatures_required: setup.signatures_required,
-        },
+        signer_set: BitcoinSignerSet::new(setup.signers.signer_set_info()).unwrap(),
     };
 
     let validation_data = request
@@ -465,8 +453,6 @@ async fn withdrawals_and_deposits_can_pass_validation(amounts: Vec<SweepAmounts>
         .unwrap();
     ctx.state().set_stacks_chain_tip(stacks_chain_tip.into());
 
-    let aggregate_key = setup.signers.signer.keypair.public_key().into();
-
     let request = BitcoinPreSignRequest {
         request_package: vec![TxRequestIds {
             deposits: setup.deposit_outpoints(),
@@ -481,11 +467,7 @@ async fn withdrawals_and_deposits_can_pass_validation(amounts: Vec<SweepAmounts>
         chain_tip_height: chain_tip_ref.block_height,
         withdrawal_finality_height: Some(chain_tip_ref.block_height.saturating_add(1u64)),
         signer_public_key: setup.signers.keys[0],
-        signer_set: BitcoinSignerSet::V1 {
-            aggregate_key,
-            signer_public_keys: setup.signers.keys.iter().copied().collect(),
-            signatures_required: setup.signatures_required,
-        },
+        signer_set: BitcoinSignerSet::new(setup.signers.signer_set_info()).unwrap(),
     };
 
     let validation_data = request
@@ -591,8 +573,6 @@ async fn swept_withdrawals_fail_validation() {
         .unwrap();
     ctx.state().set_stacks_chain_tip(stacks_chain_tip.into());
 
-    let aggregate_key = setup.signers.signer.keypair.public_key().into();
-
     let request = BitcoinPreSignRequest {
         request_package: vec![TxRequestIds {
             deposits: setup.deposit_outpoints(),
@@ -607,11 +587,7 @@ async fn swept_withdrawals_fail_validation() {
         chain_tip_height: chain_tip_ref.block_height,
         withdrawal_finality_height: Some(chain_tip_ref.block_height.saturating_add(1u64)),
         signer_public_key: setup.signers.keys[0],
-        signer_set: BitcoinSignerSet::V1 {
-            aggregate_key,
-            signer_public_keys: setup.signers.keys.iter().copied().collect(),
-            signatures_required: setup.signatures_required,
-        },
+        signer_set: BitcoinSignerSet::new(setup.signers.signer_set_info()).unwrap(),
     };
 
     let validation_data = request
@@ -725,8 +701,6 @@ async fn cannot_sign_deposit_is_ok() {
     ctx.state().set_stacks_chain_tip(stacks_chain_tip.into());
 
     // Now we construct the validation data, including the sighashes.
-    let aggregate_key = setup.signers.signer.keypair.public_key().into();
-
     let request = BitcoinPreSignRequest {
         request_package: vec![TxRequestIds {
             deposits: setup.deposit_outpoints(),
@@ -741,11 +715,7 @@ async fn cannot_sign_deposit_is_ok() {
         chain_tip_height: chain_tip_block.block_height,
         withdrawal_finality_height: None,
         signer_public_key: setup.signers.keys[0],
-        signer_set: BitcoinSignerSet::V1 {
-            aggregate_key,
-            signer_public_keys: setup.signers.keys.iter().copied().collect(),
-            signatures_required: setup.signatures_required,
-        },
+        signer_set: BitcoinSignerSet::new(setup.signers.signer_set_info()).unwrap(),
     };
 
     let validation_data = request
@@ -876,8 +846,6 @@ async fn sighashes_match_from_sbtc_requests_object() {
     let stacks_chain_tip = db.get_stacks_chain_tip(&chain_tip).await.unwrap().unwrap();
     ctx.state().set_stacks_chain_tip(stacks_chain_tip.into());
 
-    let aggregate_key = setup.signers.signer.keypair.public_key().into();
-
     let request = BitcoinPreSignRequest {
         request_package: vec![TxRequestIds {
             deposits: setup.deposit_outpoints(),
@@ -892,11 +860,7 @@ async fn sighashes_match_from_sbtc_requests_object() {
         chain_tip_height: chain_tip_block.block_height,
         withdrawal_finality_height: Some(chain_tip_block.block_height.saturating_add(1u64)),
         signer_public_key: setup.signers.keys[0],
-        signer_set: BitcoinSignerSet::V1 {
-            aggregate_key,
-            signer_public_keys: setup.signers.keys.iter().copied().collect(),
-            signatures_required: setup.signatures_required,
-        },
+        signer_set: BitcoinSignerSet::new(setup.signers.signer_set_info()).unwrap(),
     };
 
     let validation_data = request
@@ -1033,8 +997,6 @@ async fn outcome_is_independent_of_input_order() {
     let stacks_chain_tip = db.get_stacks_chain_tip(&chain_tip).await.unwrap().unwrap();
     ctx.state().set_stacks_chain_tip(stacks_chain_tip.into());
 
-    let aggregate_key = setup.signers.signer.keypair.public_key().into();
-
     let mut request = BitcoinPreSignRequest {
         request_package: vec![TxRequestIds {
             deposits: setup.deposit_outpoints(),
@@ -1049,11 +1011,7 @@ async fn outcome_is_independent_of_input_order() {
         chain_tip_height: chain_tip_block.block_height,
         withdrawal_finality_height: Some(chain_tip_block.block_height.saturating_add(1u64)),
         signer_public_key: setup.signers.keys[0],
-        signer_set: BitcoinSignerSet::V1 {
-            aggregate_key,
-            signer_public_keys: setup.signers.keys.iter().copied().collect(),
-            signatures_required: setup.signatures_required,
-        },
+        signer_set: BitcoinSignerSet::new(setup.signers.signer_set_info()).unwrap(),
     };
 
     let validation_data1 = request
@@ -1101,9 +1059,7 @@ async fn even_fee_sweep_settles_requests_equally(num_deposits: usize, num_withdr
         .chain(withdrawals)
         .map(|kind| SweepAmounts {
             amount: match kind {
-                SweepRequestKind::DepositV1 | SweepRequestKind::DepositV2 => {
-                    rng.gen_range(200_000..2_000_000)
-                }
+                SweepRequestKind::DepositV2 => rng.gen_range(200_000..2_000_000),
                 SweepRequestKind::Withdrawal => rng.gen_range(100_000..1_000_000),
             },
             max_fee: rng.gen_range(10_000..100_000),

@@ -1,23 +1,15 @@
 use std::collections::HashSet;
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use bitcoin::OutPoint;
-use bitcoin::hashes::Hash as _;
 use bitcoincore_rpc::RpcApi as _;
 use fake::Fake as _;
 use fake::Faker;
 use lru::LruCache;
 use sbtc::testing::containers::TestContainersBuilder;
-use signer::bitcoin::rpc::BitcoinCoreClient;
-use signer::message::Payload;
-use signer::network::in_memory2::SignerNetworkInstance;
-use signer::stacks::api::SignerSetInfo;
 use signer::stacks::wallet::MultisigTx;
 use signer::stacks::wallet::SignerWallet;
 use signer::storage::DbRead as _;
-use signer::storage::DbWrite as _;
-use signer::transaction_signer::BITCOIN_SIGN_REQUEST_LRU_SIZE;
 use signer::transaction_signer::STACKS_SIGN_REQUEST_LRU_SIZE;
 use test_case::test_case;
 
@@ -31,11 +23,8 @@ use signer::context::SbtcLimits;
 use signer::error::Error;
 use signer::keys::PrivateKey;
 use signer::keys::PublicKey;
-use signer::keys::PublicKeyXOnly;
 use signer::message::BitcoinPreSignRequest;
 use signer::message::StacksTransactionSignRequest;
-use signer::message::WstsMessage;
-use signer::message::WstsMessageId;
 use signer::network::InMemoryNetwork;
 use signer::network::MessageTransfer as _;
 use signer::network::in_memory2::WanNetwork;
@@ -44,24 +33,14 @@ use signer::storage::model;
 use signer::storage::model::BitcoinBlockHash;
 use signer::storage::model::BitcoinBlockRef;
 use signer::storage::model::BitcoinTxId;
-use signer::storage::model::BitcoinTxSigHash;
-use signer::storage::model::DkgSharesStatus;
-use signer::storage::model::KeySetVersion;
-use signer::storage::model::SigHash;
 use signer::storage::model::StacksBlockHash;
 use signer::storage::model::StacksTxId;
 use signer::testing;
 use signer::testing::context::*;
 use signer::testing::get_rng;
-use signer::transaction_signer::ChainTipStatus;
-use signer::transaction_signer::MsgChainTipReport;
 use signer::transaction_signer::TxSignerEventLoop;
-use signer::wsts_state_machine::StateMachineId;
-use wsts::net::Message as WstsNetMessage;
-use wsts::net::NonceRequest;
 
 use crate::containers::BitcoinContainerExt as _;
-use crate::setup::SignerUtxoVersions;
 use crate::setup::SweepAmounts;
 use crate::setup::SweepRequestKind;
 use crate::setup::TestSignerSet;
@@ -70,7 +49,6 @@ use crate::setup::backfill_bitcoin_blocks;
 use crate::setup::fetch_canonical_bitcoin_blockchain;
 use crate::setup::fill_signers_utxo;
 use crate::setup::set_deposit_incomplete;
-use crate::setup::set_verification_status;
 
 /// Test that [`TxSignerEventLoop::assert_valid_stacks_tx_sign_request`]
 /// errors when the signer is not in the signer set.
@@ -133,11 +111,9 @@ async fn signing_set_validation_check_for_stacks_transactions() {
         network: network.connect(),
         context: ctx.clone(),
         context_window: 10000,
-        wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-        bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
 
     // Let's create a proper sign request.
@@ -247,11 +223,9 @@ async fn signer_rejects_stacks_txns_with_too_high_a_fee(
         network: network.connect(),
         context: ctx.clone(),
         context_window: 10000,
-        wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-        bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
 
     // Setup the transaction fee to be the maximum fee configured plus one, so that it
@@ -351,11 +325,9 @@ async fn signer_rejects_multiple_attempts_in_tenure() {
         network: network.connect(),
         context: ctx.clone(),
         context_window: 10000,
-        wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-        bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
 
     // We need this so that there is a live "network". Otherwise will error when
@@ -476,7 +448,7 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
     backfill_bitcoin_blocks(&db, rpc, &chain_tip.block_hash).await;
     let bitcoin_block = db.get_bitcoin_block(&chain_tip.block_hash).await.unwrap();
 
-    let signers_script_pubkey = setup.signers.script_pubkey(KeySetVersion::V2);
+    let signers_script_pubkey = setup.signers.script_pubkey();
 
     // Fill the signer's UTXO in the database
     fill_signers_utxo(&db, bitcoin_block.unwrap(), signers_script_pubkey, &mut rng).await;
@@ -509,11 +481,9 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
         network: net.spawn(),
         context: ctx.clone(),
         context_window: 10000,
-        wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-        bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
 
     let sbtc_requests: TxRequestIds = TxRequestIds {
@@ -528,7 +498,7 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
     };
 
     let sbtc_state = signer::bitcoin::utxo::SignerBtcState {
-        output_key_set: setup.signers.utxo_key_set(KeySetVersion::V2),
+        output_key_set: setup.signers.v2_key_set(),
         utxo: ctx
             .get_storage()
             .get_signer_utxo(&chain_tip.block_hash)
@@ -598,128 +568,6 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
     testing::storage::drop_db(db).await;
 }
 
-#[test_case(DkgSharesStatus::Verified, true ; "verified-shares-okay")]
-#[test_case(DkgSharesStatus::Unverified, false ; "unverified-shares-not-okay")]
-#[test_case(DkgSharesStatus::Failed, false ; "failed-shares-not-okay")]
-#[tokio::test]
-async fn presign_requests_with_dkg_shares_status(status: DkgSharesStatus, is_ok: bool) {
-    let db = testing::storage::new_test_database().await;
-
-    let mut rng = get_rng();
-    // Build the test context with mocked clients
-    let ctx = TestContext::builder()
-        .with_storage(db.clone())
-        .with_mocked_clients()
-        .modify_settings(|settings| {
-            settings.signer.bootstrap_signatures_required = 2;
-            settings.signer.v2_signing_block_height = Some(u64::MAX.into());
-        })
-        .build();
-
-    let stack = TestContainersBuilder::start_bitcoin().await;
-    let bitcoin = stack.bitcoin().await;
-    let rpc = bitcoin.rpc();
-    let faucet = &bitcoin.get_faucet();
-
-    let signers = TestSignerSet::new(&mut rng);
-    // Create a test setup object so that we can easily create proper DKG
-    // shares in the database. Note that calling TestSweepSetup2::new_setup
-    // creates two bitcoin blocks.
-    let amounts = SweepAmounts {
-        amount: 100000,
-        max_fee: 10000,
-        kind: SweepRequestKind::DepositV1,
-    };
-    // This test is about DKG shares, so everything is locked by the v1
-    // aggregate key.
-    let versions = SignerUtxoVersions {
-        signer_utxo: KeySetVersion::V1,
-        signer_output: KeySetVersion::V1,
-    };
-    let setup = TestSweepSetup2::new_setup_with_key_sets(
-        signers,
-        bitcoin.get_client(),
-        faucet,
-        &[amounts],
-        versions,
-    );
-
-    let block_header = rpc
-        .get_block_header_info(&setup.deposit_block_hash)
-        .unwrap();
-    let chain_tip = BitcoinBlockRef {
-        block_hash: block_header.hash.into(),
-        block_height: block_header.height.into(),
-    };
-
-    // Store the necessary data for passing validation
-    let aggregate_key = setup.signers.aggregate_key();
-
-    backfill_bitcoin_blocks(&db, rpc, &setup.deposit_block_hash).await;
-
-    setup.store_stacks_genesis_block(&db).await;
-    setup.store_dkg_shares(&db).await;
-    setup.store_rotate_keys_event(&db).await;
-    setup.store_donation(&db).await;
-    setup.store_deposit_txs(&db).await;
-    setup.store_deposit_request(&db).await;
-    setup.store_deposit_decisions(&db).await;
-
-    set_verification_status(&db, aggregate_key, status).await;
-
-    let shares = db.get_latest_encrypted_dkg_shares().await.unwrap().unwrap();
-    let signer_set_info = SignerSetInfo::from(shares);
-    let stacks_chain_tip = db
-        .get_stacks_chain_tip(&chain_tip.block_hash)
-        .await
-        .unwrap()
-        .unwrap();
-
-    ctx.state().update_registry_signer_set_info(signer_set_info);
-    ctx.state().update_current_limits(SbtcLimits::unlimited());
-    ctx.state().set_stacks_chain_tip(stacks_chain_tip.into());
-
-    // Initialize the transaction signer event loop
-    let network = WanNetwork::default();
-
-    let net = network.connect(&ctx);
-    let mut tx_signer = TxSignerEventLoop {
-        network: net.spawn(),
-        context: ctx.clone(),
-        context_window: 10000,
-        wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-        // We use this private key because it needs to be associated with
-        // one of the public keys that we stored in the DKG shares table.
-        signer_private_key: setup.signers.private_key(),
-        last_presign_block: None,
-        stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-        bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-    };
-
-    let sbtc_requests: TxRequestIds = TxRequestIds {
-        deposits: setup.deposit_outpoints(),
-        withdrawals: vec![],
-    };
-
-    let sbtc_context = BitcoinPreSignRequest {
-        request_package: vec![sbtc_requests],
-        fee_rate: 2.0,
-        last_fees: None,
-    };
-
-    let result = tx_signer
-        .handle_bitcoin_pre_sign_request(&sbtc_context, &chain_tip)
-        .await;
-
-    match result {
-        Ok(()) => assert!(is_ok),
-        Err(Error::NoVerifiedDkgShares) => assert!(!is_ok),
-        Err(error) => panic!("{error}, got an unexpected result"),
-    }
-
-    testing::storage::drop_db(db).await;
-}
-
 #[tokio::test]
 pub async fn presign_request_ignore_request_if_already_processed_this_block() {
     let db = testing::storage::new_test_database().await;
@@ -785,13 +633,11 @@ pub async fn presign_request_ignore_request_if_already_processed_this_block() {
         network: net.spawn(),
         context: ctx.clone(),
         context_window: 10000,
-        wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
         // We use this private key because it needs to be associated with
         // one of the public keys in the signer set.
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-        bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
 
     let sbtc_requests: TxRequestIds = TxRequestIds {
@@ -1007,13 +853,11 @@ async fn presign_rows_only_written_for_valid_transactions(request_counts: Vec<Tx
         network: net.spawn(),
         context: ctx.clone(),
         context_window: 10000,
-        wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
         // We use this private key because it needs to be associated with
         // one of the public keys in the signer set.
         signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
         stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-        bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
     };
 
     // Build the package from the requests that the setup created. The
@@ -1174,335 +1018,4 @@ async fn presign_rows_only_written_for_valid_transactions(request_counts: Vec<Tx
     assert_eq!(recorded_withdrawals, expected_withdrawals);
 
     testing::storage::drop_db(db).await;
-}
-
-mod serial {
-    use super::*;
-
-    #[test_log::test(tokio::test)]
-    async fn new_state_machine_per_valid_sighash() {
-        let db = testing::storage::new_test_database().await;
-
-        let mut rng = get_rng();
-        // Build the test context with mocked clients
-        let ctx = TestContext::builder()
-            .with_storage(db.clone())
-            .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.bootstrap_signatures_required = 2;
-            })
-            .build();
-
-        let (_, faucet) = sbtc::testing::regtest::initialize_blockchain();
-
-        // This test drives one transaction signer, so store a one-party WSTS
-        // fixture whose key ownership matches the production one-key-per-signer
-        // mapping. TestSignerSet normally models its one private key as owning
-        // every synthetic signer key, which is intentionally rejected by the
-        // nonce-response ownership check.
-        let signers = TestSignerSet::new_with_threshold(&mut rng, 1, 1);
-        // Create a test setup object so that we can easily create proper DKG
-        // shares in the database. Note that calling TestSweepSetup2::new_setup
-        // creates two bitcoin blocks.
-        let setup =
-            TestSweepSetup2::new_setup(signers, BitcoinCoreClient::new_regtest(), faucet, &[]);
-
-        setup.store_dkg_shares(&db).await;
-
-        // Initialize the transaction signer event loop
-        let network = WanNetwork::default();
-
-        let net = network.connect(&ctx);
-        let mut tx_signer = TxSignerEventLoop {
-            network: net.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            // We use this private key because it needs to be associated with
-            // one of the public keys that we stored in the DKG shares table.
-            signer_private_key: setup.signers.private_key(),
-            last_presign_block: None,
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        };
-
-        // We need to convince the signer event loop that it should accept the
-        // message that we are going to send it.
-        let report = MsgChainTipReport {
-            sender_is_coordinator: true,
-            chain_tip_status: ChainTipStatus::Canonical,
-            chain_tip: BitcoinBlockRef {
-                block_hash: BitcoinBlockHash::from([0; 32]),
-                block_height: 0u64.into(),
-            },
-        };
-
-        // The message that we will send is for the following sighash. We'll
-        // need to make sure that it is in our database first
-        let txid: BitcoinTxId = Faker.fake_with_rng(&mut rng);
-        let sighash: SigHash = Faker.fake_with_rng(&mut rng);
-
-        let row = BitcoinTxSigHash {
-            txid,
-            chain_tip: BitcoinBlockHash::from([0; 32]),
-            prevout_txid: BitcoinTxId::from([0; 32]),
-            prevout_output_index: 0,
-            sighash,
-            prevout_type: model::TxPrevoutType::Deposit,
-            validation_result: signer::bitcoin::validation::InputValidationResult::Ok,
-            is_valid_tx: true,
-            will_sign: true,
-            key_set_id: PublicKeyXOnly::from(PublicKey::from_private_key(
-                &tx_signer.signer_private_key,
-            ))
-            .into(),
-        };
-
-        db.write_bitcoin_txs_sighashes(&[row]).await.unwrap();
-
-        // Now for the nonce request message
-        let mut nonce_request_msg = WstsMessage {
-            id: WstsMessageId::Sweep(*txid),
-            inner: wsts::net::Message::NonceRequest(NonceRequest {
-                dkg_id: 1,
-                sign_id: 1,
-                sign_iter_id: 1,
-                message: sighash.to_byte_array().to_vec(),
-                signature_type: wsts::net::SignatureType::Schnorr,
-            }),
-        };
-        let msg_public_key = PublicKey::from_private_key(&PrivateKey::new(&mut rng));
-
-        // Sanity check, the state machines cache should be empty.
-        assert!(tx_signer.wsts_state_machines.is_empty());
-
-        tx_signer
-            .handle_wsts_message(&nonce_request_msg, msg_public_key, &report)
-            .await
-            .unwrap();
-
-        // We should have a state machine associated with the sighash nonce
-        // request message that we just received.
-        let id1 = StateMachineId::BitcoinSign(sighash, report.chain_tip);
-        assert!(tx_signer.wsts_state_machines.contains(&id1));
-        assert_eq!(tx_signer.wsts_state_machines.len(), 1);
-
-        let other_chain_tip = BitcoinBlockRef {
-            block_hash: BitcoinBlockHash::from([1; 32]),
-            block_height: 1u64.into(),
-        };
-        let id_at_other_chain_tip = StateMachineId::BitcoinSign(sighash, other_chain_tip);
-        assert!(
-            !tx_signer
-                .wsts_state_machines
-                .contains(&id_at_other_chain_tip)
-        );
-
-        // Now let's see what happens when we receive a nonce request message
-        // for a sighash that we do not know about. Since the nonce request is
-        // not in the database we should return an error, and the state machine
-        // should not be in the local cache.
-        let random_sighash: SigHash = Faker.fake_with_rng(&mut rng);
-        match &mut nonce_request_msg.inner {
-            wsts::net::Message::NonceRequest(NonceRequest { message, .. }) => {
-                *message = random_sighash.as_byte_array().to_vec();
-            }
-            _ => panic!("You forgot to update the variant"),
-        };
-
-        let response = tx_signer
-            .handle_wsts_message(&nonce_request_msg, msg_public_key, &report)
-            .await;
-
-        let id2 = StateMachineId::BitcoinSign(random_sighash, report.chain_tip);
-        assert!(response.is_err());
-        assert!(tx_signer.wsts_state_machines.contains(&id1));
-        assert!(!tx_signer.wsts_state_machines.contains(&id2));
-        assert_eq!(tx_signer.wsts_state_machines.len(), 1);
-
-        testing::storage::drop_db(db).await;
-    }
-
-    /// Check that an approved sighash can start only one signing round.
-    #[test_log::test(tokio::test)]
-    async fn bitcoin_signing_round_is_one_shot_per_sighash() {
-        let db = testing::storage::new_test_database().await;
-
-        let mut rng = get_rng();
-        // Build the test context with mocked clients
-        let ctx = TestContext::builder()
-            .with_storage(db.clone())
-            .with_mocked_clients()
-            .build();
-
-        let (_, faucet) = sbtc::testing::regtest::initialize_blockchain();
-
-        // This test drives one transaction signer, so store a one-party WSTS
-        // fixture whose key ownership matches the production one-key-per-signer
-        // mapping. TestSignerSet normally models its one private key as owning
-        // every synthetic signer key, which is intentionally rejected by the
-        // nonce-response ownership check.
-        let signers = TestSignerSet::new_with_threshold(&mut rng, 1, 1);
-        // Create a test setup object so that we can simply create proper DKG
-        // shares in the database. Note that calling TestSweepSetup2::new_setup
-        // creates two bitcoin blocks.
-        let setup =
-            TestSweepSetup2::new_setup(signers, BitcoinCoreClient::new_regtest(), faucet, &[]);
-
-        setup.store_dkg_shares(&db).await;
-
-        // Initialize the transaction signer event loop
-        let network = WanNetwork::default();
-
-        let net = network.connect(&ctx);
-        let mut tx_signer = TxSignerEventLoop {
-            network: net.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            // We use this private key because it needs to be associated with
-            // one of the public keys that we stored in the DKG shares table.
-            signer_private_key: setup.signers.private_key(),
-            last_presign_block: None,
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        };
-
-        // We need to convince the signer event loop that it should accept the
-        // message that we are going to send it.
-        let report = MsgChainTipReport {
-            sender_is_coordinator: true,
-            chain_tip_status: ChainTipStatus::Canonical,
-            chain_tip: BitcoinBlockRef {
-                block_hash: BitcoinBlockHash::from([0; 32]),
-                block_height: 0u64.into(),
-            },
-        };
-
-        // The message that we will send is for the following sighash. We'll
-        // need to make sure that it is in our database first
-        let txid: BitcoinTxId = Faker.fake_with_rng(&mut rng);
-        let sighash: SigHash = Faker.fake_with_rng(&mut rng);
-
-        let row = BitcoinTxSigHash {
-            txid,
-            chain_tip: BitcoinBlockHash::from([0; 32]),
-            prevout_txid: BitcoinTxId::from([0; 32]),
-            prevout_output_index: 0,
-            sighash,
-            prevout_type: model::TxPrevoutType::Deposit,
-            validation_result: signer::bitcoin::validation::InputValidationResult::Ok,
-            is_valid_tx: true,
-            will_sign: true,
-            key_set_id: PublicKeyXOnly::from(PublicKey::from_private_key(
-                &tx_signer.signer_private_key,
-            ))
-            .into(),
-        };
-
-        db.write_bitcoin_txs_sighashes(&[row]).await.unwrap();
-
-        // Now for the nonce request message
-        let mut nonce_request_msg = WstsMessage {
-            id: WstsMessageId::Sweep(*txid),
-            inner: wsts::net::Message::NonceRequest(NonceRequest {
-                dkg_id: 1,
-                sign_id: 1,
-                sign_iter_id: 1,
-                message: sighash.to_byte_array().to_vec(),
-                signature_type: wsts::net::SignatureType::Schnorr,
-            }),
-        };
-        let msg_public_key = PublicKey::from_private_key(&PrivateKey::new(&mut rng));
-
-        // Sanity check, the state machines cache should be empty.
-        assert!(tx_signer.wsts_state_machines.is_empty());
-
-        // This function listens for WSTS NonceResponse messages broadcast from
-        // the TxSignerEventLoop and returns them.
-        let func = |mut handle: SignerNetworkInstance| async move {
-            let signed_message = handle.receive().await.unwrap();
-            let Payload::WstsMessage(WstsMessage {
-                inner: WstsNetMessage::NonceResponse(response),
-                ..
-            }) = signed_message.inner.payload
-            else {
-                panic!("incorrect payload, test creator error");
-            };
-
-            response
-        };
-
-        // Let's create a handle to listen to any messages generated during the
-        // handle_wsts_message call.
-        let handle = network.connect(&ctx).spawn();
-
-        tx_signer
-            .handle_wsts_message(&nonce_request_msg, msg_public_key, &report)
-            .await
-            .unwrap();
-
-        // Let's listen for the nonce response.
-        tokio::time::timeout(Duration::from_secs(2), func(handle))
-            .await
-            .unwrap();
-
-        // Even an exact retransmission is rejected. The signer must never
-        // emit a second nonce response for this authorization.
-        let result = tx_signer
-            .handle_wsts_message(&nonce_request_msg, msg_public_key, &report)
-            .await;
-        assert!(matches!(
-            result,
-            Err(Error::BitcoinSigningRoundAlreadyStarted(
-                error_sighash,
-                error_chain_tip,
-            )) if error_sighash == sighash && error_chain_tip == report.chain_tip.block_hash
-        ));
-
-        // A different iteration would cause WSTS to generate fresh nonces for
-        // the same approved sighash, so reject it even while the original
-        // state machine is active.
-        let WstsNetMessage::NonceRequest(request) = &mut nonce_request_msg.inner else {
-            panic!("expected a NonceRequest")
-        };
-        request.sign_iter_id += 1;
-
-        let result = tx_signer
-            .handle_wsts_message(&nonce_request_msg, msg_public_key, &report)
-            .await;
-        assert!(matches!(
-            result,
-            Err(Error::BitcoinSigningRoundAlreadyStarted(
-                error_sighash,
-                error_chain_tip,
-            )) if error_sighash == sighash && error_chain_tip == report.chain_tip.block_hash
-        ));
-
-        // Sweep signature-share handling removes its state machine after the
-        // signer produces a share. Simulate that completed lifecycle here;
-        // this fixture intentionally only contains enough DKG material to
-        // exercise nonce generation.
-        tx_signer.wsts_state_machines.clear();
-        assert!(tx_signer.wsts_state_machines.is_empty());
-
-        // Replaying even the exact original request after completion must not
-        // load a fresh state machine and generate another nonce response.
-        let WstsNetMessage::NonceRequest(request) = &mut nonce_request_msg.inner else {
-            panic!("expected a NonceRequest")
-        };
-        request.sign_iter_id -= 1;
-        let result = tx_signer
-            .handle_wsts_message(&nonce_request_msg, msg_public_key, &report)
-            .await;
-        assert!(matches!(
-            result,
-            Err(Error::BitcoinSigningRoundAlreadyStarted(
-                error_sighash,
-                error_chain_tip,
-            )) if error_sighash == sighash && error_chain_tip == report.chain_tip.block_hash
-        ));
-
-        testing::storage::drop_db(db).await;
-    }
 }

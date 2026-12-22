@@ -6,6 +6,7 @@ use std::ops::Deref as _;
 use std::slice;
 use std::time::Duration;
 
+use assert_matches::assert_matches;
 use bitcoin::hashes::Hash as _;
 use blockstack_lib::chainstate::nakamoto::NakamotoBlock;
 use blockstack_lib::clarity::vm::Value as ClarityValue;
@@ -32,7 +33,6 @@ use signer::stacks::api::TenureBlockHeaders;
 use signer::storage::model::BitcoinBlockHeight;
 use signer::storage::model::DkgSharesStatus;
 use signer::storage::model::KeyRotationEvent;
-use signer::storage::model::KeySetVersion;
 use signer::storage::model::SweptWithdrawalRequest;
 use signer::storage::model::WithdrawalRequest;
 use signer::storage::postgres::PGSQL_MIGRATIONS;
@@ -42,7 +42,6 @@ use strum::IntoEnumIterator as _;
 use time::OffsetDateTime;
 
 use signer::bitcoin::MockBitcoinInteract;
-use signer::bitcoin::utxo::SignerUtxoKeySet;
 use signer::bitcoin::validation::DepositConfirmationStatus;
 use signer::context::Context;
 use signer::emily_client::MockEmilyInteract;
@@ -81,6 +80,8 @@ use signer::storage::postgres::PgStore;
 use signer::testing;
 use signer::testing::blocks::BitcoinChain;
 use signer::testing::signers::generate_signer_set_public_keys;
+use signer::testing::signers::v1_key_set;
+use signer::testing::signers::v2_deposit_request;
 use signer::testing::signers::v2_key_set;
 use signer::testing::storage::model::TestData;
 use signer::testing::wallet::ContractCallWrapper;
@@ -982,16 +983,7 @@ async fn get_signer_key_set_returns_stored_key_sets() {
     let signer_set = generate_signer_set_public_keys(&mut rng, 7);
     let v2_key_set = model::SignerKeySet::from(v2_key_set(&signer_set, 5));
     let aggregate_key: PublicKey = Faker.fake_with_rng(&mut rng);
-    let v1_key_set = model::SignerKeySet {
-        key_set_id: PublicKeyXOnly::from(aggregate_key).into(),
-        version: KeySetVersion::V1,
-        script_pubkey: aggregate_key.signers_script_pubkey().into(),
-        public_keys: signer_set
-            .iter()
-            .map(|key| KeySetVersion::V1.member_key(key))
-            .collect(),
-        signatures_required: 5,
-    };
+    let v1_key_set = v1_key_set(aggregate_key, &signer_set, 5);
 
     for key_set in [&v1_key_set, &v2_key_set] {
         let pg_key_set = pg_store.get_signer_key_set(&key_set.key_set_id).await;
@@ -4321,8 +4313,81 @@ async fn should_get_signer_utxo_locked_by_a_v2_key_set() {
         assert_eq!(utxo.outpoint.txid, output.txid.into());
         assert_eq!(utxo.outpoint.vout, 0);
         assert_eq!(utxo.amount, output.amount);
-        assert_eq!(utxo.key_set, SignerUtxoKeySet::V2(key_set.clone()));
+        assert_eq!(utxo.key_set, key_set.clone());
     }
+
+    signer::testing::storage::drop_db(db).await;
+}
+
+/// We cannot spend a signers' UTXO that is locked by a v1 key set, so
+/// getting one is an error instead of there being no signers' UTXO.
+#[tokio::test]
+async fn v1_signer_utxo_is_an_error() {
+    let db = testing::storage::new_test_database().await;
+    let mut rng = get_rng();
+
+    let signer_set = generate_signer_set_public_keys(&mut rng, 3);
+    let aggregate_key: PublicKey = Faker.fake_with_rng(&mut rng);
+    let key_set = v1_key_set(aggregate_key, &signer_set, 2);
+    db.write_signer_key_set(&key_set).await.unwrap();
+
+    let chain_tip: model::BitcoinBlock = Faker.fake_with_rng(&mut rng);
+    db.write_bitcoin_block(&chain_tip).await.unwrap();
+    let utxo = db.get_signer_utxo(&chain_tip.block_hash).await.unwrap();
+    assert_eq!(utxo, None);
+
+    let output = model::TxOutput {
+        txid: Faker.fake_with_rng(&mut rng),
+        output_index: 0,
+        script_pubkey: key_set.script_pubkey.clone(),
+        amount: 100_000,
+        output_type: model::TxOutputType::Donation,
+    };
+    let tx_ref = model::BitcoinTxRef {
+        txid: output.txid,
+        block_hash: chain_tip.block_hash,
+    };
+    db.write_bitcoin_transaction(&tx_ref).await.unwrap();
+    db.write_tx_output(&output).await.unwrap();
+
+    let expected = bitcoin::OutPoint::new(output.txid.into(), output.output_index);
+    let result = db.get_signer_utxo(&chain_tip.block_hash).await;
+    assert_matches!(result, Err(Error::V1SignerUtxoNotSupported(outpoint)) if outpoint == expected);
+
+    signer::testing::storage::drop_db(db).await;
+}
+
+/// We cannot sign for a v1 deposit, so we cannot create a report for
+/// deciding whether to sign for one.
+#[tokio::test]
+async fn v1_deposit_request_report_is_an_error() {
+    let db = testing::storage::new_test_database().await;
+    let mut rng = get_rng();
+
+    let chain_tip: model::BitcoinBlock = Faker.fake_with_rng(&mut rng);
+    db.write_bitcoin_block(&chain_tip).await.unwrap();
+
+    let aggregate_key: PublicKey = Faker.fake_with_rng(&mut rng);
+    let mut deposit: model::DepositRequest = Faker.fake_with_rng(&mut rng);
+    deposit.key_set_id = PublicKeyXOnly::from(aggregate_key).into();
+    db.write_deposit_request(&deposit).await.unwrap();
+    let tx_ref = model::BitcoinTxRef {
+        txid: deposit.txid,
+        block_hash: chain_tip.block_hash,
+    };
+    db.write_bitcoin_transaction(&tx_ref).await.unwrap();
+
+    let expected = deposit.outpoint();
+    let public_key: PublicKey = Faker.fake_with_rng(&mut rng);
+    let result = db
+        .get_deposit_request_report(
+            &chain_tip.block_hash,
+            &deposit.txid,
+            deposit.output_index,
+            &public_key,
+        )
+        .await;
+    assert_matches!(result, Err(Error::V1DepositNotSupported(outpoint)) if outpoint == expected);
 
     signer::testing::storage::drop_db(db).await;
 }
@@ -4377,7 +4442,7 @@ async fn deposit_report_with_only_deposit_request() {
 
     // Let's create a deposit request, we'll write it to the database
     // later.
-    let deposit_request: model::DepositRequest = fake::Faker.fake_with_rng(&mut rng);
+    let deposit_request = v2_deposit_request(&mut rng, &v2_key_set(&signer_set, 2));
     let chain_tip = db.get_bitcoin_canonical_chain_tip().await.unwrap().unwrap();
     let txid = &deposit_request.txid;
     let output_index = deposit_request.output_index;
@@ -4471,7 +4536,7 @@ async fn deposit_report_with_deposit_request_reorged() {
     // Let's write the deposit request and associated transaction to our
     // database. The deposit transaction will be confirmed, but on a block
     // that is not on the canonical bitcoin blockchain.
-    let deposit_request: model::DepositRequest = fake::Faker.fake_with_rng(&mut rng);
+    let deposit_request = v2_deposit_request(&mut rng, &v2_key_set(&signer_set, 2));
     let chain_tip = db.get_bitcoin_canonical_chain_tip().await.unwrap().unwrap();
     let txid = &deposit_request.txid;
     let output_index = deposit_request.output_index;
@@ -4533,7 +4598,8 @@ async fn deposit_report_with_deposit_request_reorged_and_reconfirmed() {
 
     let chain_tip: model::BitcoinBlockRef = canonical_chain.chain_tip().into();
 
-    let deposit_request: model::DepositRequest = fake::Faker.fake_with_rng(&mut rng);
+    let signer_set = generate_signer_set_public_keys(&mut rng, 3);
+    let deposit_request = v2_deposit_request(&mut rng, &v2_key_set(&signer_set, 2));
     let txid = &deposit_request.txid;
     let output_index = deposit_request.output_index;
 
@@ -4634,7 +4700,7 @@ async fn deposit_report_with_deposit_request_spent() {
     // Let's write the deposit request and associated transaction to the
     // database. Here the deposit transaction will be confirmed on the
     // canonical bitcoin blockchain.
-    let deposit_request: model::DepositRequest = fake::Faker.fake_with_rng(&mut rng);
+    let deposit_request = v2_deposit_request(&mut rng, &v2_key_set(&signer_set, 2));
     let chain_tip = db.get_bitcoin_canonical_chain_tip().await.unwrap().unwrap();
     let txid = &deposit_request.txid;
     let output_index = deposit_request.output_index;
@@ -4718,7 +4784,7 @@ async fn deposit_report_with_deposit_request_swept_but_swept_reorged() {
     // Let's write the deposit request and associated transaction to the
     // database. Here the deposit transaction will be confirmed on the
     // canonical bitcoin blockchain.
-    let deposit_request: model::DepositRequest = fake::Faker.fake_with_rng(&mut rng);
+    let deposit_request = v2_deposit_request(&mut rng, &v2_key_set(&signer_set, 2));
     let chain_tip = db.get_bitcoin_canonical_chain_tip().await.unwrap().unwrap();
     let chain_tip_block = db.get_bitcoin_block(&chain_tip).await.unwrap().unwrap();
     let txid = &deposit_request.txid;
@@ -4835,7 +4901,7 @@ async fn deposit_report_with_deposit_request_confirmed() {
     // Let's write the deposit request and associated transaction to the
     // database. The transaction will be on the canonical bitcoin
     // blockchain.
-    let deposit_request: model::DepositRequest = fake::Faker.fake_with_rng(&mut rng);
+    let deposit_request = v2_deposit_request(&mut rng, &v2_key_set(&signer_set, 2));
     let chain_tip = db.get_bitcoin_canonical_chain_tip().await.unwrap().unwrap();
     let txid = &deposit_request.txid;
     let output_index = deposit_request.output_index;

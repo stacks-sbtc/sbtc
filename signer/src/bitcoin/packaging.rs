@@ -683,7 +683,6 @@ mod tests {
     use test_case::test_case;
 
     use crate::bitcoin::utxo::DepositRequest;
-    use crate::bitcoin::utxo::DepositSigningKey;
     use crate::bitcoin::utxo::PROTOBUF_ENCODED_SIZE_OVERHEAD;
     use crate::bitcoin::utxo::RequestRef;
     use crate::bitcoin::utxo::WithdrawalRequest;
@@ -697,6 +696,7 @@ mod tests {
     use crate::proto;
     use crate::storage::model::BitcoinBlockHash;
     use crate::storage::model::ScriptPubKey;
+    use crate::storage::model::StacksPrincipal;
     use crate::storage::model::TaprootScriptHash;
     use crate::testing::dummy::Unit;
 
@@ -887,14 +887,10 @@ mod tests {
         }
     }
 
-    /// Return the signing key of a v2 deposit that is locked by a random
-    /// 1-of-1 key set.
-    fn deposit_signing_key(rng: &mut StdRng) -> DepositSigningKey {
+    /// Return a random 1-of-1 key set.
+    fn random_key_set(rng: &mut StdRng) -> SignerKeySet {
         let public_key: PublicKey = fake::Faker.fake_with_rng(rng);
-        DepositSigningKey::V2 {
-            key_set: SignerKeySet::new([public_key.into()], 1).unwrap(),
-            recipient: fake::Faker.fake_with_rng(rng),
-        }
+        SignerKeySet::new([public_key.into()], 1).unwrap()
     }
 
     struct VotesTestCase<const N: usize> {
@@ -1478,7 +1474,8 @@ mod tests {
     fn deposit_presign_weight_matches_proto_encoding() {
         let mut rng = get_rng();
 
-        let deposit_signing_key = deposit_signing_key(&mut rng);
+        let key_set = random_key_set(&mut rng);
+        let recipient: StacksPrincipal = fake::Faker.fake_with_rng(&mut rng);
 
         for _ in 0..10 {
             let deposit = DepositRequest {
@@ -1489,7 +1486,8 @@ mod tests {
                 amount: 100_000,
                 deposit_script: bitcoin::ScriptBuf::new(),
                 reclaim_script_hash: TaprootScriptHash::zeros(),
-                signers_public_key: deposit_signing_key.clone(),
+                key_set: key_set.clone(),
+                recipient: recipient.clone(),
             };
 
             let proto_outpoint = proto::OutPoint::from(deposit.outpoint);
@@ -1630,7 +1628,8 @@ mod tests {
 
         // Generate a large mix of random deposits and withdrawals.
         // Use enough items to stress the packager and fill multiple bags.
-        let deposit_signing_key = deposit_signing_key(&mut rng);
+        let key_set = random_key_set(&mut rng);
+        let recipient: StacksPrincipal = fake::Faker.fake_with_rng(&mut rng);
 
         let deposits: Vec<DepositRequest> = (0..num_deposits)
             .map(|_| DepositRequest {
@@ -1641,7 +1640,8 @@ mod tests {
                 amount: 100_000,
                 deposit_script: bitcoin::ScriptBuf::new(),
                 reclaim_script_hash: TaprootScriptHash::zeros(),
-                signers_public_key: deposit_signing_key.clone(),
+                key_set: key_set.clone(),
+                recipient: recipient.clone(),
             })
             .collect();
 

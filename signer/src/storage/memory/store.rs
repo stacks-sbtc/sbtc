@@ -11,7 +11,6 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
 use crate::bitcoin::utxo::SignerUtxo;
-use crate::bitcoin::utxo::SignerUtxoKeySet;
 use crate::error::Error;
 use crate::keys::PublicKey;
 use crate::keys::PublicKeyXOnly;
@@ -202,7 +201,7 @@ impl Store {
     pub(super) async fn get_utxo_from_donation(
         &self,
         chain_tip: &model::BitcoinBlockHash,
-        key_sets: &BTreeMap<bitcoin::ScriptBuf, SignerUtxoKeySet>,
+        key_sets: &BTreeMap<bitcoin::ScriptBuf, &model::SignerKeySet>,
         context_window: u16,
     ) -> Result<Option<SignerUtxo>, Error> {
         let bitcoin_blocks = &self.bitcoin_blocks;

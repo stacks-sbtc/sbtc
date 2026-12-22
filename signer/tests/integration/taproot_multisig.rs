@@ -18,10 +18,6 @@ use sbtc::testing::regtest::Recipient;
 use secp256k1::Keypair;
 use signer::context::Context as _;
 use signer::emily_client::EmilyClient;
-use signer::keys::PublicKey;
-use signer::keys::SignerScriptPubKey as _;
-use signer::message::WstsMessageId;
-use signer::network::in_memory::InMemoryNetwork;
 use signer::network::in_memory2::SignerNetwork;
 use signer::network::in_memory2::WanNetwork;
 use signer::stacks::api::StacksClient;
@@ -29,11 +25,8 @@ use signer::stacks::api::StacksInteract as _;
 use signer::storage::DbRead as _;
 use signer::storage::DbWrite as _;
 use signer::storage::model;
-use signer::storage::model::DkgSharesStatus;
 use signer::storage::postgres::PgStore;
 use signer::testing;
-use signer::testing::signers::SignerInfo;
-use signer::testing::wsts::SignerSet;
 
 use crate::containers::BitcoinContainerExt as _;
 use crate::containers::StacksContainerExt as _;
@@ -43,7 +36,7 @@ use crate::setup::new_emily_setup;
 use crate::stacks::wait_for_new_nonce;
 use crate::transaction_coordinator::IntegrationTestContext;
 use crate::transaction_coordinator::wait_for_tenure_completed;
-use crate::utxo_construction::make_deposit_request;
+use crate::utxo_construction::make_v1_deposit;
 use crate::utxo_construction::make_v2_deposit_request;
 
 const NUM_SIGNERS: usize = 3;
@@ -80,41 +73,6 @@ async fn bootstrap(signers: &[TestSigner], faucet: &Faucet<'_>, stacks_client: &
         .unwrap()
         .expect("the initial key rotation was not mined");
     assert_eq!(registry_key.v1_public_key(), None);
-}
-
-/// Store verified v1 key shares for the given signers and return their
-/// aggregate key.
-///
-/// The signers cannot create new v1 keys, but they still sign for inputs
-/// that are locked by the v1 keys that they already have.
-async fn store_v1_shares(signers: &[TestSigner], chain_tip: model::BitcoinBlockHash) -> PublicKey {
-    let public_keys = signers
-        .iter()
-        .map(|(_, _, keypair, _)| keypair.public_key().into())
-        .collect::<BTreeSet<PublicKey>>();
-    let signer_info: Vec<SignerInfo> = signers
-        .iter()
-        .map(|(_, _, keypair, _)| SignerInfo {
-            signer_private_key: keypair.secret_key().into(),
-            signer_public_keys: public_keys.clone(),
-        })
-        .collect();
-
-    let network = InMemoryNetwork::new();
-    let threshold = SIGNATURES_REQUIRED.into();
-    let mut signer_set = SignerSet::new(&signer_info, threshold, || network.connect());
-    let (aggregate_key, all_shares) = signer_set
-        .run_dkg(
-            chain_tip,
-            WstsMessageId::Dkg([0; 32]),
-            DkgSharesStatus::Verified,
-        )
-        .await;
-
-    for ((_, database, _, _), shares) in signers.iter().zip(all_shares) {
-        database.write_encrypted_dkg_shares(&shares).await.unwrap();
-    }
-    aggregate_key
 }
 
 /// Submit a deposit transaction to Bitcoin and register it with Emily.
@@ -192,95 +150,10 @@ async fn clean_up(signers: Vec<TestSigner>, emily_tables: EmilyTables) {
     clean_emily_setup(emily_tables).await;
 }
 
-/// Three signers sweep v1 and v2 deposits while their UTXO is v1. The new
-/// signers' UTXO is v2.
-#[tokio::test]
-async fn v1_signer_utxo_sweeps_v1_and_v2_deposits() {
-    let stack = TestContainersBuilder::start_stacks().await;
-    let bitcoin = stack.bitcoin().await;
-    let stacks = stack.stacks().await;
-    let rpc = bitcoin.rpc();
-    let faucet = bitcoin.get_faucet();
-    let stacks_client = stacks.get_client();
-    let (emily_client, emily_tables) = new_emily_setup().await;
-    let network = WanNetwork::default();
-
-    faucet.generate_fee_data();
-    let poller = bitcoin.start_chain_tip_poller().await;
-    let signers = start_signers(
-        &bitcoin.get_client(),
-        &poller,
-        &stacks_client,
-        &emily_client,
-        &network,
-        NUM_SIGNERS,
-        SIGNATURES_REQUIRED,
-        PROCESSING_DELAY,
-    )
-    .await;
-    let chain_tip = rpc.get_best_block_hash().unwrap().into();
-    let aggregate_key = store_v1_shares(&signers, chain_tip).await;
-    bootstrap(&signers, &faucet, &stacks_client).await;
-
-    let v1_script = aggregate_key.signers_script_pubkey();
-    faucet.send_to(
-        SIGNER_UTXO_AMOUNT,
-        &Address::from_script(&v1_script, bitcoin::Network::Regtest).unwrap(),
-    );
-    let v1_depositor = Recipient::new(AddressType::P2tr);
-    let v2_depositor = Recipient::new(AddressType::P2tr);
-    faucet.send_to(DEPOSITOR_FUNDS, &v1_depositor.address);
-    faucet.send_to(DEPOSITOR_FUNDS, &v2_depositor.address);
-    let chain_tip = faucet.generate_block().into();
-    wait_for_tenure_completed(&signers, chain_tip).await;
-
-    let max_fee = DEPOSIT_AMOUNT / 2;
-    let v1_utxo = v1_depositor.get_utxos(rpc, None).pop().unwrap();
-    let (v1_tx, _, v1_info) = make_deposit_request(
-        &v1_depositor,
-        DEPOSIT_AMOUNT,
-        v1_utxo,
-        max_fee,
-        aggregate_key.into(),
-    );
-    submit_deposit(rpc, &emily_client, &v1_tx, &v1_info).await;
-
-    let v2_key_set = signers[0].0.config().signer.v2_signer_key_set().unwrap();
-    let v2_utxo = v2_depositor.get_utxos(rpc, None).pop().unwrap();
-    let (v2_tx, _, v2_info) =
-        make_v2_deposit_request(&v2_depositor, DEPOSIT_AMOUNT, v2_utxo, max_fee, &v2_key_set);
-    submit_deposit(rpc, &emily_client, &v2_tx, &v2_info).await;
-
-    let sweep = wait_for_sweep(
-        &signers,
-        &faucet,
-        rpc,
-        &v2_key_set.script_pubkey(),
-        &[v1_info.outpoint, v2_info.outpoint],
-    )
-    .await;
-
-    assert_eq!(input_script_pubkey(rpc, &sweep, 0), v1_script);
-    assert!(
-        sweep
-            .input
-            .iter()
-            .any(|input| input.previous_output == v1_info.outpoint)
-    );
-    assert!(
-        sweep
-            .input
-            .iter()
-            .any(|input| input.previous_output == v2_info.outpoint)
-    );
-    assert_eq!(sweep.output[0].script_pubkey, v2_key_set.script_pubkey());
-
-    clean_up(signers, emily_tables).await;
-}
-
-/// Three signers sweep v1 and v2 deposits while their UTXO is v2.
+/// Three signers sweep a v2 deposit and leave an equally valid v1 deposit
+/// alone.
 #[test_log::test(tokio::test)]
-async fn v2_signer_utxo_sweeps_v1_and_v2_deposits() {
+async fn signers_only_sweep_v2_deposits() {
     let stack = TestContainersBuilder::start_stacks().await;
     let bitcoin = stack.bitcoin().await;
     let stacks = stack.stacks().await;
@@ -303,8 +176,6 @@ async fn v2_signer_utxo_sweeps_v1_and_v2_deposits() {
         PROCESSING_DELAY,
     )
     .await;
-    let chain_tip = rpc.get_best_block_hash().unwrap().into();
-    let aggregate_key = store_v1_shares(&signers, chain_tip).await;
     bootstrap(&signers, &faucet, &stacks_client).await;
 
     let key_set = signers[0].0.config().signer.v2_signer_key_set().unwrap();
@@ -321,12 +192,13 @@ async fn v2_signer_utxo_sweeps_v1_and_v2_deposits() {
 
     let max_fee = DEPOSIT_AMOUNT / 2;
     let v1_utxo = v1_depositor.get_utxos(rpc, None).pop().unwrap();
-    let (v1_tx, _, v1_info) = make_deposit_request(
+    let signers_public_key = signers[0].2.x_only_public_key().0;
+    let (v1_tx, v1_info) = make_v1_deposit(
         &v1_depositor,
         DEPOSIT_AMOUNT,
         v1_utxo,
         max_fee,
-        aggregate_key.into(),
+        signers_public_key,
     );
     submit_deposit(rpc, &emily_client, &v1_tx, &v1_info).await;
 
@@ -340,23 +212,24 @@ async fn v2_signer_utxo_sweeps_v1_and_v2_deposits() {
         &faucet,
         rpc,
         &key_set.script_pubkey(),
-        &[v1_info.outpoint, v2_info.outpoint],
+        &[v2_info.outpoint],
     )
     .await;
 
+    // The sweep spends the signers' UTXO and the v2 deposit, and nothing
+    // else.
+    assert_eq!(sweep.input.len(), 2);
     assert_eq!(input_script_pubkey(rpc, &sweep, 0), key_set.script_pubkey());
-    assert!(
-        sweep
-            .input
-            .iter()
-            .any(|input| input.previous_output == v1_info.outpoint)
-    );
-    assert!(
-        sweep
-            .input
-            .iter()
-            .any(|input| input.previous_output == v2_info.outpoint)
-    );
+    assert_eq!(sweep.input[1].previous_output, v2_info.outpoint);
+    // None of the signers stored the v1 deposit.
+    for (_, database, _, _) in signers.iter() {
+        let txid = v1_info.outpoint.txid.into();
+        let vout = v1_info.outpoint.vout;
+        assert!(!database.deposit_request_exists(&txid, vout).await.unwrap());
+        let txid = v2_info.outpoint.txid.into();
+        let vout = v2_info.outpoint.vout;
+        assert!(database.deposit_request_exists(&txid, vout).await.unwrap());
+    }
     assert_eq!(sweep.output[0].script_pubkey, key_set.script_pubkey());
 
     clean_up(signers, emily_tables).await;

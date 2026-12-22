@@ -9,7 +9,6 @@ use bitcoin::Amount;
 use bitcoin::OutPoint;
 use bitcoin::ScriptBuf;
 use bitcoin::TapSighash;
-use bitcoin::XOnlyPublicKey;
 use bitcoin::hashes::Hash as _;
 use bitvec::array::BitArray;
 use blockstack_lib::chainstate::{nakamoto, stacks};
@@ -24,6 +23,7 @@ use p256k1::scalar::Scalar;
 use polynomial::Polynomial;
 use rand::Rng;
 use rand::seq::IteratorRandom as _;
+use sbtc::SignerKeySet;
 use secp256k1::ecdsa::RecoverableSignature;
 use stacks_common::address::AddressHashMode;
 use stacks_common::address::C32_ADDRESS_VERSION_TESTNET_MULTISIG;
@@ -59,7 +59,6 @@ use crate::bitcoin::rpc::OutputScriptPubKey;
 use crate::bitcoin::utxo::Fees;
 use crate::bitcoin::utxo::SignerBtcState;
 use crate::bitcoin::utxo::SignerUtxo;
-use crate::bitcoin::utxo::SignerUtxoKeySet;
 use crate::bitcoin::validation::TxRequestIds;
 use crate::codec::Encode as _;
 use crate::ecdsa::Signed;
@@ -580,22 +579,24 @@ impl fake::Dummy<SignerSetConfig> for EncryptedDkgShares {
 
 impl fake::Dummy<&[PublicKey]> for SignerBtcState {
     fn dummy_with_rng<R: Rng + ?Sized>(signer_set_public_keys: &&[PublicKey], rng: &mut R) -> Self {
-        let aggregate_key = PublicKey::combine_keys(*signer_set_public_keys).unwrap();
-        let aggregate_key_x_only: XOnlyPublicKey = aggregate_key.into();
+        let public_keys = signer_set_public_keys
+            .iter()
+            .map(secp256k1::PublicKey::from);
+        let key_set = SignerKeySet::derive(public_keys, 1).unwrap();
 
         Self {
             fee_rate: Faker.fake_with_rng(rng),
             last_fees: Faker.fake_with_rng(rng),
             op_return_version: OpReturnVersion::V1,
             magic_bytes: [1, 2],
-            output_key_set: SignerUtxoKeySet::V1(aggregate_key_x_only),
+            output_key_set: key_set.clone(),
             utxo: SignerUtxo {
                 amount: Faker.fake_with_rng(rng),
                 outpoint: OutPoint {
                     txid: txid(&Faker, rng),
                     vout: Faker.fake_with_rng(rng),
                 },
-                key_set: SignerUtxoKeySet::V1(aggregate_key_x_only),
+                key_set,
             },
         }
     }

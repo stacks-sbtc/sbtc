@@ -12,7 +12,6 @@ use crate::bitcoin::rpc::BitcoinTxVinPrevout;
 use crate::bitcoin::rpc::OutputScriptPubKey;
 use crate::bitcoin::utxo::BitcoinSignerSet;
 use crate::bitcoin::utxo::SignerUtxo;
-use crate::bitcoin::utxo::SignerUtxoKeySet;
 use crate::context::Context;
 use crate::emily_client::MockEmilyInteract;
 use crate::keys;
@@ -207,7 +206,7 @@ where
             is_epoch3: true,
         };
 
-        let bitcoin_signer_set = BitcoinSignerSet::V2 {
+        let bitcoin_signer_set = BitcoinSignerSet {
             signer_public_keys: signer_keys.into_iter().collect(),
             key_set,
         };
@@ -574,7 +573,7 @@ where
         let expected = SignerUtxo {
             outpoint: bitcoin::OutPoint::new(tx.compute_txid(), 0),
             amount: 42,
-            key_set: SignerUtxoKeySet::V2(key_set.clone()),
+            key_set: key_set.clone(),
         };
 
         test_data.remove(original_test_data);
@@ -692,7 +691,7 @@ where
             let expected = SignerUtxo {
                 outpoint: bitcoin::OutPoint::new(tx.compute_txid(), 0),
                 amount: amt,
-                key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                key_set: key_set.clone(),
             };
             let signer_utxo = storage
                 .get_signer_utxo(&chain_tip.block_hash)
@@ -809,7 +808,7 @@ where
         let expected = SignerUtxo {
             outpoint: bitcoin::OutPoint::new(tx_3.compute_txid(), 0),
             amount: 3,
-            key_set: SignerUtxoKeySet::V2(key_set.clone()),
+            key_set: key_set.clone(),
         };
 
         test_data.remove(original_test_data);
@@ -932,7 +931,7 @@ where
             SignerUtxo {
                 outpoint: bitcoin::OutPoint::new(tx_a1.compute_txid(), 0),
                 amount: 0xA1,
-                key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                key_set: key_set.clone(),
             }
         );
 
@@ -947,7 +946,7 @@ where
             SignerUtxo {
                 outpoint: bitcoin::OutPoint::new(tx_a1.compute_txid(), 0),
                 amount: 0xA1,
-                key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                key_set: key_set.clone(),
             }
         );
 
@@ -962,7 +961,7 @@ where
             SignerUtxo {
                 outpoint: bitcoin::OutPoint::new(tx_b1.compute_txid(), 0),
                 amount: 0xB1,
-                key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                key_set: key_set.clone(),
             }
         );
     }

@@ -30,22 +30,18 @@ use signer::DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX;
 use signer::bitcoin::op_return::OpReturnVersion;
 use signer::bitcoin::rpc::BitcoinCoreClient;
 use signer::bitcoin::utxo::DepositRequest;
-use signer::bitcoin::utxo::DepositSigningKey;
 use signer::bitcoin::utxo::InputSigners;
 use signer::bitcoin::utxo::SbtcRequests;
 use signer::bitcoin::utxo::SignerBtcState;
 use signer::bitcoin::utxo::SignerUtxo;
-use signer::bitcoin::utxo::SignerUtxoKeySet;
 use signer::bitcoin::utxo::TxDeconstructor as _;
 use signer::bitcoin::utxo::WithdrawalRequest;
 use signer::config::Settings;
 use signer::context::SbtcLimits;
-use signer::storage::model::KeySetVersion;
 use signer::storage::model::TaprootScriptHash;
 use stacks_common::types::chainstate::StacksAddress;
 
 use regtest::Recipient;
-use sbtc::deposits::DepositSigningInfo;
 use sbtc::testing::regtest;
 use sbtc::testing::regtest::AsUtxo;
 
@@ -75,34 +71,18 @@ pub fn make_withdrawal(amount: u64, max_fee: u64) -> (WithdrawalRequest, Recipie
     (req, recipient)
 }
 
-pub fn make_deposit_request<U>(
+/// Construct a signed deposit transaction locked by the given v1 aggregate
+/// key. The recipient is the Stacks burn address.
+///
+/// The signers cannot sweep v1 deposits, so this is for testing that they
+/// skip them.
+pub fn make_v1_deposit<U>(
     depositor: &Recipient,
     amount: u64,
     utxo: U,
     max_fee: u64,
     signers_public_key: XOnlyPublicKey,
-) -> (Transaction, DepositRequest, DepositInfo)
-where
-    U: AsUtxo,
-{
-    make_deposit_request_to(
-        depositor,
-        amount,
-        utxo,
-        max_fee,
-        signers_public_key,
-        PrincipalData::from(StacksAddress::burn_address(false)),
-    )
-}
-
-pub fn make_deposit_request_to<U>(
-    depositor: &Recipient,
-    amount: u64,
-    utxo: U,
-    max_fee: u64,
-    signers_public_key: XOnlyPublicKey,
-    recipient_address: PrincipalData,
-) -> (Transaction, DepositRequest, DepositInfo)
+) -> (Transaction, DepositInfo)
 where
     U: AsUtxo,
 {
@@ -110,7 +90,7 @@ where
     let deposit_inputs = DepositScriptInputs {
         signers_public_key,
         max_fee,
-        recipient: recipient_address,
+        recipient: PrincipalData::from(StacksAddress::burn_address(false)),
     };
     let reclaim_inputs = ReclaimScriptInputs::try_new(50, ScriptBuf::new()).unwrap();
 
@@ -156,21 +136,7 @@ where
 
     let dep = create_req.validate_tx(&deposit_tx, false).unwrap();
 
-    let req = DepositRequest {
-        outpoint: dep.outpoint,
-        max_fee: dep.max_fee,
-        signer_bitmap: BitArray::ZERO,
-        input_signers: InputSigners::unconstrained(),
-        amount: dep.amount,
-        deposit_script: dep.deposit_script.clone(),
-        reclaim_script_hash: TaprootScriptHash::from(&dep.reclaim_script),
-        signers_public_key: DepositSigningKey::V1(match &dep.signing_info {
-            DepositSigningInfo::V1 { public_key } => *public_key,
-            DepositSigningInfo::V2 { .. } => unreachable!("v1 test deposit"),
-        }),
-    };
-
-    (deposit_tx, req, dep)
+    (deposit_tx, dep)
 }
 
 /// Construct a signed deposit transaction locked by the given v2 key set,
@@ -262,13 +228,8 @@ where
         amount: dep.amount,
         deposit_script: dep.deposit_script.clone(),
         reclaim_script_hash: TaprootScriptHash::from(&dep.reclaim_script),
-        signers_public_key: match &dep.signing_info {
-            DepositSigningInfo::V2 { key_set } => DepositSigningKey::V2 {
-                key_set: key_set.clone(),
-                recipient: recipient.into(),
-            },
-            DepositSigningInfo::V1 { .. } => unreachable!("v2 test deposit"),
-        },
+        key_set: key_set.clone(),
+        recipient: recipient.into(),
     };
 
     (deposit_tx, req, dep)
@@ -361,18 +322,18 @@ mod serial {
 
         // Okay now we try to peg-in the deposit by making a transaction. Let's
         // start by getting the signer's sole UTXO.
-        let signer_utxo = signers.get_utxos(rpc, KeySetVersion::V2).pop().unwrap();
+        let signer_utxo = signers.get_utxos(rpc).pop().unwrap();
 
         // Now build the struct with the outstanding peg-in and peg-out requests.
         let requests = SbtcRequests {
             deposits: vec![deposit_request],
             withdrawals: Vec::new(),
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                output_key_set: key_set.clone(),
                 utxo: SignerUtxo {
                     outpoint: OutPoint::new(signer_utxo.txid, signer_utxo.vout),
                     amount: signer_utxo.amount.to_sat(),
-                    key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                    key_set: key_set.clone(),
                 },
                 fee_rate: 10.0,
                 last_fees: None,
@@ -428,18 +389,18 @@ mod serial {
 
         // Okay now we try to peg-out the withdrawal by making a transaction. Let's
         // start by getting the signer's sole UTXO.
-        let signer_utxo = signers.get_utxos(rpc, KeySetVersion::V2).pop().unwrap();
+        let signer_utxo = signers.get_utxos(rpc).pop().unwrap();
 
         // Now build the struct with the outstanding peg-in and peg-out requests.
         let requests = SbtcRequests {
             deposits: Vec::new(),
             withdrawals: vec![withdrawal_request.clone()],
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                output_key_set: key_set.clone(),
                 utxo: SignerUtxo {
                     outpoint: OutPoint::new(signer_utxo.txid, signer_utxo.vout),
                     amount: signer_utxo.amount.to_sat(),
-                    key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                    key_set: key_set.clone(),
                 },
                 fee_rate: FEE_RATE,
                 last_fees: None,
@@ -564,7 +525,7 @@ mod serial {
         rpc.send_raw_transaction(&deposit_tx).unwrap();
         faucet.generate_blocks(1);
 
-        let signer_utxo = signers.get_utxos(rpc, KeySetVersion::V2).pop().unwrap();
+        let signer_utxo = signers.get_utxos(rpc).pop().unwrap();
 
         // Now lets make some withdrawal requests
         let mut withdrawal_requests = vec![];
@@ -582,11 +543,11 @@ mod serial {
             deposits: vec![deposit_request],
             withdrawals: withdrawal_requests.clone(),
             signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                output_key_set: key_set.clone(),
                 utxo: SignerUtxo {
                     outpoint: OutPoint::new(signer_utxo.txid, signer_utxo.vout),
                     amount: signer_utxo.amount.to_sat(),
-                    key_set: SignerUtxoKeySet::V2(key_set.clone()),
+                    key_set: key_set.clone(),
                 },
                 fee_rate: FEE_RATE,
                 last_fees: None,

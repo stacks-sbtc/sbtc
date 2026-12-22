@@ -198,11 +198,26 @@ impl CreateDepositRequest {
         DepositScriptInputsV2::parse(&self.deposit_script, recipient, max_fee)
     }
 
+    /// Return the version that the deposit script claims to be, going by
+    /// its first opcode. This is `None` if the script is empty.
+    ///
+    /// # Notes
+    ///
+    /// This does not check that the deposit script is valid.
+    pub fn deposit_script_version(&self) -> Option<DepositScriptVersion> {
+        match self.deposit_script.first_opcode()? {
+            // All v2 deposit scripts start with OP_SIZE.
+            opcodes::OP_SIZE => Some(DepositScriptVersion::V2),
+            // All v1 deposit scripts start with either OP_PUSHBYTES_N, or
+            // OP_PUSHDATA1.
+            _ => Some(DepositScriptVersion::V1),
+        }
+    }
+
     /// Parse either supported deposit script format into its common fields.
     fn parse_deposit_script(&self) -> Result<ParsedDepositScript, Error> {
-        match self.deposit_script.first_opcode() {
-            // All v2 deposit scripts start with OP_SIZE.
-            Some(opcodes::OP_SIZE) => {
+        match self.deposit_script_version() {
+            Some(DepositScriptVersion::V2) => {
                 let deposit = self.parse_v2_deposit_script()?;
                 Ok(ParsedDepositScript {
                     deposit_script: deposit.deposit_script(),
@@ -213,9 +228,7 @@ impl CreateDepositRequest {
                     },
                 })
             }
-            // All v1 deposit scripts start with either OP_PUSHBYTES_N, or
-            // OP_PUSHDATA1.
-            Some(_) => {
+            Some(DepositScriptVersion::V1) => {
                 let deposit = DepositScriptInputs::parse(&self.deposit_script)?;
                 Ok(ParsedDepositScript {
                     deposit_script: deposit.deposit_script(),
@@ -226,7 +239,7 @@ impl CreateDepositRequest {
                     },
                 })
             }
-            _ => Err(Error::InvalidDepositScriptLength),
+            None => Err(Error::InvalidDepositScriptLength),
         }
     }
 
@@ -982,6 +995,29 @@ mod tests {
             .map(|_| SecretKey::new(&mut OsRng).x_only_public_key(SECP256K1).0)
             .collect();
         DepositScriptInputsV2::new(public_keys, 2, recipient, 25_000).unwrap()
+    }
+
+    /// The version of a deposit script comes from its first opcode.
+    #[test]
+    fn deposit_script_version_is_recognized() {
+        let v2_script = v2_deposit_inputs().deposit_script();
+        let v1_script =
+            testing::deposits::tx_setup(150, 25_000, &[100_000]).deposits[0].deposit_script();
+
+        for (deposit_script, expected) in [
+            (v2_script, Some(DepositScriptVersion::V2)),
+            (v1_script, Some(DepositScriptVersion::V1)),
+            (ScriptBuf::new(), None),
+        ] {
+            let request = CreateDepositRequest {
+                outpoint: OutPoint::null(),
+                reclaim_script: ScriptBuf::new(),
+                deposit_script,
+                recipient: None,
+                max_fee: None,
+            };
+            assert_eq!(request.deposit_script_version(), expected);
+        }
     }
 
     /// Check that manually creating the expected script can correctly be

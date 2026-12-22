@@ -11,6 +11,14 @@ use bitcoin::Address;
 use bitcoin::AddressType;
 use bitcoin::Amount;
 use bitcoin::OutPoint;
+use bitcoin::ScriptBuf;
+use bitcoin::Sequence;
+use bitcoin::Transaction;
+use bitcoin::TxIn;
+use bitcoin::TxOut;
+use bitcoin::Witness;
+use bitcoin::absolute::LockTime;
+use bitcoin::transaction::Version;
 use bitcoincore_rpc::RpcApi as _;
 use blockstack_lib::chainstate::nakamoto::NakamotoBlock;
 use blockstack_lib::chainstate::nakamoto::NakamotoBlockHeader;
@@ -26,6 +34,7 @@ use sbtc::deposits::DepositInfo;
 use sbtc::deposits::DepositScriptInputsV2;
 use sbtc::deposits::ReclaimScriptInputs;
 use sbtc::testing::containers::TestContainersBuilder;
+use sbtc::testing::regtest;
 use sbtc::testing::regtest::Faucet;
 use sbtc::testing::regtest::Recipient;
 use signer::bitcoin::BitcoinInteract;
@@ -36,7 +45,6 @@ use signer::bitcoin::utxo::InputSigners;
 use signer::bitcoin::utxo::SbtcRequests;
 use signer::bitcoin::utxo::SignerBtcState;
 use signer::bitcoin::utxo::SignerUtxo;
-use signer::bitcoin::utxo::SignerUtxoKeySet;
 use signer::block_observer::get_signer_set_info;
 use signer::context::SbtcLimits;
 use signer::emily_client::EmilyInteract;
@@ -732,7 +740,7 @@ async fn block_observer_stores_donation_and_sbtc_utxos() {
         deposits: vec![deposit_request.clone()],
         withdrawals: Vec::new(),
         signer_state: SignerBtcState {
-            output_key_set: SignerUtxoKeySet::V2(key_set),
+            output_key_set: key_set,
             utxo: db.get_signer_utxo(&chain_tip).await.unwrap().unwrap(),
             op_return_version: OpReturnVersion::V1,
             fee_rate: 10.0,
@@ -847,11 +855,11 @@ fn generate_deposit_request<R: rand::Rng>(
 ///
 /// In this test we start off with a bootstrap aggregate key of the signers
 /// where:
-/// 1. The sweep transaction moves the signers UTXO to a new scriptPubKey,
-/// 2. There are three sweep transactions confirmed within one bitcoin
-///    block.
+/// 1. A transaction moves the signers UTXO to a new scriptPubKey,
+/// 2. Three sweep transactions that build on it are confirmed within the
+///    same bitcoin block.
 ///
-/// All three transactions should be picked up so long as we know the
+/// All four transactions should be picked up so long as we know the
 /// scriptPubKey of the signers bootstrap UTXO. Note that we do not need to
 /// worry about the signers scriptPubKey changing more than once because
 /// that case is impossible.
@@ -867,7 +875,6 @@ async fn block_observer_picks_up_chained_unordered_sweeps() {
 
     let signer = Recipient::new_with_rng(AddressType::P2tr, &mut rng);
     let aggregate_key = signer.keypair.public_key().into();
-    let signers_public_key1 = signer.keypair.x_only_public_key().0;
 
     // Start off with some initial UTXOs to work with.
     let signers_amount = 56_780_000;
@@ -886,9 +893,37 @@ async fn block_observer_picks_up_chained_unordered_sweeps() {
     let (_, mut deposit_request3, _) =
         generate_deposit_request(faucet, 725_000, None, &key_set, &mut rng);
 
+    // The signers can no longer sign for inputs that are locked by an
+    // aggregate key, so we make the transaction that moves their UTXO to
+    // the new key set by hand.
+    let handoff_amount = signers_amount - regtest::BITCOIN_CORE_FALLBACK_FEE.to_sat();
+    let mut handoff_tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: signer_outpoint,
+            sequence: Sequence::ZERO,
+            script_sig: ScriptBuf::new(),
+            witness: Witness::new(),
+        }],
+        output: vec![
+            TxOut {
+                value: Amount::from_sat(handoff_amount),
+                script_pubkey: key_set.script_pubkey(),
+            },
+            TxOut {
+                value: Amount::ZERO,
+                script_pubkey: ScriptBuf::new_op_return([b'T', b'3', 1]),
+            },
+        ],
+    };
+    let signer_utxo = signer.get_utxos(rpc, None).pop().unwrap();
+    regtest::p2tr_sign_transaction(&mut handoff_tx, 0, &[signer_utxo], &signer.keypair);
+    rpc.send_raw_transaction(&handoff_tx).unwrap();
+
     // We want to construct three sweep transactions in order to
-    // demonstrate that the transactions are picked up, even in the case
-    // where the scriptPubKey has changed for the first one.
+    // demonstrate that all of them are picked up, even though they are
+    // chained and their scriptPubKey is not the one we started with.
     deposit_request1.signer_bitmap.set(0, true);
     deposit_request2.signer_bitmap.set(1, true);
     deposit_request3.signer_bitmap.set(2, true);
@@ -897,16 +932,14 @@ async fn block_observer_picks_up_chained_unordered_sweeps() {
         deposits: vec![deposit_request1, deposit_request2, deposit_request3],
         withdrawals: Vec::new(),
         signer_state: SignerBtcState {
-            output_key_set: SignerUtxoKeySet::V2(key_set),
+            output_key_set: key_set.clone(),
             utxo: SignerUtxo {
-                outpoint: signer_outpoint,
-                amount: signers_amount,
-                key_set: SignerUtxoKeySet::V1(signers_public_key1),
+                outpoint: OutPoint::new(handoff_tx.compute_txid(), 0),
+                amount: handoff_amount,
+                key_set,
             },
             op_return_version: OpReturnVersion::V1,
             fee_rate: 2.0,
-            // This ensures that the new signer UTXO is locked by the new
-            // key set.
             last_fees: None,
             magic_bytes: *b"T3",
         },
@@ -922,18 +955,9 @@ async fn block_observer_picks_up_chained_unordered_sweeps() {
     let mut transactions = requests.construct_transactions().unwrap();
     assert_eq!(transactions.len(), 3);
 
-    // We depend on the fact that `construct_transactions` does not sort
-    // the items. In the first transaction, the signers' UTXO is locked by
-    // the bootstrap aggregate key, while all the other inputs are locked
-    // by the new key set.
-    //
-    // TODO(1661): Technically the packager tries to sort things right now,
-    // but all requests have the same number of votes against so the
-    // current sorting implementation leaves the elements unchanged (we use
-    // a stable sorting algorithm).
     let v2_keypairs = new_signers.v2_signing_keypairs();
     for transaction in transactions.iter_mut() {
-        testing::set_witness_data_for_key_sets(transaction, &signer.keypair, &v2_keypairs);
+        testing::set_witness_data_for_key_sets(transaction, &v2_keypairs);
     }
 
     rpc.send_raw_transaction(&transactions[0].tx).unwrap();
@@ -996,16 +1020,16 @@ async fn block_observer_picks_up_chained_unordered_sweeps() {
     .await
     .unwrap();
 
-    // Okay, now the tables should be populated with all three
-    // transactions.
+    // Okay, now the tables should be populated with all four transactions,
+    // and only the sweeps have deposits.
     let num_rows = sqlx::query_scalar::<_, i32>(sql)
         .fetch_all(db.pool())
         .await
         .unwrap();
 
-    assert_eq!(num_rows[0], 3);
+    assert_eq!(num_rows[0], 4);
     assert_eq!(num_rows[1], 3);
-    assert_eq!(num_rows[2], 3);
+    assert_eq!(num_rows[2], 4);
 
     testing::storage::drop_db(db).await;
 }
@@ -1728,10 +1752,8 @@ fn make_coinbase_deposit_request(
         amount: deposit_tx.output[0].value.to_sat(),
         deposit_script: deposit_script.clone(),
         reclaim_script_hash,
-        signers_public_key: signer::bitcoin::utxo::DepositSigningKey::V2 {
-            key_set: key_set.clone(),
-            recipient: recipient.clone().into(),
-        },
+        key_set: key_set.clone(),
+        recipient: recipient.clone().into(),
     };
     let info = sbtc::deposits::DepositInfo {
         outpoint: req.outpoint,
