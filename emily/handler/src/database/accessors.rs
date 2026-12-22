@@ -40,7 +40,7 @@ use super::entries::{
         DepositTableSecondaryIndex, DepositUpdatePackage,
     },
     withdrawal::{
-        WithdrawalEntry, WithdrawalInfoEntry, WithdrawalTablePrimaryIndex,
+        WithdrawalEntry, WithdrawalEntryKey, WithdrawalInfoEntry, WithdrawalTablePrimaryIndex,
         WithdrawalTableSecondaryIndex, WithdrawalUpdatePackage,
     },
 };
@@ -334,6 +334,14 @@ async fn is_in_canonical_chain(
         |error| tracing::warn!(%error, withdrawal_id=withdrawal.key.request_id, "Failed to get canonical block at height for withdrawal"),
     )?;
     Ok(canonical_block_at_height.key.hash == withdrawal.key.stacks_block_hash)
+}
+
+/// Get the withdrawal entry with the given key.
+pub async fn get_withdrawal_entry_by_key(
+    context: &EmilyContext,
+    key: &WithdrawalEntryKey,
+) -> Result<WithdrawalEntry, Error> {
+    get_entry::<WithdrawalTablePrimaryIndex>(context, key).await
 }
 
 /// Get withdrawal entry.
@@ -707,6 +715,24 @@ pub async fn add_chainstate_entry(
         // Worst case this causes an unnecessary reorg.
         Err(Error::from_inconsistent_chainstate_entry(chaintip))
     }
+}
+
+/// Makes the given entry the only chainstate at its height.
+pub async fn replace_chainstate_entry(
+    context: &EmilyContext,
+    entry: &ChainstateEntry,
+) -> Result<(), Error> {
+    let (entries, _) = query_with_partition_key::<ChainstateTablePrimaryIndex>(
+        context,
+        &entry.key.height,
+        None,
+        None,
+    )
+    .await?;
+    for existing in entries.iter().filter(|existing| existing.key != entry.key) {
+        delete_entry::<ChainstateTablePrimaryIndex>(context, &existing.key).await?;
+    }
+    put_entry::<ChainstateTablePrimaryIndex>(context, entry).await
 }
 
 /// Gets the chainstate at the given height, and provides a conflict error

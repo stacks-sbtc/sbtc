@@ -1,16 +1,16 @@
 //! Handlers for internal endpoints.
 
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use warp::http::StatusCode;
 
 use crate::api::models::chainstate::Chainstate;
 use crate::common::error::{Error, Inconsistency};
 use crate::context::EmilyContext;
 use crate::database::accessors;
-use crate::database::entries::chainstate::{ApiStateEntry, ApiStatus};
-use crate::database::entries::deposit::DepositEntry;
-use crate::database::entries::withdrawal::WithdrawalEntry;
+use crate::database::entries::chainstate::{ApiStatus, ChainstateEntry};
+use crate::database::entries::deposit::DepositEntryKey;
+use crate::database::entries::withdrawal::WithdrawalEntryKey;
 
 const MAX_SET_API_STATE_ATTEMPTS_DURING_REORG: u32 = 20;
 const ENTRY_UPDATE_RETRIES: u32 = 4;
@@ -26,48 +26,35 @@ pub struct ExecuteReorgRequest {
 
 /// Sets the api status to the provided status.
 ///
-/// Return meanings:
-/// - Err(e):
-///   Something went wrong.
-/// - Ok(None):
-///   The API status is already what we wanted it to be, so there's
-///   no action required.
-/// - Ok(Some(ApiStateEntry)):
-///   We have successfully converted the api to the state returned.
-async fn set_api_state_status(
-    context: &EmilyContext,
-    new_status: &ApiStatus,
-) -> Result<Option<ApiStateEntry>, Error> {
-    let mut api_state: ApiStateEntry;
+/// Setting `Reorg` to the tip of the reorg in progress resumes it, and
+/// `Stable` is only set by the reorg in progress; otherwise it's a no-op.
+async fn set_api_state_status(context: &EmilyContext, new_status: &ApiStatus) -> Result<(), Error> {
     for attempt_number in 0..MAX_SET_API_STATE_ATTEMPTS_DURING_REORG {
         let original_api_state = accessors::get_api_state(context).await?;
-        api_state = original_api_state.clone();
+        let mut api_state = original_api_state.clone();
 
         // Update the api status.
         api_state.api_status = match (new_status, &original_api_state.api_status) {
-            (ApiStatus::Reorg(_), ApiStatus::Stable(_))
-            | (ApiStatus::Stable(_), ApiStatus::Reorg(_)) => new_status.clone(),
-            (ApiStatus::Stable(new_tip), ApiStatus::Stable(old_tip)) => {
-                if new_tip == old_tip {
-                    return Ok(None);
-                } else {
-                    new_status.clone()
-                }
-            }
-            // Handle trying to set the api status to reorganizing.
+            (ApiStatus::Reorg(_), ApiStatus::Stable(_)) => new_status.clone(),
+            // Compare only `.key` (stacks height and hash) since old chainstate entries lack
+            // `bitcoin_block_height`. A Stacks block always has the same Bitcoin height, so
+            // ignoring it prevents false mismatches for old data.
             (ApiStatus::Reorg(new_reorg_tip), ApiStatus::Reorg(current_reorg_tip)) => {
-                // Compare only `.key` (stacks height and hash) since old chainstate entries lack
-                // `bitcoin_block_height`. A Stacks block always has the same Bitcoin height, so
-                // ignoring it prevents false mismatches for old data.
                 if new_reorg_tip.key == current_reorg_tip.key {
-                    return Ok(None);
-                } else {
-                    let message =
-                        "Trying to reorg with new chaintip while the API is already reorganizing";
-                    warn!(?new_reorg_tip, ?current_reorg_tip, message);
-                    return Err(Error::InconsistentState(Inconsistency::ItemUpdate(message)));
+                    return Ok(());
                 }
+                let message =
+                    "Trying to reorg with new chaintip while the API is already reorganizing";
+                warn!(?new_reorg_tip, ?current_reorg_tip, message);
+                return Err(Error::InconsistentState(Inconsistency::ItemUpdate(message)));
             }
+            (ApiStatus::Stable(new_tip), ApiStatus::Reorg(current_reorg_tip))
+                if new_tip.key == current_reorg_tip.key =>
+            {
+                new_status.clone()
+            }
+            // A late attempt must not move the tip back.
+            (ApiStatus::Stable(_), _) => return Ok(()),
         };
 
         debug!(
@@ -83,7 +70,7 @@ async fn set_api_state_status(
             // We successfully set the API state.
             Ok(()) => {
                 info!(?api_state, "Successfully set api state.");
-                return Ok(Some(api_state));
+                return Ok(());
             }
             // Retry if there was a version conflict.
             Err(Error::VersionConflict(error)) => {
@@ -103,6 +90,9 @@ async fn set_api_state_status(
 /// This function isn't intended to be exposed into any specific endpoint
 /// outside of what could maybe be a testing endpoint one day. It handles
 /// the internal requests to execute a reorg.
+///
+/// Every step can be rerun, so a failed reorg is resumed by calling this
+/// again with the same tip.
 pub async fn execute_reorg_handler(
     context: &EmilyContext,
     request: ExecuteReorgRequest,
@@ -113,109 +103,145 @@ pub async fn execute_reorg_handler(
         conflicting_blocks_end = ?request.conflicting_chainstates.last(),
         "Executing a reorg request"
     );
-    let empty_reply = warp::reply::with_status(warp::reply(), StatusCode::NO_CONTENT);
+    let tip = &request.canonical_tip;
+    let tip_entry: ChainstateEntry = tip.clone().into();
 
-    let new_status = ApiStatus::Reorg(request.canonical_tip.clone().into());
-    match set_api_state_status(context, &new_status).await? {
-        // Do nothing if we claimed the api correctly.
-        Some(_) => {}
-        None => {
-            return Ok(empty_reply);
-        }
-    };
+    set_api_state_status(context, &ApiStatus::Reorg(tip_entry.clone())).await?;
 
     // We have control of the API at this point. For each entry of the deposit
     // and withdrawal table we'll wipe out all the history that's no longer relevant.
-
-    // Get all deposits that would be impacted by this reorg.
-    let all_deposits = accessors::get_all_deposit_entries_modified_from_height(
+    let deposits = accessors::get_all_deposit_entries_modified_from_height(
         context,
-        request.canonical_tip.stacks_block_height,
+        tip.stacks_block_height,
         None,
     )
     .await?;
-
-    // Setup debug modified deposit list.
-    let mut debug_modified_deposit_entries: Vec<DepositEntry> =
-        Vec::with_capacity(all_deposits.len());
-
-    // Kill the history from all the deposits.
-    for deposit in all_deposits {
-        for attempt in 0..ENTRY_UPDATE_RETRIES {
-            let mut entry =
-                accessors::get_deposit_entry(context, &deposit.primary_index_key).await?;
-            entry.reorganize_around(&request.canonical_tip)?;
-            match accessors::set_deposit_entry(context, &mut entry).await {
-                Ok(_) => break,
-                Err(Error::VersionConflict(error)) => {
-                    warn!(
-                        %error,
-                        ?entry,
-                        %attempt,
-                        max_attempts = %ENTRY_UPDATE_RETRIES,
-                        "Encountered race condition in updating entry",
-                    );
-                }
-                e @ Err(_) => e?,
-            }
-            // Add modified deposit entries.
-            debug_modified_deposit_entries.push(entry);
+    for deposit in deposits {
+        // Skip deposits an earlier attempt already reorganized.
+        if is_on_tip(
+            deposit.key.last_update_height,
+            &deposit.last_update_block_hash,
+            tip,
+        ) {
+            continue;
+        }
+        ensure_reorganizing_around(context, &tip_entry).await?;
+        let key = deposit.primary_index_key;
+        match reorganize_deposit(context, &key, tip).await {
+            Ok(()) => debug!(?key, "Reorganized deposit"),
+            Err(error) if is_retryable(&error) => return Err(error),
+            Err(error) => error!(%error, ?key, "Skipping deposit that could not be reorganized"),
         }
     }
 
-    // Show updated deposits when in debug mode.
-    debug!(
-        deposits = serde_json::to_string_pretty(&debug_modified_deposit_entries)?,
-        "Reorganized deposits"
-    );
-
-    // Get all withdrawals that would be impacted by this reorg.
-    let all_withdrawals = accessors::get_all_withdrawal_entries_modified_from_height(
+    let withdrawals = accessors::get_all_withdrawal_entries_modified_from_height(
         context,
-        request.canonical_tip.stacks_block_height,
+        tip.stacks_block_height,
         None,
     )
     .await?;
-
-    // Setup debug modified withdrawal list.
-    let mut debug_modified_withdrawal_entries: Vec<WithdrawalEntry> =
-        Vec::with_capacity(all_withdrawals.len());
-
-    // Kill the history from all the withdrawals.
-    for withdrawal in all_withdrawals {
-        for attempt in 0..ENTRY_UPDATE_RETRIES {
-            let request_id = withdrawal.primary_index_key.request_id;
-            let mut entry = accessors::get_withdrawal_entry(context, &request_id).await?;
-            entry.reorganize_around(&request.canonical_tip)?;
-            match accessors::set_withdrawal_entry(context, &mut entry).await {
-                Ok(_) => break,
-                Err(Error::VersionConflict(error)) => {
-                    warn!(
-                        %error,
-                        ?entry,
-                        %attempt,
-                        max_attempts = %ENTRY_UPDATE_RETRIES,
-                        "Encountered race condition in updating entry",
-                    );
-                }
-                e @ Err(_) => e?,
-            }
-            // Add modified withdrawal entries.
-            debug_modified_withdrawal_entries.push(entry);
+    for withdrawal in withdrawals {
+        // Skip withdrawals an earlier attempt already reorganized.
+        if is_on_tip(
+            withdrawal.key.last_update_height,
+            &withdrawal.last_update_block_hash,
+            tip,
+        ) {
+            continue;
+        }
+        ensure_reorganizing_around(context, &tip_entry).await?;
+        let key = withdrawal.primary_index_key;
+        match reorganize_withdrawal(context, &key, tip).await {
+            Ok(()) => debug!(?key, "Reorganized withdrawal"),
+            Err(error) if is_retryable(&error) => return Err(error),
+            Err(error) => error!(%error, ?key, "Skipping withdrawal that could not be reorganized"),
         }
     }
 
-    // Show updated withdrawals when in debug mode.
-    debug!(
-        withdrawals = serde_json::to_string_pretty(&debug_modified_withdrawal_entries)?,
-        "Reorganized withdrawals",
-    );
-
-    // Cleanup API state.
-    set_api_state_status(context, &ApiStatus::Stable(request.canonical_tip.into())).await?;
+    // Record the new tip so a retry of it doesn't reorg again.
+    ensure_reorganizing_around(context, &tip_entry).await?;
+    accessors::replace_chainstate_entry(context, &tip_entry).await?;
+    set_api_state_status(context, &ApiStatus::Stable(tip_entry)).await?;
 
     // All good.
-    Ok(empty_reply)
+    Ok(warp::reply::with_status(
+        warp::reply(),
+        StatusCode::NO_CONTENT,
+    ))
+}
+
+/// Whether an entry's latest update is the reorg tip itself.
+fn is_on_tip(last_update_height: u64, last_update_block_hash: &str, tip: &Chainstate) -> bool {
+    last_update_height == tip.stacks_block_height && last_update_block_hash == tip.stacks_block_hash
+}
+
+/// Errors a retry may fix. The rest would fail the same way every time.
+fn is_retryable(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::TooManyInternalRetries
+            | Error::AwsSdkDynamoDbGetItem(_)
+            | Error::AwsSdkDynamoDbPutItem(_)
+    )
+}
+
+/// Errors if another attempt already finished this reorg.
+async fn ensure_reorganizing_around(
+    context: &EmilyContext,
+    tip: &ChainstateEntry,
+) -> Result<(), Error> {
+    match accessors::get_api_state(context).await?.api_status {
+        ApiStatus::Reorg(reorg_tip) if reorg_tip.key == tip.key => Ok(()),
+        _ => Err(Error::InconsistentState(Inconsistency::ItemUpdate(
+            "The reorg is no longer in progress",
+        ))),
+    }
+}
+
+/// Wipes the history of a deposit above the reorg tip.
+async fn reorganize_deposit(
+    context: &EmilyContext,
+    key: &DepositEntryKey,
+    tip: &Chainstate,
+) -> Result<(), Error> {
+    for attempt in 0..ENTRY_UPDATE_RETRIES {
+        let mut entry = accessors::get_deposit_entry(context, key).await?;
+        entry.reorganize_around(tip)?;
+        match accessors::set_deposit_entry(context, &mut entry).await {
+            Err(Error::VersionConflict(error)) => warn!(
+                %error,
+                ?key,
+                %attempt,
+                max_attempts = %ENTRY_UPDATE_RETRIES,
+                "Encountered race condition in updating entry",
+            ),
+            result => return result,
+        }
+    }
+    Err(Error::TooManyInternalRetries)
+}
+
+/// Wipes the history of a withdrawal above the reorg tip.
+async fn reorganize_withdrawal(
+    context: &EmilyContext,
+    key: &WithdrawalEntryKey,
+    tip: &Chainstate,
+) -> Result<(), Error> {
+    for attempt in 0..ENTRY_UPDATE_RETRIES {
+        let mut entry = accessors::get_withdrawal_entry_by_key(context, key).await?;
+        entry.reorganize_around(tip)?;
+        match accessors::set_withdrawal_entry(context, &mut entry).await {
+            Err(Error::VersionConflict(error)) => warn!(
+                %error,
+                ?key,
+                %attempt,
+                max_attempts = %ENTRY_UPDATE_RETRIES,
+                "Encountered race condition in updating entry",
+            ),
+            result => return result,
+        }
+    }
+    Err(Error::TooManyInternalRetries)
 }
 
 // TODO: Unit tests.

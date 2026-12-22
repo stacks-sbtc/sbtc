@@ -3,8 +3,11 @@
 use std::str::FromStr as _;
 
 use crate::config::SETTINGS;
+use clarity::vm::types::PrincipalData;
 use emily_handler::api::models::common::DepositStatus as HandlerDepositStatus;
 use emily_handler::api::models::common::WithdrawalStatus as HandlerWithdrawalStatus;
+use emily_handler::api::models::limits::AccountLimits;
+use emily_handler::context::{EmilyContext, Settings};
 use sbtc::testing::emily::EmilyTables;
 use serde::{Deserialize, Serialize};
 use testing_emily_client::models::Chainstate;
@@ -54,6 +57,28 @@ pub async fn new_test_setup() -> (Configuration, EmilyTables) {
         .unwrap();
 
     (configuration, tables)
+}
+
+/// Make a context that reads and writes the test tables directly.
+pub fn new_test_context(tables: &EmilyTables) -> EmilyContext {
+    EmilyContext {
+        settings: Settings {
+            is_local: true,
+            deposit_table_name: tables.deposit.clone(),
+            withdrawal_table_name: tables.withdrawal.clone(),
+            chainstate_table_name: tables.chainstate.clone(),
+            throttle_table_name: tables.throttle.clone(),
+            limit_table_name: tables.limit.clone(),
+            default_limits: AccountLimits::default(),
+            is_mainnet: false,
+            version: "test".to_string(),
+            deployer_address: PrincipalData::parse_standard_principal(
+                "SN3R84XZYA63QS28932XQF3G1J8R9PC3W76P9CSQS",
+            )
+            .unwrap(),
+        },
+        dynamodb_client: tables.client.clone(),
+    }
 }
 
 /// Cleanup dynamodb tables
