@@ -1,5 +1,5 @@
 ---
-applyTo: "signer/src/**/*.rs,sbtc/src/**/*.rs,wsts/src/**/*.rs"
+applyTo: "signer/src/**/*.rs,sbtc/src/**/*.rs"
 ---
 
 # Signer review guidance
@@ -38,8 +38,8 @@ applyTo: "signer/src/**/*.rs,sbtc/src/**/*.rs,wsts/src/**/*.rs"
 - Messages from peers must be authenticated and tied to the right chain
   tip. Check how stale, duplicated, replayed or out-of-order messages are
   handled.
-- Check WSTS state transitions when a round fails or a signer drops
-  out partway through.
+- Check what happens when a signing round fails or a signer drops out
+  partway through.
 
 ## Storage
 
