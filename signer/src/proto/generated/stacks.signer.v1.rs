@@ -302,10 +302,7 @@ pub struct SignerMessage {
         super::super::super::bitcoin::BitcoinBlockHash,
     >,
     /// The message payload
-    #[prost(
-        oneof = "signer_message::Payload",
-        tags = "2, 3, 4, 5, 8, 10, 11, 12, 13, 14"
-    )]
+    #[prost(oneof = "signer_message::Payload", tags = "2, 3, 4, 5, 10, 11, 12, 13, 14")]
     pub payload: ::core::option::Option<signer_message::Payload>,
 }
 /// Nested message and enum types in `SignerMessage`.
@@ -325,9 +322,6 @@ pub mod signer_message {
         /// A signature of a Stacks transaction
         #[prost(message, tag = "5")]
         StacksTransactionSignature(super::StacksTransactionSignature),
-        /// Contains all variants for DKG and WSTS signing rounds
-        #[prost(message, tag = "8")]
-        WstsMessage(super::WstsMessage),
         /// Information about a new sweep transaction
         #[prost(message, tag = "10")]
         BitcoinPreSignRequest(super::BitcoinPreSignRequest),
@@ -343,74 +337,6 @@ pub mod signer_message {
         /// A signer's readiness to rotate to a key set.
         #[prost(message, tag = "14")]
         RotationReadiness(super::RotationReadiness),
-    }
-}
-/// A wsts message.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct WstsMessage {
-    /// The wsts message
-    #[prost(oneof = "wsts_message::Inner", tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
-    pub inner: ::core::option::Option<wsts_message::Inner>,
-    #[prost(oneof = "wsts_message::Id", tags = "12, 13, 14")]
-    pub id: ::core::option::Option<wsts_message::Id>,
-}
-/// Nested message and enum types in `WstsMessage`.
-pub mod wsts_message {
-    /// The wsts message
-    #[derive(Clone, PartialEq, ::prost::Oneof)]
-    pub enum Inner {
-        /// Tell signers to begin DKG by sending DKG public shares
-        #[prost(message, tag = "2")]
-        DkgBegin(super::super::super::super::crypto::wsts::DkgBegin),
-        /// Send DKG public shares
-        #[prost(message, tag = "3")]
-        SignerDkgPublicShares(
-            super::super::super::super::crypto::wsts::SignerDkgPublicShares,
-        ),
-        /// Tell signers to send DKG private shares
-        #[prost(message, tag = "4")]
-        DkgPrivateBegin(super::super::super::super::crypto::wsts::DkgPrivateBegin),
-        /// Send DKG private shares
-        #[prost(message, tag = "5")]
-        DkgPrivateShares(super::super::super::super::crypto::wsts::DkgPrivateShares),
-        /// Tell signers to compute shares and send DKG end
-        #[prost(message, tag = "6")]
-        DkgEndBegin(super::super::super::super::crypto::wsts::DkgEndBegin),
-        /// Tell coordinator that DKG is complete
-        #[prost(message, tag = "7")]
-        DkgEnd(super::super::super::super::crypto::wsts::DkgEnd),
-        /// Tell signers to send signing nonces
-        #[prost(message, tag = "8")]
-        NonceRequest(super::super::super::super::crypto::wsts::NonceRequest),
-        /// Tell coordinator signing nonces
-        #[prost(message, tag = "9")]
-        NonceResponse(super::super::super::super::crypto::wsts::NonceResponse),
-        /// Tell signers to construct signature shares
-        #[prost(message, tag = "10")]
-        SignatureShareRequest(
-            super::super::super::super::crypto::wsts::SignatureShareRequest,
-        ),
-        /// Tell coordinator signature shares
-        #[prost(message, tag = "11")]
-        SignatureShareResponse(
-            super::super::super::super::crypto::wsts::SignatureShareResponse,
-        ),
-    }
-    #[derive(Clone, Copy, PartialEq, ::prost::Oneof)]
-    pub enum Id {
-        /// If this WSTS message is related to a Bitcoin signing round, this field
-        /// will be set to the related Bitcoin transaction ID.
-        #[prost(message, tag = "12")]
-        Sweep(super::super::super::super::bitcoin::BitcoinTxid),
-        /// If this WSTS message is related to a rotate-keys transaction, this field
-        /// will be set to the _new_ aggregate public key being verified.
-        #[prost(message, tag = "13")]
-        DkgVerification(super::super::super::super::crypto::PublicKey),
-        /// If this WSTS message is related to a DKG round, this field will be set
-        /// to the 32-byte id determined based on the coordinator public key and
-        /// block hash, set by the coordinator.
-        #[prost(message, tag = "14")]
-        Dkg(super::super::super::super::crypto::Uint256),
     }
 }
 /// Wraps an inner type with a public key and a signature,

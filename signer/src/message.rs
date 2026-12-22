@@ -3,7 +3,6 @@
 use secp256k1::ecdsa::RecoverableSignature;
 
 use crate::bitcoin::validation::TxRequestIds;
-use crate::keys::PublicKey;
 use crate::stacks::contracts::ContractCall;
 use crate::stacks::contracts::StacksTx;
 use crate::storage::model;
@@ -32,8 +31,6 @@ pub enum Payload {
     StacksTransactionSignRequest(StacksTransactionSignRequest),
     /// A signature of a Stacks transaction
     StacksTransactionSignature(StacksTransactionSignature),
-    /// Contains all variants for DKG and WSTS signing rounds
-    WstsMessage(WstsMessage),
     /// Information about a new Bitcoin block sign request
     BitcoinPreSignRequest(BitcoinPreSignRequest),
     /// An acknowledgment of a BitconPreSignRequest
@@ -53,26 +50,6 @@ impl std::fmt::Display for Payload {
             Self::SignerWithdrawalDecision(_) => write!(f, "SignerWithdrawDecision(..)"),
             Self::StacksTransactionSignRequest(_) => write!(f, "StacksTransactionSignRequest(..)"),
             Self::StacksTransactionSignature(_) => write!(f, "StacksTransactionSignature(..)"),
-            Self::WstsMessage(msg) => {
-                write!(f, "WstsMessage(")?;
-                match msg.inner {
-                    wsts::net::Message::DkgBegin(_) => write!(f, "DkgBegin(..)")?,
-                    wsts::net::Message::DkgEnd(_) => write!(f, "DkgEnd(..)")?,
-                    wsts::net::Message::DkgEndBegin(_) => write!(f, "DkgEndBegin(..)")?,
-                    wsts::net::Message::DkgPrivateBegin(_) => write!(f, "DkgPrivateBegin(..)")?,
-                    wsts::net::Message::DkgPrivateShares(_) => write!(f, "DkgPrivateShares(..)")?,
-                    wsts::net::Message::DkgPublicShares(_) => write!(f, "DkgPublicShares(..)")?,
-                    wsts::net::Message::NonceRequest(_) => write!(f, "NonceRequest(..)")?,
-                    wsts::net::Message::NonceResponse(_) => write!(f, "NonceResponse(..)")?,
-                    wsts::net::Message::SignatureShareRequest(_) => {
-                        write!(f, "SignatureShareRequest(..)")?
-                    }
-                    wsts::net::Message::SignatureShareResponse(_) => {
-                        write!(f, "SignatureShareResponse(..)")?
-                    }
-                }
-                write!(f, ")")
-            }
             Self::BitcoinPreSignRequest(_) => write!(f, "BitcoinPreSignRequest(..)"),
             Self::BitcoinPreSignAck(_) => write!(f, "BitcoinPreSignAck(..)"),
             Self::BitcoinSignatureRequest(_) => write!(f, "BitcoinSignatureRequest(..)"),
@@ -113,12 +90,6 @@ impl From<StacksTransactionSignRequest> for Payload {
 impl From<StacksTransactionSignature> for Payload {
     fn from(value: StacksTransactionSignature) -> Self {
         Self::StacksTransactionSignature(value)
-    }
-}
-
-impl From<WstsMessage> for Payload {
-    fn from(value: WstsMessage) -> Self {
-        Self::WstsMessage(value)
     }
 }
 
@@ -308,70 +279,6 @@ pub struct RotationReadiness {
     pub chain_tip_height: BitcoinBlockHeight,
 }
 
-/// The identifier for a WSTS message.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum WstsMessageId {
-    /// The WSTS message is related to a Bitcoin transaction signing round.
-    Sweep(bitcoin::Txid),
-    /// The WSTS message is related to a rotate key verification operation.
-    DkgVerification(PublicKey),
-    /// The WSTS message is related to a DKG round.
-    Dkg([u8; 32]),
-}
-
-impl From<bitcoin::Txid> for WstsMessageId {
-    fn from(txid: bitcoin::Txid) -> Self {
-        Self::Sweep(txid)
-    }
-}
-
-impl From<crate::storage::model::BitcoinTxId> for WstsMessageId {
-    fn from(txid: crate::storage::model::BitcoinTxId) -> Self {
-        Self::Sweep(txid.into())
-    }
-}
-
-impl std::fmt::Display for WstsMessageId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            WstsMessageId::Sweep(txid) => write!(f, "sweep({txid})"),
-            WstsMessageId::DkgVerification(aggregate_key) => {
-                write!(f, "dkg-verification({aggregate_key})")
-            }
-            WstsMessageId::Dkg(id) => {
-                write!(f, "dkg({})", hex::encode(id))
-            }
-        }
-    }
-}
-
-/// A wsts message.
-#[derive(Debug, Clone, PartialEq)]
-pub struct WstsMessage {
-    /// The id of the wsts message.
-    pub id: WstsMessageId,
-    /// The wsts message
-    pub inner: wsts::net::Message,
-}
-
-impl WstsMessage {
-    /// Returns the type of the message as a &str.
-    pub fn type_id(&self) -> &'static str {
-        match self.inner {
-            wsts::net::Message::DkgBegin(_) => "dkg-begin",
-            wsts::net::Message::DkgEndBegin(_) => "dkg-end-begin",
-            wsts::net::Message::DkgEnd(_) => "dkg-end",
-            wsts::net::Message::DkgPrivateBegin(_) => "dkg-private-begin",
-            wsts::net::Message::DkgPrivateShares(_) => "dkg-private-shares",
-            wsts::net::Message::DkgPublicShares(_) => "dkg-public-shares",
-            wsts::net::Message::NonceRequest(_) => "nonce-request",
-            wsts::net::Message::NonceResponse(_) => "nonce-response",
-            wsts::net::Message::SignatureShareRequest(_) => "signature-share-request",
-            wsts::net::Message::SignatureShareResponse(_) => "signature-share-response",
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::marker::PhantomData;
@@ -388,7 +295,6 @@ mod tests {
     #[test_case(PhantomData::<SignerWithdrawalDecision> ; "SignerWithdrawalDecision")]
     #[test_case(PhantomData::<StacksTransactionSignRequest> ; "StacksTransactionSignRequest")]
     #[test_case(PhantomData::<StacksTransactionSignature> ; "StacksTransactionSignature")]
-    #[test_case(PhantomData::<WstsMessage> ; "WstsMessage")]
     #[test_case(PhantomData::<BitcoinPreSignRequest> ; "BitcoinPreSignRequest")]
     #[test_case(PhantomData::<RotationReadiness> ; "RotationReadiness")]
     fn signer_messages_should_be_signable_with_type<P>(_: PhantomData<P>)
@@ -408,7 +314,6 @@ mod tests {
     #[test_case(PhantomData::<SignerWithdrawalDecision> ; "SignerWithdrawalDecision")]
     #[test_case(PhantomData::<StacksTransactionSignRequest> ; "StacksTransactionSignRequest")]
     #[test_case(PhantomData::<StacksTransactionSignature> ; "StacksTransactionSignature")]
-    #[test_case(PhantomData::<WstsMessage> ; "WstsMessage")]
     #[test_case(PhantomData::<BitcoinPreSignRequest> ; "BitcoinPreSignRequest")]
     #[test_case(PhantomData::<RotationReadiness> ; "RotationReadiness")]
     fn signer_messages_should_be_encodable_with_type<P>(_: PhantomData<P>)

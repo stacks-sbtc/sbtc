@@ -365,10 +365,6 @@ where
                 self.handle_bitcoin_signature_request(request, &chain_tip)
                     .await?;
             }
-            // Signers that run an older version can still send these.
-            (Payload::WstsMessage(_), _, _) => {
-                tracing::warn!("ignoring a WSTS message; signers no longer use WSTS");
-            }
             // Message types ignored by the transaction signer
             (Payload::StacksTransactionSignature(_), _, _)
             | (Payload::BitcoinSignatureResponse(_), _, _)

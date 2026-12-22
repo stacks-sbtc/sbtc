@@ -5,40 +5,14 @@
 //! a protobuf type can be fallible.
 //!
 
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
-use std::collections::HashSet;
 
 use bitcoin::OutPoint;
 use bitcoin::hashes::Hash as _;
 use clarity::codec::StacksMessageCodec as _;
 use clarity::vm::types::PrincipalData;
-use p256k1::point::Point;
-use p256k1::scalar::Scalar;
-use polynomial::Polynomial;
 use secp256k1::ecdsa::RecoverableSignature;
 use stacks_common::types::chainstate::StacksAddress;
-use wsts::common::PolyCommitment;
-use wsts::common::PublicNonce;
-use wsts::common::SignatureShare;
-use wsts::common::TupleProof;
-use wsts::net::BadPrivateShare;
-use wsts::net::DkgBegin;
-use wsts::net::DkgEnd;
-use wsts::net::DkgEndBegin;
-use wsts::net::DkgFailure;
-use wsts::net::DkgPrivateBegin;
-use wsts::net::DkgPrivateShares;
-use wsts::net::DkgPublicShares;
-use wsts::net::DkgStatus;
-use wsts::net::NonceRequest;
-use wsts::net::NonceResponse;
-use wsts::net::SignatureShareRequest;
-use wsts::net::SignatureShareResponse;
-use wsts::net::SignatureType;
-use wsts::traits::PartyState;
-use wsts::traits::SignerState;
 
 use crate::bitcoin::utxo::Fees;
 use crate::bitcoin::validation::TxRequestIds;
@@ -57,8 +31,6 @@ use crate::message::SignerMessage;
 use crate::message::SignerWithdrawalDecision;
 use crate::message::StacksTransactionSignRequest;
 use crate::message::StacksTransactionSignature;
-use crate::message::WstsMessage;
-use crate::message::WstsMessageId;
 use crate::proto;
 use crate::stacks::contracts::AcceptWithdrawalV1;
 use crate::stacks::contracts::CompleteDepositV1;
@@ -75,8 +47,6 @@ use crate::storage::model::RegistryKey;
 use crate::storage::model::StacksBlockHash;
 use crate::storage::model::StacksPrincipal;
 use crate::storage::model::StacksTxId;
-
-use super::wsts_message;
 
 /// This trait is to make it easy to handle fields of protobuf structs that
 /// are `None`, when they should be `Some(_)`.
@@ -624,549 +594,6 @@ impl TryFrom<proto::StacksTransactionSignRequest> for StacksTransactionSignReque
     }
 }
 
-impl From<DkgBegin> for proto::DkgBegin {
-    fn from(value: DkgBegin) -> Self {
-        proto::DkgBegin { dkg_id: value.dkg_id }
-    }
-}
-
-impl From<proto::DkgBegin> for DkgBegin {
-    fn from(value: proto::DkgBegin) -> Self {
-        DkgBegin { dkg_id: value.dkg_id }
-    }
-}
-
-impl From<DkgPrivateBegin> for proto::DkgPrivateBegin {
-    fn from(value: DkgPrivateBegin) -> Self {
-        proto::DkgPrivateBegin {
-            dkg_id: value.dkg_id,
-            signer_ids: value.signer_ids,
-            key_ids: value.key_ids,
-        }
-    }
-}
-
-impl From<proto::DkgPrivateBegin> for DkgPrivateBegin {
-    fn from(value: proto::DkgPrivateBegin) -> Self {
-        DkgPrivateBegin {
-            dkg_id: value.dkg_id,
-            signer_ids: value.signer_ids,
-            key_ids: value.key_ids,
-        }
-    }
-}
-
-impl From<DkgPrivateShares> for proto::DkgPrivateShares {
-    fn from(value: DkgPrivateShares) -> Self {
-        let shares = value
-            .shares
-            .into_iter()
-            .map(|(source_signer_id, shares)| proto::PrivateShare {
-                source_signer_id,
-                encrypted_shares: shares
-                    .into_iter()
-                    .map(|(signer_id, encrypted_secret_share)| proto::SecretShare {
-                        signer_id,
-                        encrypted_secret_share,
-                    })
-                    .collect(),
-            })
-            .collect();
-        proto::DkgPrivateShares {
-            dkg_id: value.dkg_id,
-            signer_id: value.signer_id,
-            shares,
-        }
-    }
-}
-
-impl TryFrom<proto::DkgPrivateShares> for DkgPrivateShares {
-    type Error = Error;
-    fn try_from(value: proto::DkgPrivateShares) -> Result<Self, Self::Error> {
-        let shares = value
-            .shares
-            .into_iter()
-            .map(|share| {
-                let encrypted_shares = share
-                    .encrypted_shares
-                    .into_iter()
-                    .map(|v| (v.signer_id, v.encrypted_secret_share))
-                    .collect();
-                (share.source_signer_id, encrypted_shares)
-            })
-            .collect();
-        Ok(DkgPrivateShares {
-            dkg_id: value.dkg_id,
-            signer_id: value.signer_id,
-            shares,
-        })
-    }
-}
-
-impl From<DkgEndBegin> for proto::DkgEndBegin {
-    fn from(value: DkgEndBegin) -> Self {
-        proto::DkgEndBegin {
-            dkg_id: value.dkg_id,
-            signer_ids: value.signer_ids,
-            key_ids: value.key_ids,
-        }
-    }
-}
-
-impl From<proto::DkgEndBegin> for DkgEndBegin {
-    fn from(value: proto::DkgEndBegin) -> Self {
-        DkgEndBegin {
-            dkg_id: value.dkg_id,
-            signer_ids: value.signer_ids,
-            key_ids: value.key_ids,
-        }
-    }
-}
-
-impl From<TupleProof> for proto::TupleProof {
-    fn from(value: TupleProof) -> Self {
-        proto::TupleProof {
-            combined_commitment: Some(value.rB.into()),
-            signature: Some(proto::SchnorrProof {
-                random_commitment: Some(value.R.into()),
-                response: Some(value.z.into()),
-            }),
-        }
-    }
-}
-
-impl TryFrom<proto::TupleProof> for TupleProof {
-    type Error = Error;
-    fn try_from(value: proto::TupleProof) -> Result<Self, Self::Error> {
-        let signature = value.signature.required()?;
-        Ok(TupleProof {
-            R: signature.random_commitment.required()?.try_into()?,
-            rB: value.combined_commitment.required()?.try_into()?,
-            z: signature.response.required()?.try_into()?,
-        })
-    }
-}
-
-impl From<BadPrivateShare> for proto::BadPrivateShare {
-    fn from(value: BadPrivateShare) -> Self {
-        proto::BadPrivateShare {
-            shared_key: Some(value.shared_key.into()),
-            tuple_proof: Some(value.tuple_proof.into()),
-        }
-    }
-}
-
-impl TryFrom<proto::BadPrivateShare> for BadPrivateShare {
-    type Error = Error;
-    fn try_from(value: proto::BadPrivateShare) -> Result<Self, Self::Error> {
-        Ok(BadPrivateShare {
-            shared_key: value.shared_key.required()?.try_into()?,
-            tuple_proof: value.tuple_proof.required()?.try_into()?,
-        })
-    }
-}
-
-impl From<HashMap<u32, BadPrivateShare>> for proto::BadPrivateShares {
-    fn from(value: HashMap<u32, BadPrivateShare>) -> Self {
-        proto::BadPrivateShares {
-            shares: value.into_iter().map(|(k, v)| (k, v.into())).collect(),
-        }
-    }
-}
-
-impl TryFrom<proto::BadPrivateShares> for HashMap<u32, BadPrivateShare> {
-    type Error = Error;
-    fn try_from(value: proto::BadPrivateShares) -> Result<Self, Self::Error> {
-        value
-            .shares
-            .into_iter()
-            .map(|(k, v)| Ok((k, v.try_into()?)))
-            .collect::<Result<HashMap<_, _>, Error>>()
-    }
-}
-
-fn hashset_to_zst(set: HashSet<u32>) -> BTreeMap<u32, proto::SetValueZst> {
-    set.into_iter()
-        .map(|v| (v, proto::SetValueZst {}))
-        .collect()
-}
-
-fn zst_to_hashset(set: BTreeMap<u32, proto::SetValueZst>) -> HashSet<u32> {
-    set.into_keys().collect()
-}
-
-impl From<DkgStatus> for proto::DkgStatus {
-    fn from(value: DkgStatus) -> Self {
-        let mode = match value {
-            DkgStatus::Success => proto::dkg_status::Mode::Success(proto::Success {}),
-            DkgStatus::Failure(dkg_failure) => match dkg_failure {
-                DkgFailure::BadState => proto::dkg_status::Mode::BadState(proto::BadState {}),
-                DkgFailure::MissingPublicShares(inner) => {
-                    proto::dkg_status::Mode::MissingPublicShares(proto::MissingPublicShares {
-                        signer_ids: hashset_to_zst(inner),
-                    })
-                }
-                DkgFailure::BadPublicShares(inner) => {
-                    proto::dkg_status::Mode::BadPublicShares(proto::BadPublicShares {
-                        signer_ids: hashset_to_zst(inner),
-                    })
-                }
-                DkgFailure::MissingPrivateShares(inner) => {
-                    proto::dkg_status::Mode::MissingPrivateShares(proto::MissingPrivateShares {
-                        signer_ids: hashset_to_zst(inner),
-                    })
-                }
-                DkgFailure::BadPrivateShares(inner) => {
-                    proto::dkg_status::Mode::BadPrivateShares(inner.into())
-                }
-                DkgFailure::Threshold => proto::dkg_status::Mode::Threshold(proto::Threshold {}),
-            },
-        };
-        proto::DkgStatus { mode: Some(mode) }
-    }
-}
-
-impl TryFrom<proto::DkgStatus> for DkgStatus {
-    type Error = Error;
-    fn try_from(value: proto::DkgStatus) -> Result<Self, Self::Error> {
-        Ok(match value.mode.required()? {
-            proto::dkg_status::Mode::Success(_) => DkgStatus::Success,
-            proto::dkg_status::Mode::BadState(_) => DkgStatus::Failure(DkgFailure::BadState),
-            proto::dkg_status::Mode::MissingPublicShares(inner) => DkgStatus::Failure(
-                DkgFailure::MissingPublicShares(zst_to_hashset(inner.signer_ids)),
-            ),
-            proto::dkg_status::Mode::BadPublicShares(inner) => DkgStatus::Failure(
-                DkgFailure::BadPublicShares(zst_to_hashset(inner.signer_ids)),
-            ),
-            proto::dkg_status::Mode::MissingPrivateShares(inner) => DkgStatus::Failure(
-                DkgFailure::MissingPrivateShares(zst_to_hashset(inner.signer_ids)),
-            ),
-            proto::dkg_status::Mode::BadPrivateShares(inner) => {
-                DkgStatus::Failure(DkgFailure::BadPrivateShares(inner.try_into()?))
-            }
-            proto::dkg_status::Mode::Threshold(_) => DkgStatus::Failure(DkgFailure::Threshold),
-        })
-    }
-}
-
-impl From<DkgEnd> for proto::DkgEnd {
-    fn from(value: DkgEnd) -> Self {
-        proto::DkgEnd {
-            dkg_id: value.dkg_id,
-            signer_id: value.signer_id,
-            status: Some(value.status.into()),
-        }
-    }
-}
-
-impl TryFrom<proto::DkgEnd> for DkgEnd {
-    type Error = Error;
-    fn try_from(value: proto::DkgEnd) -> Result<Self, Self::Error> {
-        Ok(DkgEnd {
-            dkg_id: value.dkg_id,
-            signer_id: value.signer_id,
-            status: value.status.required()?.try_into()?,
-        })
-    }
-}
-
-impl From<SignatureType> for proto::SignatureType {
-    fn from(value: SignatureType) -> Self {
-        let signature = match value {
-            SignatureType::Frost => {
-                proto::signature_type::SignatureType::Frost(proto::FrostSignatureType {})
-            }
-            SignatureType::Schnorr => {
-                proto::signature_type::SignatureType::Schnorr(proto::SchnorrSignatureType {})
-            }
-            SignatureType::Taproot => {
-                proto::signature_type::SignatureType::Taproot(proto::TaprootSignatureType {
-                    merkle_root: None,
-                })
-            }
-        };
-        proto::SignatureType {
-            signature_type: Some(signature),
-        }
-    }
-}
-
-impl TryFrom<proto::SignatureType> for SignatureType {
-    type Error = Error;
-    fn try_from(value: proto::SignatureType) -> Result<Self, Self::Error> {
-        Ok(match value.signature_type.required()? {
-            proto::signature_type::SignatureType::Frost(_) => SignatureType::Frost,
-            proto::signature_type::SignatureType::Schnorr(_) => SignatureType::Schnorr,
-            proto::signature_type::SignatureType::Taproot(_) => SignatureType::Taproot,
-        })
-    }
-}
-
-impl From<NonceRequest> for proto::NonceRequest {
-    fn from(value: NonceRequest) -> Self {
-        proto::NonceRequest {
-            dkg_id: value.dkg_id,
-            sign_id: value.sign_id,
-            sign_iter_id: value.sign_iter_id,
-            message: value.message,
-            signature_type: Some(value.signature_type.into()),
-        }
-    }
-}
-
-impl TryFrom<proto::NonceRequest> for NonceRequest {
-    type Error = Error;
-    fn try_from(value: proto::NonceRequest) -> Result<Self, Self::Error> {
-        Ok(NonceRequest {
-            dkg_id: value.dkg_id,
-            sign_id: value.sign_id,
-            sign_iter_id: value.sign_iter_id,
-            message: value.message,
-            signature_type: value.signature_type.required()?.try_into()?,
-        })
-    }
-}
-
-impl From<PublicNonce> for proto::PublicNonce {
-    fn from(value: PublicNonce) -> Self {
-        proto::PublicNonce {
-            nonce_d: Some(value.D.into()),
-            nonce_e: Some(value.E.into()),
-        }
-    }
-}
-
-impl TryFrom<proto::PublicNonce> for PublicNonce {
-    type Error = Error;
-    fn try_from(value: proto::PublicNonce) -> Result<Self, Self::Error> {
-        Ok(PublicNonce {
-            D: value.nonce_d.required()?.try_into()?,
-            E: value.nonce_e.required()?.try_into()?,
-        })
-    }
-}
-
-impl From<NonceResponse> for proto::NonceResponse {
-    fn from(value: NonceResponse) -> Self {
-        proto::NonceResponse {
-            dkg_id: value.dkg_id,
-            sign_id: value.sign_id,
-            sign_iter_id: value.sign_iter_id,
-            signer_id: value.signer_id,
-            key_ids: value.key_ids,
-            nonces: value.nonces.into_iter().map(|v| v.into()).collect(),
-            message: value.message,
-        }
-    }
-}
-
-impl TryFrom<proto::NonceResponse> for NonceResponse {
-    type Error = Error;
-    fn try_from(value: proto::NonceResponse) -> Result<Self, Self::Error> {
-        Ok(NonceResponse {
-            dkg_id: value.dkg_id,
-            sign_id: value.sign_id,
-            sign_iter_id: value.sign_iter_id,
-            signer_id: value.signer_id,
-            key_ids: value.key_ids,
-            nonces: value
-                .nonces
-                .into_iter()
-                .map(|v| v.try_into())
-                .collect::<Result<Vec<_>, Error>>()?,
-            message: value.message,
-        })
-    }
-}
-
-impl From<SignatureShareRequest> for proto::SignatureShareRequest {
-    fn from(value: SignatureShareRequest) -> Self {
-        proto::SignatureShareRequest {
-            dkg_id: value.dkg_id,
-            sign_id: value.sign_id,
-            sign_iter_id: value.sign_iter_id,
-            message: value.message,
-            nonce_responses: value
-                .nonce_responses
-                .into_iter()
-                .map(|v| v.into())
-                .collect(),
-            signature_type: Some(value.signature_type.into()),
-        }
-    }
-}
-
-impl TryFrom<proto::SignatureShareRequest> for SignatureShareRequest {
-    type Error = Error;
-    fn try_from(value: proto::SignatureShareRequest) -> Result<Self, Self::Error> {
-        Ok(SignatureShareRequest {
-            dkg_id: value.dkg_id,
-            sign_id: value.sign_id,
-            sign_iter_id: value.sign_iter_id,
-            nonce_responses: value
-                .nonce_responses
-                .into_iter()
-                .map(|v| v.try_into())
-                .collect::<Result<Vec<_>, _>>()?,
-            message: value.message,
-            signature_type: value.signature_type.required()?.try_into()?,
-        })
-    }
-}
-
-impl From<SignatureShare> for proto::SignatureShare {
-    fn from(value: SignatureShare) -> Self {
-        proto::SignatureShare {
-            id: value.id,
-            signature_share: Some(value.z_i.into()),
-            key_ids: value.key_ids,
-        }
-    }
-}
-
-impl TryFrom<proto::SignatureShare> for SignatureShare {
-    type Error = Error;
-    fn try_from(value: proto::SignatureShare) -> Result<Self, Self::Error> {
-        Ok(SignatureShare {
-            id: value.id,
-            z_i: value.signature_share.required()?.try_into()?,
-            key_ids: value.key_ids,
-        })
-    }
-}
-
-impl From<SignatureShareResponse> for proto::SignatureShareResponse {
-    fn from(value: SignatureShareResponse) -> Self {
-        proto::SignatureShareResponse {
-            dkg_id: value.dkg_id,
-            sign_id: value.sign_id,
-            sign_iter_id: value.sign_iter_id,
-            signer_id: value.signer_id,
-            signature_shares: value
-                .signature_shares
-                .into_iter()
-                .map(|v| v.into())
-                .collect(),
-        }
-    }
-}
-
-impl TryFrom<proto::SignatureShareResponse> for SignatureShareResponse {
-    type Error = Error;
-    fn try_from(value: proto::SignatureShareResponse) -> Result<Self, Self::Error> {
-        Ok(SignatureShareResponse {
-            dkg_id: value.dkg_id,
-            sign_id: value.sign_id,
-            sign_iter_id: value.sign_iter_id,
-            signer_id: value.signer_id,
-            signature_shares: value
-                .signature_shares
-                .into_iter()
-                .map(|v| v.try_into())
-                .collect::<Result<Vec<_>, _>>()?,
-        })
-    }
-}
-impl From<WstsMessage> for proto::WstsMessage {
-    fn from(value: WstsMessage) -> Self {
-        let inner = match value.inner {
-            wsts::net::Message::DkgBegin(inner) => {
-                proto::wsts_message::Inner::DkgBegin(inner.into())
-            }
-            wsts::net::Message::DkgPublicShares(inner) => {
-                proto::wsts_message::Inner::SignerDkgPublicShares(inner.into())
-            }
-            wsts::net::Message::DkgPrivateBegin(inner) => {
-                proto::wsts_message::Inner::DkgPrivateBegin(inner.into())
-            }
-            wsts::net::Message::DkgPrivateShares(inner) => {
-                proto::wsts_message::Inner::DkgPrivateShares(inner.into())
-            }
-            wsts::net::Message::DkgEndBegin(inner) => {
-                proto::wsts_message::Inner::DkgEndBegin(inner.into())
-            }
-            wsts::net::Message::DkgEnd(inner) => proto::wsts_message::Inner::DkgEnd(inner.into()),
-            wsts::net::Message::NonceRequest(inner) => {
-                proto::wsts_message::Inner::NonceRequest(inner.into())
-            }
-            wsts::net::Message::NonceResponse(inner) => {
-                proto::wsts_message::Inner::NonceResponse(inner.into())
-            }
-            wsts::net::Message::SignatureShareRequest(inner) => {
-                proto::wsts_message::Inner::SignatureShareRequest(inner.into())
-            }
-            wsts::net::Message::SignatureShareResponse(inner) => {
-                proto::wsts_message::Inner::SignatureShareResponse(inner.into())
-            }
-        };
-
-        proto::WstsMessage {
-            id: Some(match value.id {
-                WstsMessageId::Sweep(txid) => wsts_message::Id::Sweep(proto::BitcoinTxid {
-                    txid: Some(proto::Uint256::from(BitcoinTxId::from(txid).into_bytes())),
-                }),
-                WstsMessageId::DkgVerification(pubkey) => {
-                    wsts_message::Id::DkgVerification(pubkey.into())
-                }
-                WstsMessageId::Dkg(id) => wsts_message::Id::Dkg(id.into()),
-            }),
-            inner: Some(inner),
-        }
-    }
-}
-
-impl TryFrom<proto::WstsMessage> for WstsMessage {
-    type Error = Error;
-
-    fn try_from(value: proto::WstsMessage) -> Result<Self, Self::Error> {
-        let inner = match value.inner.required()? {
-            proto::wsts_message::Inner::DkgBegin(inner) => {
-                wsts::net::Message::DkgBegin(inner.into())
-            }
-            proto::wsts_message::Inner::SignerDkgPublicShares(inner) => {
-                wsts::net::Message::DkgPublicShares(inner.try_into()?)
-            }
-            proto::wsts_message::Inner::DkgPrivateBegin(inner) => {
-                wsts::net::Message::DkgPrivateBegin(inner.into())
-            }
-            proto::wsts_message::Inner::DkgPrivateShares(inner) => {
-                wsts::net::Message::DkgPrivateShares(inner.try_into()?)
-            }
-            proto::wsts_message::Inner::DkgEndBegin(inner) => {
-                wsts::net::Message::DkgEndBegin(inner.into())
-            }
-            proto::wsts_message::Inner::DkgEnd(inner) => {
-                wsts::net::Message::DkgEnd(inner.try_into()?)
-            }
-            proto::wsts_message::Inner::NonceRequest(inner) => {
-                wsts::net::Message::NonceRequest(inner.try_into()?)
-            }
-            proto::wsts_message::Inner::NonceResponse(inner) => {
-                wsts::net::Message::NonceResponse(inner.try_into()?)
-            }
-            proto::wsts_message::Inner::SignatureShareRequest(inner) => {
-                wsts::net::Message::SignatureShareRequest(inner.try_into()?)
-            }
-            proto::wsts_message::Inner::SignatureShareResponse(inner) => {
-                wsts::net::Message::SignatureShareResponse(inner.try_into()?)
-            }
-        };
-
-        Ok(WstsMessage {
-            id: match value.id.required()? {
-                wsts_message::Id::Sweep(txid) => {
-                    WstsMessageId::Sweep(BitcoinTxId::try_from(txid)?.into())
-                }
-                wsts_message::Id::DkgVerification(pubkey) => {
-                    WstsMessageId::DkgVerification(PublicKey::try_from(pubkey)?)
-                }
-                wsts_message::Id::Dkg(id) => WstsMessageId::Dkg(id.into()),
-            },
-            inner,
-        })
-    }
-}
-
 impl From<StacksTransactionSignature> for proto::StacksTransactionSignature {
     fn from(value: StacksTransactionSignature) -> Self {
         proto::StacksTransactionSignature {
@@ -1430,9 +857,6 @@ impl From<Payload> for proto::Payload {
             Payload::StacksTransactionSignature(inner) => {
                 proto::signer_message::Payload::StacksTransactionSignature(inner.into())
             }
-            Payload::WstsMessage(inner) => {
-                proto::signer_message::Payload::WstsMessage(inner.into())
-            }
             Payload::BitcoinPreSignRequest(inner) => {
                 proto::signer_message::Payload::BitcoinPreSignRequest(inner.into())
             }
@@ -1467,9 +891,6 @@ impl TryFrom<proto::Payload> for Payload {
             }
             proto::signer_message::Payload::StacksTransactionSignature(inner) => {
                 Payload::StacksTransactionSignature(inner.try_into()?)
-            }
-            proto::signer_message::Payload::WstsMessage(inner) => {
-                Payload::WstsMessage(inner.try_into()?)
             }
             proto::signer_message::Payload::BitcoinPreSignRequest(inner) => {
                 Payload::BitcoinPreSignRequest(inner.try_into()?)
@@ -1513,263 +934,6 @@ impl TryFrom<proto::Signed> for Signed<SignerMessage> {
     }
 }
 
-impl From<Point> for proto::Point {
-    fn from(value: Point) -> Self {
-        let [parity, x_coordinate @ ..] = value.compress().data;
-        proto::Point {
-            x_coordinate: Some(proto::Uint256::from(x_coordinate)),
-            parity_is_odd: parity == 3, // SECP256K1_TAG_PUBKEY_ODD
-        }
-    }
-}
-
-impl TryFrom<proto::Point> for Point {
-    type Error = Error;
-    fn try_from(value: proto::Point) -> Result<Self, Self::Error> {
-        let x_coordinate: [u8; 32] = value.x_coordinate.required()?.into();
-        let field_element = p256k1::field::Element::from(x_coordinate);
-        // This gives you a point with even parity. We may need to negate the
-        // point so that it has the correct parity.
-        let point = Point::lift_x(&field_element).map_err(|_| Error::TypeConversion)?;
-
-        if value.parity_is_odd {
-            Ok(-point)
-        } else {
-            Ok(point)
-        }
-    }
-}
-
-impl From<Scalar> for proto::Scalar {
-    fn from(value: Scalar) -> Self {
-        proto::Scalar {
-            value: Some(value.to_bytes().into()),
-        }
-    }
-}
-
-impl TryFrom<proto::Scalar> for Scalar {
-    type Error = Error;
-    fn try_from(value: proto::Scalar) -> Result<Self, Self::Error> {
-        let scalar: [u8; 32] = value.value.required()?.into();
-        Ok(Scalar::from(scalar))
-    }
-}
-
-impl From<Polynomial<Scalar>> for proto::Polynomial {
-    fn from(value: Polynomial<Scalar>) -> Self {
-        proto::Polynomial {
-            data: value
-                .data()
-                .iter()
-                .map(|v| proto::Scalar::from(*v))
-                .collect(),
-        }
-    }
-}
-
-impl TryFrom<proto::Polynomial> for Polynomial<Scalar> {
-    type Error = Error;
-    fn try_from(value: proto::Polynomial) -> Result<Self, Self::Error> {
-        Ok(Polynomial::new(
-            value
-                .data
-                .into_iter()
-                .map(Scalar::try_from)
-                .collect::<Result<Vec<_>, Error>>()?,
-        ))
-    }
-}
-
-impl From<(u32, Scalar)> for proto::PrivateKeyShare {
-    fn from((key_id, value): (u32, Scalar)) -> Self {
-        proto::PrivateKeyShare {
-            key_id,
-            private_key: Some(value.into()),
-        }
-    }
-}
-
-impl TryFrom<proto::PrivateKeyShare> for (u32, Scalar) {
-    type Error = Error;
-    fn try_from(value: proto::PrivateKeyShare) -> Result<Self, Self::Error> {
-        Ok((value.key_id, value.private_key.required()?.try_into()?))
-    }
-}
-
-impl From<(u32, PartyState)> for proto::PartyState {
-    fn from((key_id, value): (u32, PartyState)) -> Self {
-        proto::PartyState {
-            key_id,
-            polynomial: value.polynomial.map(|v| v.into()),
-            private_keys: value.private_keys.into_iter().map(|v| v.into()).collect(),
-            nonce: None,
-        }
-    }
-}
-
-impl TryFrom<proto::PartyState> for (u32, PartyState) {
-    type Error = Error;
-    fn try_from(value: proto::PartyState) -> Result<Self, Self::Error> {
-        Ok((
-            value.key_id,
-            PartyState {
-                polynomial: value.polynomial.map(|v| v.try_into()).transpose()?,
-                private_keys: value
-                    .private_keys
-                    .into_iter()
-                    .map(|v| v.try_into())
-                    .collect::<Result<Vec<_>, Error>>()?,
-            },
-        ))
-    }
-}
-
-impl From<SignerState> for proto::SignerState {
-    fn from(value: SignerState) -> Self {
-        proto::SignerState {
-            id: value.id,
-            key_ids: value.key_ids,
-            num_keys: value.num_keys,
-            num_parties: value.num_parties,
-            threshold: value.threshold,
-            group_key: Some(value.group_key.into()),
-            parties: vec![(value.id, value.party_state).into()],
-        }
-    }
-}
-
-impl TryFrom<proto::SignerState> for SignerState {
-    type Error = Error;
-    fn try_from(value: proto::SignerState) -> Result<Self, Self::Error> {
-        // In previous versions of WSTS, the SignerState struct had a
-        // `parties` field of type Vec<(u32, PartyState)>. However, the
-        // v2::Party object, always populated the parties field with a
-        // vector of length 1. Since we only use the v2::Party object, this
-        // protobuf should only have a length of 1.
-        let [party_state] = value
-            .parties
-            .try_into()
-            .map_err(|_| Error::InvalidSignerState)?;
-
-        let (_, party_state) = party_state.try_into()?;
-
-        Ok(SignerState {
-            id: value.id,
-            key_ids: value.key_ids,
-            num_keys: value.num_keys,
-            num_parties: value.num_parties,
-            threshold: value.threshold,
-            group_key: value.group_key.required()?.try_into()?,
-            party_state,
-        })
-    }
-}
-
-impl From<wsts::schnorr::ID> for proto::ProofIdentifier {
-    fn from(value: wsts::schnorr::ID) -> Self {
-        proto::ProofIdentifier {
-            id: Some(value.id.into()),
-            schnorr_response: Some(value.kG.into()),
-            aggregate_commitment: Some(value.kca.into()),
-        }
-    }
-}
-
-impl TryFrom<proto::ProofIdentifier> for wsts::schnorr::ID {
-    type Error = Error;
-    fn try_from(value: proto::ProofIdentifier) -> Result<Self, Self::Error> {
-        Ok(wsts::schnorr::ID {
-            id: value.id.required()?.try_into()?,
-            kG: value.schnorr_response.required()?.try_into()?,
-            kca: value.aggregate_commitment.required()?.try_into()?,
-        })
-    }
-}
-
-impl From<PolyCommitment> for proto::PolyCommitment {
-    fn from(value: PolyCommitment) -> Self {
-        let (id, poly) = value.into_parts();
-        proto::PolyCommitment {
-            id: Some(id.into()),
-            poly: poly.into_iter().map(|v| v.into()).collect(),
-        }
-    }
-}
-
-impl TryFrom<proto::PolyCommitment> for PolyCommitment {
-    type Error = Error;
-    fn try_from(value: proto::PolyCommitment) -> Result<Self, Self::Error> {
-        let poly = value
-            .poly
-            .into_iter()
-            .map(|v| v.try_into())
-            .collect::<Result<Vec<_>, Error>>()?;
-        let id = value.id.required()?.try_into()?;
-        Ok(PolyCommitment::new(id, poly)?)
-    }
-}
-
-impl From<(u32, PolyCommitment)> for proto::PartyCommitment {
-    fn from((signer_id, value): (u32, PolyCommitment)) -> Self {
-        proto::PartyCommitment {
-            signer_id,
-            commitment: Some(value.into()),
-        }
-    }
-}
-
-impl TryFrom<proto::PartyCommitment> for (u32, PolyCommitment) {
-    type Error = Error;
-    fn try_from(value: proto::PartyCommitment) -> Result<Self, Self::Error> {
-        Ok((value.signer_id, value.commitment.required()?.try_into()?))
-    }
-}
-
-impl From<DkgPublicShares> for proto::SignerDkgPublicShares {
-    fn from(value: DkgPublicShares) -> Self {
-        proto::SignerDkgPublicShares {
-            dkg_id: value.dkg_id,
-            signer_id: value.signer_id,
-            commitments: value.comms.into_iter().map(|v| v.into()).collect(),
-        }
-    }
-}
-
-impl TryFrom<proto::SignerDkgPublicShares> for DkgPublicShares {
-    type Error = Error;
-    fn try_from(value: proto::SignerDkgPublicShares) -> Result<Self, Self::Error> {
-        Ok(DkgPublicShares {
-            dkg_id: value.dkg_id,
-            signer_id: value.signer_id,
-            comms: value
-                .commitments
-                .into_iter()
-                .map(|v| v.try_into())
-                .collect::<Result<Vec<_>, Error>>()?,
-        })
-    }
-}
-
-impl From<BTreeMap<u32, DkgPublicShares>> for proto::DkgPublicShares {
-    fn from(value: BTreeMap<u32, DkgPublicShares>) -> Self {
-        proto::DkgPublicShares {
-            shares: value.into_iter().map(|(k, v)| (k, v.into())).collect(),
-        }
-    }
-}
-
-impl TryFrom<proto::DkgPublicShares> for BTreeMap<u32, DkgPublicShares> {
-    type Error = Error;
-    fn try_from(value: proto::DkgPublicShares) -> Result<Self, Self::Error> {
-        value
-            .shares
-            .into_iter()
-            .map(|(v, k)| Ok((v, k.try_into()?)))
-            .collect::<Result<BTreeMap<u32, DkgPublicShares>, Error>>()
-    }
-}
-
 impl codec::ProtoSerializable for SignerMessage {
     type Message = proto::SignerMessage;
 
@@ -1779,7 +943,6 @@ impl codec::ProtoSerializable for SignerMessage {
             Payload::SignerWithdrawalDecision(_) => "SBTC_SIGNER_WITHDRAWAL_DECISION",
             Payload::StacksTransactionSignRequest(_) => "SBTC_STACKS_TRANSACTION_SIGN_REQUEST",
             Payload::StacksTransactionSignature(_) => "SBTC_STACKS_TRANSACTION_SIGNATURE",
-            Payload::WstsMessage(_) => "SBTC_WSTS_MESSAGE",
             Payload::BitcoinPreSignRequest(_) => "SBTC_BITCOIN_PRE_SIGN_REQUEST",
             Payload::BitcoinPreSignAck(_) => "SBTC_BITCOIN_PRE_SIGN_ACK",
             Payload::BitcoinSignatureRequest(_) => "SBTC_BITCOIN_SIGNATURE_REQUEST",
@@ -1797,26 +960,9 @@ impl codec::ProtoSerializable for Signed<SignerMessage> {
     }
 }
 
-impl codec::ProtoSerializable for SignerState {
-    type Message = proto::SignerState;
-
-    fn type_tag(&self) -> &'static str {
-        "SBTC_SIGNER_STATE"
-    }
-}
-
-impl codec::ProtoSerializable for BTreeMap<u32, DkgPublicShares> {
-    type Message = proto::DkgPublicShares;
-
-    fn type_tag(&self) -> &'static str {
-        "SBTC_DKG_PUBLIC_SHARES"
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::testing::dummy::Unit;
-    use std::collections::HashMap;
 
     use super::*;
 
@@ -1839,6 +985,38 @@ mod tests {
         /// The transaction nonce.
         #[prost(uint64, tag = "2")]
         nonce: u64,
+    }
+
+    /// The [`proto::SignerMessage`] payload that carried WSTS messages. The
+    /// contents of the WSTS message do not matter here, so we use bytes,
+    /// which have the same encoding as an embedded message.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyWstsSignerMessage {
+        /// The bitcoin chain tip of the sender.
+        #[prost(message, optional, tag = "1")]
+        bitcoin_chain_tip: Option<proto::BitcoinBlockHash>,
+        /// The WSTS message.
+        #[prost(bytes = "vec", tag = "8")]
+        wsts_message: Vec<u8>,
+    }
+
+    /// Signers that run an older version can still send WSTS messages. We
+    /// no longer have a payload for them, so they do not convert into a
+    /// [`SignerMessage`].
+    #[test]
+    fn legacy_wsts_message_is_an_error() {
+        let bitcoin_chain_tip = Faker.fake_with_rng::<BitcoinBlockHash, _>(&mut OsRng);
+        let legacy = LegacyWstsSignerMessage {
+            bitcoin_chain_tip: Some(bitcoin_chain_tip.into()),
+            wsts_message: vec![1; 32],
+        };
+
+        let message = proto::SignerMessage::decode(legacy.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(message.bitcoin_chain_tip, legacy.bitcoin_chain_tip);
+        assert_eq!(message.payload, None);
+
+        let error = SignerMessage::try_from(message).unwrap_err();
+        std::assert_matches!(error, Error::RequiredProtobufFieldMissing);
     }
 
     #[test]
@@ -1900,7 +1078,6 @@ mod tests {
     #[test_case(PhantomData::<(StxTransferV1, proto::StxTransfer)>; "StxTransfer")]
     #[test_case(PhantomData::<(Payload, proto::Payload)>; "Payload")]
     #[test_case(PhantomData::<(StacksTransactionSignRequest, proto::StacksTransactionSignRequest)>; "StacksTransactionSignRequest")]
-    #[test_case(PhantomData::<(WstsMessage, proto::WstsMessage)>; "WstsMessage")]
     #[test_case(PhantomData::<(SignerMessage, proto::SignerMessage)>; "SignerMessage")]
     #[test_case(PhantomData::<(Signed<SignerMessage>, proto::Signed)>; "Signed")]
     #[test_case(PhantomData::<(QualifiedRequestId, proto::QualifiedRequestId)>; "QualifiedRequestId")]
@@ -1945,33 +1122,6 @@ mod tests {
     #[test_case(PhantomData::<(RecoverableSignature, proto::RecoverableSignature)>; "RecoverableSignature")]
     #[test_case(PhantomData::<(secp256k1::ecdsa::Signature, proto::EcdsaSignature)>; "EcdsaSignature")]
     #[test_case(PhantomData::<(StacksAddress, proto::StacksAddress)>; "StacksAddress")]
-    #[test_case(PhantomData::<(Point, proto::Point)>; "Point")]
-    #[test_case(PhantomData::<(Scalar, proto::Scalar)>; "Scalar")]
-    #[test_case(PhantomData::<(Polynomial<Scalar>, proto::Polynomial)>; "Polynomial")]
-    #[test_case(PhantomData::<((u32, Scalar), proto::PrivateKeyShare)>; "PrivateKeyShare")]
-    #[test_case(PhantomData::<(DkgBegin, proto::DkgBegin)>; "DkgBegin")]
-    #[test_case(PhantomData::<(DkgPrivateBegin, proto::DkgPrivateBegin)>; "DkgPrivateBegin")]
-    #[test_case(PhantomData::<(DkgPrivateShares, proto::DkgPrivateShares)>; "DkgPrivateShares")]
-    #[test_case(PhantomData::<(DkgEndBegin, proto::DkgEndBegin)>; "DkgEndBegin")]
-    #[test_case(PhantomData::<(TupleProof, proto::TupleProof)>; "TupleProof")]
-    #[test_case(PhantomData::<(BadPrivateShare, proto::BadPrivateShare)>; "BadPrivateShare")]
-    #[test_case(PhantomData::<(HashMap<u32, BadPrivateShare>, proto::BadPrivateShares)>; "BadPrivateShares")]
-    #[test_case(PhantomData::<(DkgStatus, proto::DkgStatus)>; "DkgStatus")]
-    #[test_case(PhantomData::<(DkgEnd, proto::DkgEnd)>; "DkgEnd")]
-    #[test_case(PhantomData::<(SignatureType, proto::SignatureType)>; "SignatureType")]
-    #[test_case(PhantomData::<(NonceRequest, proto::NonceRequest)>; "NonceRequest")]
-    #[test_case(PhantomData::<(PublicNonce, proto::PublicNonce)>; "PublicNonce")]
-    #[test_case(PhantomData::<(NonceResponse, proto::NonceResponse)>; "NonceResponse")]
-    #[test_case(PhantomData::<(SignatureShareRequest, proto::SignatureShareRequest)>; "SignatureShareRequest")]
-    #[test_case(PhantomData::<(SignatureShare, proto::SignatureShare)>; "SignatureShare")]
-    #[test_case(PhantomData::<(SignatureShareResponse, proto::SignatureShareResponse)>; "SignatureShareResponse")]
-    #[test_case(PhantomData::<(wsts::schnorr::ID, proto::ProofIdentifier)>; "ProofIdentifier")]
-    #[test_case(PhantomData::<(PolyCommitment, proto::PolyCommitment)>; "PolyCommitment")]
-    #[test_case(PhantomData::<((u32, PolyCommitment), proto::PartyCommitment)>; "PartyCommitment")]
-    #[test_case(PhantomData::<(DkgPublicShares, proto::SignerDkgPublicShares)>; "SignerDkgPublicShares")]
-    #[test_case(PhantomData::<(BTreeMap<u32, DkgPublicShares>, proto::DkgPublicShares)>; "DkgPublicShares")]
-    #[test_case(PhantomData::<((u32, PartyState), proto::PartyState)>; "PartyState")]
-    #[test_case(PhantomData::<(SignerState, proto::SignerState)>; "SignerState")]
     fn convert_protobuf_type2<T, U, E>(_: PhantomData<(T, U)>)
     where
         T: Dummy<Unit> + TryFrom<U, Error = E> + Clone + PartialEq + std::fmt::Debug,
@@ -1986,20 +1136,5 @@ mod tests {
             let original_from_proto = T::try_from(proto_original).unwrap();
             assert_eq!(original, original_from_proto);
         }
-    }
-
-    #[test]
-    fn convert_protobuf_point() {
-        let number = [
-            143, 155, 8, 85, 229, 228, 1, 179, 39, 101, 245, 99, 113, 81, 250, 4, 15, 22, 126, 74,
-            137, 110, 198, 25, 250, 142, 202, 51, 0, 241, 238, 168,
-        ];
-        let scalar = p256k1::scalar::Scalar::from(number);
-
-        let original = Point::from(scalar);
-        let proto_original = proto::Point::from(original);
-        let original_from_proto = Point::try_from(proto_original).unwrap();
-
-        assert_eq!(original, original_from_proto);
     }
 }
