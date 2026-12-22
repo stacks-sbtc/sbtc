@@ -1,6 +1,10 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use emily_handler::database::accessors;
+use emily_handler::database::entries::chainstate::{
+    ApiStatus, ChainstateEntry, ChainstateEntryKey,
+};
 use test_case::test_case;
 
 use testing_emily_client::apis;
@@ -17,6 +21,7 @@ use crate::common::batch_set_chainstates;
 use crate::common::clean_test_setup;
 use crate::common::handler_withdrawal_status;
 use crate::common::new_test_chainstate;
+use crate::common::new_test_context;
 use crate::common::new_test_setup;
 
 const RECIPIENT: &str = "TEST_RECIPIENT";
@@ -1217,6 +1222,126 @@ async fn emily_handles_withdrawal_requests_on_forks() {
     assert_eq!(
         withdrawal.stacks_block_hash,
         old_chaintip.stacks_block_hash.clone()
+    );
+
+    clean_test_setup(tables).await;
+}
+
+/// Creates a withdrawal request in the given block.
+async fn create_withdrawal_at(configuration: &Configuration, chainstate: &Chainstate, txid: &str) {
+    let request = CreateWithdrawalRequestBody {
+        amount: 10000,
+        parameters: Box::new(WithdrawalParameters { max_fee: 100 }),
+        recipient: RECIPIENT.into(),
+        sender: SENDER.into(),
+        request_id: 1,
+        stacks_block_hash: chainstate.stacks_block_hash.clone(),
+        stacks_block_height: chainstate.stacks_block_height,
+        txid: txid.to_string(),
+    };
+    apis::withdrawal_api::create_withdrawal(configuration, request)
+        .await
+        .expect("Received an error after making a valid create withdrawal request api call.");
+}
+
+#[tokio::test]
+async fn reorg_succeeds_with_the_same_withdrawal_request_id_on_two_forks() {
+    let (configuration, tables) = new_test_setup().await;
+
+    let fork_0: Vec<Chainstate> = (1000..=1014)
+        .map(|height| new_test_chainstate(height, height, 0))
+        .collect();
+    batch_set_chainstates(&configuration, fork_0.clone()).await;
+    create_withdrawal_at(&configuration, fork_0.last().unwrap(), "fork-0").await;
+
+    let fork_1: Vec<Chainstate> = (1010..=1012)
+        .map(|height| new_test_chainstate(height, height, 1))
+        .collect();
+    batch_set_chainstates(&configuration, fork_1.clone()).await;
+    create_withdrawal_at(&configuration, fork_1.last().unwrap(), "fork-1").await;
+
+    // The stale chainstate above the fork makes both requests look canonical.
+    let fork_2: Vec<Chainstate> = (1011..=1012)
+        .map(|height| new_test_chainstate(height, height, 2))
+        .collect();
+    batch_set_chainstates(&configuration, fork_2.clone()).await;
+
+    let chaintip = get_chain_tip(&configuration)
+        .await
+        .expect("Failed to get chain tip");
+    assert_eq!(&chaintip, fork_2.last().unwrap());
+
+    let pending = apis::withdrawal_api::get_withdrawals(
+        &configuration,
+        WithdrawalStatus::Pending,
+        None,
+        None,
+    )
+    .await
+    .expect("Received an error after making a valid get withdrawals api call.");
+    let withdrawal = pending
+        .withdrawals
+        .iter()
+        .find(|withdrawal| withdrawal.txid == "fork-1")
+        .expect("The fork 1 withdrawal must still exist");
+    assert_eq!(withdrawal.last_update_height, fork_2[0].stacks_block_height);
+    assert_eq!(
+        withdrawal.last_update_block_hash,
+        fork_2[0].stacks_block_hash
+    );
+
+    clean_test_setup(tables).await;
+}
+
+#[test_case(1003; "same_tip")]
+#[test_case(1004; "next_block")]
+#[tokio::test]
+async fn unfinished_reorg_is_resumed_by_the_next_chainstate(next_height: u64) {
+    let (configuration, tables) = new_test_setup().await;
+    let context = new_test_context(&tables);
+
+    let fork_0: Vec<Chainstate> = (1000..=1005)
+        .map(|height| new_test_chainstate(height, height, 0))
+        .collect();
+    batch_set_chainstates(&configuration, fork_0.clone()).await;
+    create_withdrawal_at(&configuration, fork_0.last().unwrap(), "fork-0").await;
+
+    // Leave the API where a failed reorg to the fork 1 block at 1003 stops.
+    let reorg_tip = new_test_chainstate(1003, 1003, 1);
+    let mut api_state = accessors::get_api_state(&context).await.unwrap();
+    api_state.api_status = ApiStatus::Reorg(ChainstateEntry {
+        key: ChainstateEntryKey {
+            hash: reorg_tip.stacks_block_hash.clone(),
+            height: reorg_tip.stacks_block_height,
+        },
+        bitcoin_height: reorg_tip.bitcoin_block_height.flatten(),
+    });
+    accessors::set_api_state(&context, &api_state)
+        .await
+        .unwrap();
+
+    let next = new_test_chainstate(next_height, next_height, 1);
+    set_chainstate(&configuration, next.clone())
+        .await
+        .expect("Received an error after making a valid set chainstate api call.");
+
+    let chaintip = get_chain_tip(&configuration)
+        .await
+        .expect("Failed to get chain tip");
+    assert_eq!(chaintip, next);
+
+    let at_reorg_height = apis::chainstate_api::get_chainstate_at_height(&configuration, 1003)
+        .await
+        .expect("Received an error after making a valid get chainstate at height api call.");
+    assert_eq!(at_reorg_height, reorg_tip);
+
+    let withdrawal = apis::withdrawal_api::get_withdrawal(&configuration, 1)
+        .await
+        .expect("Received an error after making a valid get withdrawal api call.");
+    assert_eq!(withdrawal.last_update_height, reorg_tip.stacks_block_height);
+    assert_eq!(
+        withdrawal.last_update_block_hash,
+        reorg_tip.stacks_block_hash
     );
 
     clean_test_setup(tables).await;

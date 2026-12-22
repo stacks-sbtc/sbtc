@@ -9,7 +9,10 @@ use crate::{
         error::{Error, Inconsistency},
     },
     context::EmilyContext,
-    database::{accessors, entries::chainstate::ChainstateEntry},
+    database::{
+        accessors,
+        entries::chainstate::{ApiStatus, ChainstateEntry},
+    },
 };
 use tracing::{debug, info, instrument, warn};
 use warp::http::StatusCode;
@@ -172,6 +175,17 @@ pub async fn add_chainstate_entry_or_reorg(
     context: &EmilyContext,
     chainstate: &Chainstate,
 ) -> Result<(), Error> {
+    // Finish a reorg that an earlier attempt left in progress.
+    if let ApiStatus::Reorg(reorg_tip) = accessors::get_api_state(context).await?.api_status {
+        let execute_reorg_request = ExecuteReorgRequest {
+            canonical_tip: reorg_tip.into(),
+            conflicting_chainstates: Vec::new(),
+        };
+        execute_reorg_handler(context, execute_reorg_request)
+            .await
+            .inspect_err(|error| warn!(%error, "Failed resuming reorg"))?;
+    }
+
     // We don't want to reorg when given an old chainstate, because it is
     // unlikely that an actual reorg has taken place. It's much more likely
     // that something else is going on instead, such as Emily being connected
