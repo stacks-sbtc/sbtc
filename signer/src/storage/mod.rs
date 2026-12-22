@@ -25,7 +25,6 @@ use crate::bitcoin::validation::DepositRequestReport;
 use crate::bitcoin::validation::WithdrawalRequestReport;
 use crate::error::Error;
 use crate::keys::PublicKey;
-use crate::keys::PublicKeyXOnly;
 use crate::stacks::api::TenureBlockHeaders;
 use crate::storage::model::BitcoinBlockHeight;
 use crate::storage::model::CompletedDepositEvent;
@@ -333,36 +332,6 @@ pub trait DbRead {
         block_id: &StacksBlockHash,
     ) -> impl Future<Output = Result<bool, Error>> + Send;
 
-    /// Return the applicable DKG shares for the
-    /// given aggregate key
-    fn get_encrypted_dkg_shares<X>(
-        &self,
-        aggregate_key: X,
-    ) -> impl Future<Output = Result<Option<model::EncryptedDkgShares>, Error>> + Send
-    where
-        X: Into<PublicKeyXOnly> + Send;
-
-    /// Return the most recent DKG shares, and return None if the table is
-    /// empty.
-    fn get_latest_encrypted_dkg_shares(
-        &self,
-    ) -> impl Future<Output = Result<Option<model::EncryptedDkgShares>, Error>> + Send;
-
-    /// Return the most recent DKG shares that have passed verification,
-    /// and return None if no such shares exist.
-    fn get_latest_verified_dkg_shares(
-        &self,
-    ) -> impl Future<Output = Result<Option<model::EncryptedDkgShares>, Error>> + Send;
-
-    /// Return the most recent DKG shares with a non failed status, or None if
-    /// no such shares exist.
-    fn get_latest_non_failed_dkg_shares(
-        &self,
-    ) -> impl Future<Output = Result<Option<model::EncryptedDkgShares>, Error>> + Send;
-
-    /// Returns the number of non-failed DKG shares entries in the database.
-    fn get_encrypted_dkg_shares_count(&self) -> impl Future<Output = Result<u32, Error>> + Send;
-
     /// Return the latest rotate-keys transaction confirmed by the given `chain-tip`.
     #[cfg(any(test, feature = "testing"))]
     fn get_last_key_rotation(
@@ -601,12 +570,6 @@ pub trait DbWrite {
         headers: &TenureBlockHeaders,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 
-    /// Write encrypted DKG shares
-    fn write_encrypted_dkg_shares(
-        &self,
-        shares: &model::EncryptedDkgShares,
-    ) -> impl Future<Output = Result<(), Error>> + Send;
-
     /// Write rotate-keys transaction
     fn write_rotate_keys_transaction(
         &self,
@@ -660,28 +623,6 @@ pub trait DbWrite {
         &self,
         withdrawals_outputs: &[model::BitcoinWithdrawalOutput],
     ) -> impl Future<Output = Result<(), Error>> + Send;
-
-    /// Marks the stored DKG shares for the provided aggregate key as revoked
-    /// and thus should no longer be used.
-    ///
-    /// This can be due to a failed DKG process, the key having been
-    /// compromised, or any other reason that would require the shares for the
-    /// provided aggregate key to not be used in the signing of transactions.
-    fn revoke_dkg_shares<X>(
-        &self,
-        aggregate_key: X,
-    ) -> impl Future<Output = Result<bool, Error>> + Send
-    where
-        X: Into<PublicKeyXOnly> + Send;
-
-    /// Marks the stored DKG shares as verified, meaning that the shares have
-    /// been used to sign a transaction input spending a UTXO locked by itself.
-    fn verify_dkg_shares<X>(
-        &self,
-        aggregate_key: X,
-    ) -> impl Future<Output = Result<bool, Error>> + Send
-    where
-        X: Into<PublicKeyXOnly> + Send;
 
     /// Upserts a P2P peer, updating the last seen time and address if the peer
     /// already exists.

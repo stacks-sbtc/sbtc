@@ -60,12 +60,10 @@ use crate::bitcoin::utxo::Fees;
 use crate::bitcoin::utxo::SignerBtcState;
 use crate::bitcoin::utxo::SignerUtxo;
 use crate::bitcoin::validation::TxRequestIds;
-use crate::codec::Encode as _;
 use crate::ecdsa::Signed;
 use crate::keys::PrivateKey;
 use crate::keys::PublicKey;
 use crate::keys::PublicKeyXOnly;
-use crate::keys::SignerScriptPubKey as _;
 use crate::message::BitcoinPreSignAck;
 use crate::message::BitcoinPreSignRequest;
 use crate::message::BitcoinSignatureRequest;
@@ -82,8 +80,6 @@ use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::BitcoinBlockHeight;
 use crate::storage::model::BitcoinTxId;
 use crate::storage::model::CompletedDepositEvent;
-use crate::storage::model::DkgSharesStatus;
-use crate::storage::model::EncryptedDkgShares;
 use crate::storage::model::KeyRotationEvent;
 use crate::storage::model::QualifiedRequestId;
 use crate::storage::model::ScriptPubKey;
@@ -339,50 +335,6 @@ where
     PrivateKey::new(rng).sign_ecdsa_recoverable(&msg)
 }
 
-/// Encrypted dummy DKG shares
-pub fn encrypted_dkg_shares<R: rand::RngCore + rand::CryptoRng>(
-    _config: &fake::Faker,
-    rng: &mut R,
-    signer_private_key: &[u8; 32],
-    group_key: PublicKey,
-    status: DkgSharesStatus,
-) -> model::EncryptedDkgShares {
-    let party_state = wsts::traits::PartyState {
-        polynomial: None,
-        private_keys: vec![],
-    };
-
-    let signer_state = wsts::traits::SignerState {
-        id: 0,
-        key_ids: vec![1],
-        num_keys: 1,
-        num_parties: 1,
-        threshold: 1,
-        group_key: group_key.into(),
-        party_state,
-    };
-
-    let encoded = signer_state.encode_to_vec();
-
-    let encrypted_private_shares =
-        wsts::util::encrypt(signer_private_key, &encoded, rng).expect("failed to encrypt");
-    let public_shares: BTreeMap<u32, wsts::net::DkgPublicShares> = BTreeMap::new();
-    let public_shares = public_shares.encode_to_vec();
-
-    model::EncryptedDkgShares {
-        aggregate_key: group_key,
-        encrypted_private_shares,
-        public_shares,
-        tweaked_aggregate_key: group_key.signers_tweaked_pubkey().unwrap(),
-        script_pubkey: group_key.signers_script_pubkey().into(),
-        signer_set_public_keys: vec![fake::Faker.fake_with_rng(rng)],
-        signature_share_threshold: 1,
-        dkg_shares_status: status,
-        started_at_bitcoin_block_hash: Faker.fake_with_rng(rng),
-        started_at_bitcoin_block_height: Faker.fake_with_rng::<u32, _>(rng).into(),
-    }
-}
-
 /// Coinbase transaction with random block height.
 ///
 /// Block heights below 17 are encoded differently which messes with the
@@ -551,28 +503,6 @@ impl fake::Dummy<SignerSetConfig> for KeyRotationEvent {
             aggregate_key: fake::Faker.fake_with_rng(rng),
             signer_set,
             signatures_required: config.signatures_required,
-        }
-    }
-}
-
-impl fake::Dummy<SignerSetConfig> for EncryptedDkgShares {
-    fn dummy_with_rng<R: Rng + ?Sized>(config: &SignerSetConfig, rng: &mut R) -> Self {
-        let signer_set_public_keys: Vec<PublicKey> =
-            std::iter::repeat_with(|| fake::Faker.fake_with_rng(rng))
-                .take(config.num_keys as usize)
-                .collect();
-        let aggregate_key = PublicKey::combine_keys(&signer_set_public_keys).unwrap();
-        EncryptedDkgShares {
-            aggregate_key: PublicKey::combine_keys(&signer_set_public_keys).unwrap(),
-            tweaked_aggregate_key: aggregate_key.signers_tweaked_pubkey().unwrap(),
-            script_pubkey: aggregate_key.signers_script_pubkey().into(),
-            encrypted_private_shares: Vec::new(),
-            public_shares: Vec::new(),
-            signer_set_public_keys,
-            signature_share_threshold: config.signatures_required,
-            dkg_shares_status: DkgSharesStatus::Verified,
-            started_at_bitcoin_block_hash: Faker.fake_with_rng(rng),
-            started_at_bitcoin_block_height: Faker.fake_with_rng::<u32, _>(rng).into(),
         }
     }
 }

@@ -13,7 +13,6 @@ use tokio::sync::Mutex;
 use crate::bitcoin::utxo::SignerUtxo;
 use crate::error::Error;
 use crate::keys::PublicKey;
-use crate::keys::PublicKeyXOnly;
 use crate::storage::Transactable;
 use crate::storage::model;
 use crate::storage::model::CompletedDepositEvent;
@@ -84,9 +83,6 @@ pub struct Store {
     /// Bitcoin anchor to stacks blocks
     pub bitcoin_anchor_to_stacks_blocks:
         HashMap<model::BitcoinBlockHash, Vec<model::StacksBlockHash>>,
-
-    /// Encrypted DKG shares
-    pub encrypted_dkg_shares: BTreeMap<PublicKeyXOnly, (OffsetDateTime, model::EncryptedDkgShares)>,
 
     /// Signer key sets, together with their insertion times.
     pub signer_key_sets: BTreeMap<model::KeySetId, (OffsetDateTime, model::SignerKeySet)>,

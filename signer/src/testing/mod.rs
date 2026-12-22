@@ -17,7 +17,6 @@ pub mod storage;
 pub mod transaction_coordinator;
 pub mod transaction_signer;
 pub mod wallet;
-pub mod wsts;
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;

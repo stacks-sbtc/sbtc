@@ -26,7 +26,6 @@ pub mod testing;
 pub mod transaction_coordinator;
 pub mod transaction_signer;
 pub mod util;
-pub mod wsts_state_machine;
 
 /// Package version
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
