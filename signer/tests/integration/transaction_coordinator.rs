@@ -325,6 +325,94 @@ impl<S> SignerContextProvider<S> for IntegrationTestContext<S> {
     }
 }
 
+/// Start the event loops of a signer, and wait until they are running.
+///
+/// This starts the transaction coordinator, transaction signer, request
+/// decider, and block observer. The `timeout` bounds how long the
+/// coordinator waits for the other signers in each signing round and
+/// pre-sign request.
+///
+/// # Notes
+///
+/// All signers must be connected to the network before this is called for
+/// any of them, since messages are not replayed to signers that connect
+/// later.
+pub async fn start_event_loops<C>(
+    ctx: &C,
+    keypair: &Keypair,
+    network: &SignerNetwork,
+    poller: &BitcoinChainTipPoller,
+    timeout: Duration,
+) where
+    C: Context + 'static,
+{
+    let signer_private_key = PrivateKey::from(keypair.secret_key());
+    let start_count = Arc::new(AtomicU8::new(0));
+
+    let ev = TxCoordinatorEventLoop {
+        network: network.spawn(),
+        context: ctx.clone(),
+        context_window: 10000,
+        private_key: signer_private_key,
+        signing_round_max_duration: timeout,
+        bitcoin_presign_request_max_duration: timeout,
+        dkg_max_duration: Duration::from_secs(10),
+        is_epoch3: true,
+    };
+    let counter = start_count.clone();
+    tokio::spawn(async move {
+        counter.fetch_add(1, Ordering::Relaxed);
+        ev.run().await
+    });
+
+    let ev = TxSignerEventLoop {
+        network: network.spawn(),
+        context: ctx.clone(),
+        context_window: 10000,
+        wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
+        signer_private_key,
+        last_presign_block: None,
+        dkg_begin_pause: None,
+        dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
+        stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
+        bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
+    };
+    let counter = start_count.clone();
+    tokio::spawn(async move {
+        counter.fetch_add(1, Ordering::Relaxed);
+        ev.run().await
+    });
+
+    let ev = RequestDeciderEventLoop {
+        network: network.spawn(),
+        context: ctx.clone(),
+        context_window: 10000,
+        deposit_decisions_retry_window: 1,
+        withdrawal_decisions_retry_window: 1,
+        blocklist_checker: Some(()),
+        signer_private_key,
+    };
+    let counter = start_count.clone();
+    tokio::spawn(async move {
+        counter.fetch_add(1, Ordering::Relaxed);
+        ev.run().await
+    });
+
+    let block_observer = BlockObserver {
+        context: ctx.clone(),
+        bitcoin_block_source: poller.clone(),
+    };
+    let counter = start_count.clone();
+    tokio::spawn(async move {
+        counter.fetch_add(1, Ordering::Relaxed);
+        block_observer.run().await
+    });
+
+    while start_count.load(Ordering::SeqCst) < 4 {
+        Sleep::for_millis(10).await;
+    }
+}
+
 /// Wait for all signers to finish their coordinator duties and do this
 /// concurrently so that we don't miss anything (not sure if we need to do
 /// it concurrently).
@@ -821,75 +909,13 @@ async fn deploy_smart_contracts_coordinator() {
     // Step 3 - Start the TxCoordinatorEventLoop, TxSignerEventLoop and
     //          BlockObserver processes for each signer.
     // -------------------------------------------------------------------------
-    // - We only proceed with the test after all processes have started, and
-    //   we use a counter to notify us when that happens.
+    // - We only proceed with the test after all processes have started.
     // =========================================================================
-    let start_count = Arc::new(AtomicU8::new(0));
-    let bitcoin_chain_tip_poller = bitcoin.start_chain_tip_poller().await;
+    let poller = bitcoin.start_chain_tip_poller().await;
+    let timeout = Duration::from_secs(10);
 
     for (ctx, _, kp, network) in signers.iter() {
-        let ev = TxCoordinatorEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            private_key: kp.secret_key().into(),
-            signing_round_max_duration: Duration::from_secs(10),
-            bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
-            is_epoch3: true,
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = TxSignerEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            signer_private_key: kp.secret_key().into(),
-            last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = RequestDeciderEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            deposit_decisions_retry_window: 1,
-            withdrawal_decisions_retry_window: 1,
-            blocklist_checker: Some(()),
-            signer_private_key: kp.secret_key().into(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let block_observer = BlockObserver {
-            context: ctx.clone(),
-            bitcoin_block_source: bitcoin_chain_tip_poller.clone(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            block_observer.run().await
-        });
-    }
-
-    while start_count.load(Ordering::SeqCst) < 12 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        start_event_loops(ctx, kp, network, &poller, timeout).await;
     }
 
     // =========================================================================
@@ -1730,73 +1756,12 @@ async fn pseudo_random_dkg() {
     // - We only proceed with the test after all processes have started,
     //   and we use a counter to notify us when that happens.
     // =========================================================================
-    let start_count = Arc::new(AtomicU8::new(0));
-    let bitcoin_chain_tip_poller = bitcoin.start_chain_tip_poller().await;
+    let poller = bitcoin.start_chain_tip_poller().await;
+    let timeout = Duration::from_secs(10);
 
     for (ctx, _, kp, network) in signers.iter() {
         ctx.state().set_sbtc_contracts_deployed();
-        let ev = TxCoordinatorEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            private_key: kp.secret_key().into(),
-            signing_round_max_duration: Duration::from_secs(10),
-            bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
-            is_epoch3: true,
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = TxSignerEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            signer_private_key: kp.secret_key().into(),
-            dkg_begin_pause: None,
-            last_presign_block: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = RequestDeciderEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            deposit_decisions_retry_window: 1,
-            withdrawal_decisions_retry_window: 1,
-            blocklist_checker: Some(()),
-            signer_private_key: kp.secret_key().into(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let block_observer = BlockObserver {
-            context: ctx.clone(),
-            bitcoin_block_source: bitcoin_chain_tip_poller.clone(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            block_observer.run().await
-        });
-    }
-
-    while start_count.load(Ordering::SeqCst) < 12 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        start_event_loops(ctx, kp, network, &poller, timeout).await;
     }
 
     // =========================================================================
@@ -2155,76 +2120,14 @@ async fn sign_bitcoin_transaction() {
     // Step 3 - Start the TxCoordinatorEventLoop, TxSignerEventLoop and
     //          BlockObserver processes for each signer.
     // -------------------------------------------------------------------------
-    // - We only proceed with the test after all processes have started, and
-    //   we use a counter to notify us when that happens.
+    // - We only proceed with the test after all processes have started.
     // =========================================================================
-    let start_count = Arc::new(AtomicU8::new(0));
-    let bitcoin_chain_tip_poller = bitcoin.start_chain_tip_poller().await;
+    let poller = bitcoin.start_chain_tip_poller().await;
+    let timeout = Duration::from_secs(10);
 
     for (ctx, _, kp, network) in signers.iter() {
         ctx.state().set_sbtc_contracts_deployed();
-        let ev = TxCoordinatorEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            private_key: kp.secret_key().into(),
-            signing_round_max_duration: Duration::from_secs(10),
-            bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
-            is_epoch3: true,
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = TxSignerEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            signer_private_key: kp.secret_key().into(),
-            last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = RequestDeciderEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            deposit_decisions_retry_window: 1,
-            withdrawal_decisions_retry_window: 1,
-            blocklist_checker: Some(()),
-            signer_private_key: kp.secret_key().into(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let block_observer = BlockObserver {
-            context: ctx.clone(),
-            bitcoin_block_source: bitcoin_chain_tip_poller.clone(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            block_observer.run().await
-        });
-    }
-
-    while start_count.load(Ordering::SeqCst) < 12 {
-        Sleep::for_millis(10).await;
+        start_event_loops(ctx, kp, network, &poller, timeout).await;
     }
 
     // =========================================================================
@@ -2490,76 +2393,14 @@ async fn sign_bitcoin_transaction_multiple_locking_keys() {
     // Step 3 - Start the TxCoordinatorEventLoop, TxSignerEventLoop and
     //          BlockObserver processes for each signer.
     // -------------------------------------------------------------------------
-    // - We only proceed with the test after all processes have started, and
-    //   we use a counter to notify us when that happens.
+    // - We only proceed with the test after all processes have started.
     // =========================================================================
-    let start_count = Arc::new(AtomicU8::new(0));
-    let bitcoin_chain_tip_poller = bitcoin.start_chain_tip_poller().await;
+    let poller = bitcoin.start_chain_tip_poller().await;
+    let timeout = Duration::from_secs(10);
 
     for (ctx, _, kp, network) in signers.iter() {
         ctx.state().set_sbtc_contracts_deployed();
-        let ev = TxCoordinatorEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            private_key: kp.secret_key().into(),
-            signing_round_max_duration: Duration::from_secs(10),
-            bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
-            is_epoch3: true,
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = TxSignerEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            signer_private_key: kp.secret_key().into(),
-            last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = RequestDeciderEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            deposit_decisions_retry_window: 1,
-            withdrawal_decisions_retry_window: 1,
-            blocklist_checker: Some(()),
-            signer_private_key: kp.secret_key().into(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let block_observer = BlockObserver {
-            context: ctx.clone(),
-            bitcoin_block_source: bitcoin_chain_tip_poller.clone(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            block_observer.run().await
-        });
-    }
-
-    while start_count.load(Ordering::SeqCst) < 12 {
-        Sleep::for_millis(10).await;
+        start_event_loops(ctx, kp, network, &poller, timeout).await;
     }
 
     // =========================================================================
@@ -3006,76 +2847,14 @@ async fn wsts_ids_set_during_dkg_and_signing_rounds() {
     // Step 3 - Start the TxCoordinatorEventLoop, TxSignerEventLoop and
     //          BlockObserver processes for each signer.
     // -------------------------------------------------------------------------
-    // - We only proceed with the test after all processes have started, and
-    //   we use a counter to notify us when that happens.
+    // - We only proceed with the test after all processes have started.
     // =========================================================================
-    let start_count = Arc::new(AtomicU8::new(0));
-    let bitcoin_chain_tip_poller = bitcoin.start_chain_tip_poller().await;
+    let poller = bitcoin.start_chain_tip_poller().await;
+    let timeout = Duration::from_secs(10);
 
     for (ctx, _, kp, network) in signers.iter() {
         ctx.state().set_sbtc_contracts_deployed();
-        let ev = TxCoordinatorEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            private_key: kp.secret_key().into(),
-            signing_round_max_duration: Duration::from_secs(10),
-            bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
-            is_epoch3: true,
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = TxSignerEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            signer_private_key: kp.secret_key().into(),
-            last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = RequestDeciderEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            deposit_decisions_retry_window: 1,
-            withdrawal_decisions_retry_window: 1,
-            blocklist_checker: Some(()),
-            signer_private_key: kp.secret_key().into(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let block_observer = BlockObserver {
-            context: ctx.clone(),
-            bitcoin_block_source: bitcoin_chain_tip_poller.clone(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            block_observer.run().await
-        });
-    }
-
-    while start_count.load(Ordering::SeqCst) < 12 {
-        Sleep::for_millis(10).await;
+        start_event_loops(ctx, kp, network, &poller, timeout).await;
     }
 
     // =========================================================================
@@ -3369,76 +3148,14 @@ async fn skip_signer_activites_after_key_rotation() {
     // Step 3 - Start the TxCoordinatorEventLoop, TxSignerEventLoop and
     //          BlockObserver processes for each signer.
     // -------------------------------------------------------------------------
-    // - We only proceed with the test after all processes have started, and
-    //   we use a counter to notify us when that happens.
+    // - We only proceed with the test after all processes have started.
     // =========================================================================
-    let start_count = Arc::new(AtomicU8::new(0));
-    let bitcoin_chain_tip_poller = bitcoin.start_chain_tip_poller().await;
+    let poller = bitcoin.start_chain_tip_poller().await;
+    let timeout = Duration::from_secs(10);
 
     for (ctx, _, kp, network) in signers.iter() {
         ctx.state().set_sbtc_contracts_deployed();
-        let ev = TxCoordinatorEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            private_key: kp.secret_key().into(),
-            signing_round_max_duration: Duration::from_secs(10),
-            bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
-            is_epoch3: true,
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = TxSignerEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            signer_private_key: kp.secret_key().into(),
-            last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = RequestDeciderEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            deposit_decisions_retry_window: 1,
-            withdrawal_decisions_retry_window: 1,
-            blocklist_checker: Some(()),
-            signer_private_key: kp.secret_key().into(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let block_observer = BlockObserver {
-            context: ctx.clone(),
-            bitcoin_block_source: bitcoin_chain_tip_poller.clone(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            block_observer.run().await
-        });
-    }
-
-    while start_count.load(Ordering::SeqCst) < 12 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        start_event_loops(ctx, kp, network, &poller, timeout).await;
     }
 
     // =========================================================================
@@ -3918,76 +3635,14 @@ async fn skip_smart_contract_deployment_and_key_rotation_if_up_to_date() {
     // Step 3 - Start the TxCoordinatorEventLoop, TxSignerEventLoop and
     //          BlockObserver processes for each signer.
     // -------------------------------------------------------------------------
-    // - We only proceed with the test after all processes have started, and
-    //   we use a counter to notify us when that happens.
+    // - We only proceed with the test after all processes have started.
     // =========================================================================
-    let start_count = Arc::new(AtomicU8::new(0));
-    let bitcoin_chain_tip_poller = bitcoin.start_chain_tip_poller().await;
+    let poller = bitcoin.start_chain_tip_poller().await;
+    let timeout = Duration::from_secs(10);
 
     for (ctx, _, kp, network) in signers.iter() {
         ctx.state().set_sbtc_contracts_deployed();
-        let ev = TxCoordinatorEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            private_key: kp.secret_key().into(),
-            signing_round_max_duration: Duration::from_secs(10),
-            bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
-            is_epoch3: true,
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = TxSignerEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            signer_private_key: kp.secret_key().into(),
-            last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = RequestDeciderEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            deposit_decisions_retry_window: 1,
-            withdrawal_decisions_retry_window: 1,
-            blocklist_checker: Some(()),
-            signer_private_key: kp.secret_key().into(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let block_observer = BlockObserver {
-            context: ctx.clone(),
-            bitcoin_block_source: bitcoin_chain_tip_poller.clone(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            block_observer.run().await
-        });
-    }
-
-    while start_count.load(Ordering::SeqCst) < 12 {
-        Sleep::for_millis(10).await;
+        start_event_loops(ctx, kp, network, &poller, timeout).await;
     }
 
     // =========================================================================
@@ -4731,76 +4386,14 @@ async fn test_conservative_initial_sbtc_limits() {
     // Start the TxCoordinatorEventLoop, TxSignerEventLoop and BlockObserver
     // processes for each signer.
     // -------------------------------------------------------------------------
-    // - We only proceed with the test after all processes have started, and
-    //   we use a counter to notify us when that happens.
+    // - We only proceed with the test after all processes have started.
     // =========================================================================
-    let start_count = Arc::new(AtomicU8::new(0));
-    let bitcoin_chain_tip_poller = bitcoin.start_chain_tip_poller().await;
+    let poller = bitcoin.start_chain_tip_poller().await;
+    let timeout = Duration::from_secs(2);
 
     for (ctx, _, kp, network) in signers.iter() {
         ctx.state().set_sbtc_contracts_deployed();
-        let ev = TxCoordinatorEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            private_key: kp.secret_key().into(),
-            signing_round_max_duration: Duration::from_secs(2),
-            bitcoin_presign_request_max_duration: Duration::from_secs(2),
-            dkg_max_duration: Duration::from_secs(10),
-            is_epoch3: true,
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = TxSignerEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            signer_private_key: kp.secret_key().into(),
-            last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = RequestDeciderEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            blocklist_checker: Some(()),
-            signer_private_key: kp.secret_key().into(),
-            deposit_decisions_retry_window: 1,
-            withdrawal_decisions_retry_window: 1,
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let block_observer = BlockObserver {
-            context: ctx.clone(),
-            bitcoin_block_source: bitcoin_chain_tip_poller.clone(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            block_observer.run().await
-        });
-    }
-
-    while start_count.load(Ordering::SeqCst) < 12 {
-        Sleep::for_millis(10).await;
+        start_event_loops(ctx, kp, network, &poller, timeout).await;
     }
 
     // =========================================================================
@@ -4952,76 +4545,14 @@ async fn sign_bitcoin_transaction_withdrawals() {
     // Step 3 - Start the TxCoordinatorEventLoop, TxSignerEventLoop and
     //          BlockObserver processes for each signer.
     // -------------------------------------------------------------------------
-    // - We only proceed with the test after all processes have started, and
-    //   we use a counter to notify us when that happens.
+    // - We only proceed with the test after all processes have started.
     // =========================================================================
-    let start_count = Arc::new(AtomicU8::new(0));
-    let bitcoin_chain_tip_poller = bitcoin.start_chain_tip_poller().await;
+    let poller = bitcoin.start_chain_tip_poller().await;
+    let timeout = Duration::from_secs(10);
 
     for (ctx, _, kp, network) in signers.iter() {
         ctx.state().set_sbtc_contracts_deployed();
-        let ev = TxCoordinatorEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            private_key: kp.secret_key().into(),
-            signing_round_max_duration: Duration::from_secs(10),
-            bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
-            is_epoch3: true,
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = TxSignerEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            signer_private_key: kp.secret_key().into(),
-            last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = RequestDeciderEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            deposit_decisions_retry_window: 1,
-            withdrawal_decisions_retry_window: 1,
-            blocklist_checker: Some(()),
-            signer_private_key: kp.secret_key().into(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let block_observer = BlockObserver {
-            context: ctx.clone(),
-            bitcoin_block_source: bitcoin_chain_tip_poller.clone(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            block_observer.run().await
-        });
-    }
-
-    while start_count.load(Ordering::SeqCst) < 12 {
-        Sleep::for_millis(10).await;
+        start_event_loops(ctx, kp, network, &poller, timeout).await;
     }
 
     // =========================================================================
@@ -6577,75 +6108,13 @@ async fn reuse_nonce_attack() {
     // Start the TxCoordinatorEventLoop, TxSignerEventLoop and BlockObserver
     // processes for each signer.
     // -------------------------------------------------------------------------
-    // - We only proceed with the test after all processes have started, and
-    //   we use a counter to notify us when that happens.
+    // - We only proceed with the test after all processes have started.
     // =========================================================================
-    let start_count = Arc::new(AtomicU8::new(0));
-    let bitcoin_chain_tip_poller = BitcoinChainTipPoller::start_for_regtest().await;
+    let poller = BitcoinChainTipPoller::start_for_regtest().await;
+    let timeout = Duration::from_secs(10);
 
     for (ctx, _, kp, network) in signers.iter() {
-        let ev = TxCoordinatorEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            private_key: kp.secret_key().into(),
-            signing_round_max_duration: Duration::from_secs(10),
-            bitcoin_presign_request_max_duration: Duration::from_secs(10),
-            dkg_max_duration: Duration::from_secs(10),
-            is_epoch3: true,
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = TxSignerEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 10000,
-            wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-            signer_private_key: kp.secret_key().into(),
-            last_presign_block: None,
-            dkg_begin_pause: None,
-            dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
-            stacks_sign_request: LruCache::new(STACKS_SIGN_REQUEST_LRU_SIZE),
-            bitcoin_sign_request: LruCache::new(BITCOIN_SIGN_REQUEST_LRU_SIZE),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let ev = RequestDeciderEventLoop {
-            network: network.spawn(),
-            context: ctx.clone(),
-            context_window: 1000,
-            deposit_decisions_retry_window: 1,
-            withdrawal_decisions_retry_window: 1,
-            blocklist_checker: Some(()),
-            signer_private_key: kp.secret_key().into(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            ev.run().await
-        });
-
-        let block_observer = BlockObserver {
-            context: ctx.clone(),
-            bitcoin_block_source: bitcoin_chain_tip_poller.clone(),
-        };
-        let counter = start_count.clone();
-        tokio::spawn(async move {
-            counter.fetch_add(1, Ordering::Relaxed);
-            block_observer.run().await
-        });
-    }
-
-    while start_count.load(Ordering::SeqCst) < 12 {
-        Sleep::for_millis(10).await;
+        start_event_loops(ctx, kp, network, &poller, timeout).await;
     }
 
     // =========================================================================
