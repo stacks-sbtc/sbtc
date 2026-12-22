@@ -240,6 +240,7 @@ where
         outpoint: dep.outpoint,
         max_fee: dep.max_fee,
         signer_bitmap: BitArray::ZERO,
+        input_signers: InputSigners::unconstrained(),
         amount: dep.amount,
         deposit_script: dep.deposit_script.clone(),
         reclaim_script_hash: TaprootScriptHash::from(&dep.reclaim_script),

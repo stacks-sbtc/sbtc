@@ -20,9 +20,8 @@ use signer::testing::get_rng;
 use fake::Fake as _;
 use signer::DEPOSIT_DUST_LIMIT;
 
-use crate::setup::SweepAmounts;
-
 use crate::setup::SignerUtxoVersions;
+use crate::setup::SweepAmounts;
 use crate::setup::SweepRequestKind;
 use crate::setup::TestSignerSet;
 use crate::setup::TestSweepSetup;

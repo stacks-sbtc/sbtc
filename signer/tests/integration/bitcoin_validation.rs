@@ -1095,17 +1095,19 @@ async fn even_fee_sweep_settles_requests_equally(num_deposits: usize, num_withdr
     // The max fees are well above what the even fee rule asks of each
     // request at the test fee rate, so every request makes it into the
     // sweep.
-    let is_deposit =
-        std::iter::repeat_n(true, num_deposits).chain(std::iter::repeat_n(false, num_withdrawals));
-    let amounts: Vec<SweepAmounts> = is_deposit
-        .map(|is_deposit| SweepAmounts {
-            amount: if is_deposit {
-                rng.gen_range(200_000..2_000_000)
-            } else {
-                rng.gen_range(100_000..1_000_000)
+    let deposits = std::iter::repeat_n(SweepRequestKind::DepositV1, num_deposits);
+    let withdrawals = std::iter::repeat_n(SweepRequestKind::Withdrawal, num_withdrawals);
+    let amounts: Vec<SweepAmounts> = deposits
+        .chain(withdrawals)
+        .map(|kind| SweepAmounts {
+            amount: match kind {
+                SweepRequestKind::DepositV1 | SweepRequestKind::DepositV2 => {
+                    rng.gen_range(200_000..2_000_000)
+                }
+                SweepRequestKind::Withdrawal => rng.gen_range(100_000..1_000_000),
             },
             max_fee: rng.gen_range(10_000..100_000),
-            is_deposit,
+            kind,
         })
         .collect();
 

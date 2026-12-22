@@ -17,7 +17,6 @@ use fake::Fake as _;
 use signer::testing::context::*;
 
 use crate::setup::SweepAmounts;
-
 use crate::setup::SweepRequestKind;
 use crate::setup::TestSignerSet;
 use crate::setup::TestSweepSetup2;
