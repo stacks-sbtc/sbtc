@@ -24,73 +24,16 @@ use crate::setup::SignerUtxoVersions;
 use crate::setup::SweepAmounts;
 use crate::setup::SweepRequestKind;
 use crate::setup::TestSignerSet;
-use crate::setup::TestSweepSetup;
 use crate::setup::TestSweepSetup2;
 use crate::setup::backfill_bitcoin_blocks;
 use crate::setup::set_deposit_completed;
 use crate::setup::set_deposit_incomplete;
 
-/// Create a "proper" [`CompleteDepositV1`] object and context with the
-/// given information. If the information here is correct then the returned
-/// [`CompleteDepositV1`] object will pass validation with the given
-/// context.
-pub fn make_complete_deposit(data: &TestSweepSetup) -> (CompleteDepositV1, ReqContext) {
-    // The fee assessed for a deposit is subtracted from the minted amount.
-    let fee = data
-        .sweep_tx_info
-        .assess_input_fee(&data.deposit_request.outpoint)
-        .unwrap()
-        .to_sat();
-    let complete_deposit_tx = CompleteDepositV1 {
-        // This OutPoint points to the deposit UTXO.
-        outpoint: data.deposit_request.outpoint,
-        // This amount must not exceed the amount in the deposit request.
-        amount: data.deposit_request.amount - fee,
-        // The recipient must match what was indicated in the deposit
-        // request.
-        recipient: data.deposit_recipient.clone(),
-        // The deployer must match what is in the signers' context.
-        deployer: StacksAddress::burn_address(false),
-        // The sweep transaction ID must point to a transaction on
-        // the canonical bitcoin blockchain.
-        sweep_txid: data.sweep_tx_info.compute_txid().into(),
-        // The block hash of the block that includes the above sweep
-        // transaction. It must be on the canonical bitcoin blockchain.
-        sweep_block_hash: data.sweep_block_hash.into(),
-        // This must be the height of the above block.
-        sweep_block_height: data.sweep_block_height,
-    };
-
-    // This is what the current signer thinks is the state of things.
-    let req_ctx = ReqContext {
-        chain_tip: BitcoinBlockRef {
-            block_hash: data.sweep_block_hash.into(),
-            block_height: data.sweep_block_height,
-        },
-        // This is not used for deposit tests.
-        stacks_chain_tip: signer::storage::model::StacksBlockHash::from([0; 32]),
-        // This value means that the signer will go back 10 blocks when
-        // looking for pending and accepted deposit requests.
-        context_window: 10,
-        // The value here doesn't matter.
-        origin: fake::Faker.fake_with_rng(&mut OsRng),
-        // This value affects how many deposit transactions are consider
-        // accepted. During validation, a signer won't sign a transaction
-        // if it is not considered accepted but the collection of signers.
-        signatures_required: 2,
-        // This is who the current signer thinks deployed the sBTC
-        // contracts.
-        deployer: StacksAddress::burn_address(false),
-    };
-
-    (complete_deposit_tx, req_ctx)
-}
-
 /// Create a "proper" [`CompleteDepositV1`] object and context for the
 /// first deposit in the given setup. If the information here is correct
 /// then the returned [`CompleteDepositV1`] object will pass validation
 /// with the given context.
-pub fn make_complete_deposit2(data: &TestSweepSetup2) -> (CompleteDepositV1, ReqContext) {
+pub fn make_complete_deposit(data: &TestSweepSetup2) -> (CompleteDepositV1, ReqContext) {
     make_complete_deposit_for(data, 0)
 }
 
@@ -163,18 +106,25 @@ async fn complete_deposit_validation_happy_path() {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
     let (rpc, faucet) = regtest::initialize_blockchain();
-    let setup = TestSweepSetup::new_setup(
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
         BitcoinCoreClient::new_regtest(),
         faucet,
-        1_000_000,
-        &mut rng,
+        &[amounts],
     );
+    setup.submit_sweep_tx(faucet);
 
     // Normal: the signers' block observer should be getting new block
     // events from bitcoin-core. We haven't hooked up our block observer,
     // so we need to manually update the database with new bitcoin block
     // headers and at least one stacks block.
-    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     // Normal: This stores a genesis stacks block anchored to the bitcoin
     // blockchain identified by setup.sweep_block_hash.
     setup.store_stacks_genesis_block(&db).await;
@@ -182,7 +132,7 @@ async fn complete_deposit_validation_happy_path() {
     // Normal: we take the deposit transaction as is from the test setup
     // and store it in the database. This is necessary for when we fetch
     // outstanding unfulfilled deposit requests.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // Normal: we take the sweep transaction as is from the test setup and
     // store it in the database.
@@ -298,7 +248,7 @@ async fn complete_deposit_validation_v2_happy_path() {
 
     // Normal: create a properly formed complete-deposit transaction object
     // and the corresponding request context.
-    let (complete_deposit_tx, req_ctx) = make_complete_deposit2(&setup);
+    let (complete_deposit_tx, req_ctx) = make_complete_deposit(&setup);
 
     let mut ctx = TestContext::builder()
         .with_storage(db.clone())
@@ -328,18 +278,25 @@ async fn complete_deposit_validation_signer_no_dkg_shares() {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
     let (rpc, faucet) = regtest::initialize_blockchain();
-    let setup = TestSweepSetup::new_setup(
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
         BitcoinCoreClient::new_regtest(),
         faucet,
-        1_000_000,
-        &mut rng,
+        &[amounts],
     );
+    setup.submit_sweep_tx(faucet);
 
     // Normal: the signers' block observer should be getting new block
     // events from bitcoin-core. We haven't hooked up our block observer,
     // so we need to manually update the database with new bitcoin block
     // headers and at least one stacks block.
-    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     // Normal: This stores a genesis stacks block anchored to the bitcoin
     // blockchain identified by setup.sweep_block_hash.
     setup.store_stacks_genesis_block(&db).await;
@@ -347,7 +304,7 @@ async fn complete_deposit_validation_signer_no_dkg_shares() {
     // Normal: we take the deposit transaction as is from the test setup
     // and store it in the database. This is necessary for when we fetch
     // outstanding unfulfilled deposit requests.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // Normal: we take the sweep transaction as is from the test setup and
     // store it in the database.
@@ -398,18 +355,25 @@ async fn complete_deposit_validation_deployer_mismatch() {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
     let (rpc, faucet) = regtest::initialize_blockchain();
-    let setup = TestSweepSetup::new_setup(
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
         BitcoinCoreClient::new_regtest(),
         faucet,
-        1_000_000,
-        &mut rng,
+        &[amounts],
     );
+    setup.submit_sweep_tx(faucet);
 
     // Normal: the signers' block observer should be getting new block
     // events from bitcoin-core. We haven't hooked up our block observer,
     // so we need to manually update the database with new bitcoin block
     // headers and at least one stacks block.
-    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     // Normal: This stores a genesis stacks block anchored to the bitcoin
     // blockchain identified by setup.sweep_block_hash.
     setup.store_stacks_genesis_block(&db).await;
@@ -417,7 +381,7 @@ async fn complete_deposit_validation_deployer_mismatch() {
     // Normal: we take the deposit transaction as is from the test setup
     // and store it in the database. This is necessary for when we fetch
     // outstanding unfulfilled deposit requests.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // Normal: we take the sweep transaction as is from the test setup and
     // store it in the database.
@@ -437,8 +401,8 @@ async fn complete_deposit_validation_deployer_mismatch() {
     // and the corresponding request context.
     let (mut complete_deposit_tx, mut req_ctx) = make_complete_deposit(&setup);
     // Different: Okay, let's make sure we get the deployers do not match.
-    complete_deposit_tx.deployer = StacksAddress::p2pkh(false, &setup.signer_keys[0].into());
-    req_ctx.deployer = StacksAddress::p2pkh(false, &setup.signer_keys[1].into());
+    complete_deposit_tx.deployer = StacksAddress::p2pkh(false, &setup.signers.keys[0].into());
+    req_ctx.deployer = StacksAddress::p2pkh(false, &setup.signers.keys[1].into());
 
     let mut ctx = TestContext::builder()
         .with_storage(db.clone())
@@ -472,18 +436,25 @@ async fn complete_deposit_validation_missing_deposit_request() {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
     let (rpc, faucet) = regtest::initialize_blockchain();
-    let setup = TestSweepSetup::new_setup(
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
         BitcoinCoreClient::new_regtest(),
         faucet,
-        1_000_000,
-        &mut rng,
+        &[amounts],
     );
+    setup.submit_sweep_tx(faucet);
 
     // Normal: the signers' block observer should be getting new block
     // events from bitcoin-core. We haven't hooked up our block observer,
     // so we need to manually update the database with new bitcoin block
     // headers and at least one stacks block.
-    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     // Normal: This stores a genesis stacks block anchored to the bitcoin
     // blockchain identified by setup.sweep_block_hash.
     setup.store_stacks_genesis_block(&db).await;
@@ -491,7 +462,7 @@ async fn complete_deposit_validation_missing_deposit_request() {
     // Normal: we take the deposit transaction as is from the test setup
     // and store it in the database. This is necessary for when we fetch
     // outstanding unfulfilled deposit requests.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // Normal: we take the sweep transaction as is from the test setup and
     // store it in the database.
@@ -540,18 +511,25 @@ async fn complete_deposit_validation_recipient_mismatch() {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
     let (rpc, faucet) = regtest::initialize_blockchain();
-    let setup = TestSweepSetup::new_setup(
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
         BitcoinCoreClient::new_regtest(),
         faucet,
-        1_000_000,
-        &mut rng,
+        &[amounts],
     );
+    setup.submit_sweep_tx(faucet);
 
     // Normal: the signers' block observer should be getting new block
     // events from bitcoin-core. We haven't hooked up our block observer,
     // so we need to manually update the database with new bitcoin block
     // headers and at least one stacks block.
-    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     // Normal: This stores a genesis stacks block anchored to the bitcoin
     // blockchain identified by setup.sweep_block_hash.
     setup.store_stacks_genesis_block(&db).await;
@@ -559,7 +537,7 @@ async fn complete_deposit_validation_recipient_mismatch() {
     // Normal: we take the deposit transaction as is from the test setup
     // and store it in the database. This is necessary for when we fetch
     // outstanding unfulfilled deposit requests.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // Normal: we take the sweep transaction as is from the test setup and
     // store it in the database.
@@ -726,7 +704,7 @@ async fn complete_deposit_validation_fee_too_low() {
 
     // Normal: create a properly formed complete-deposit transaction object
     // and the corresponding request context.
-    let (complete_deposit_tx, req_ctx) = make_complete_deposit2(&setup);
+    let (complete_deposit_tx, req_ctx) = make_complete_deposit(&setup);
 
     let mut ctx = TestContext::builder()
         .with_storage(db.clone())
@@ -767,7 +745,7 @@ async fn complete_deposit_validation_fee_too_low() {
 
     // Normal: create a properly formed complete-deposit transaction object
     // and the corresponding request context.
-    let (complete_deposit_tx, req_ctx) = make_complete_deposit2(&setup);
+    let (complete_deposit_tx, req_ctx) = make_complete_deposit(&setup);
     assert!(complete_deposit_tx.validate(&ctx, &req_ctx).await.is_ok());
 
     testing::storage::drop_db(db).await;
@@ -784,18 +762,25 @@ async fn complete_deposit_validation_fee_too_high() {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
     let (rpc, faucet) = regtest::initialize_blockchain();
-    let mut setup = TestSweepSetup::new_setup(
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
         BitcoinCoreClient::new_regtest(),
         faucet,
-        1_000_000,
-        &mut rng,
+        &[amounts],
     );
+    setup.submit_sweep_tx(faucet);
 
     // Normal: the signers' block observer should be getting new block
     // events from bitcoin-core. We haven't hooked up our block observer,
     // so we need to manually update the database with new bitcoin block
     // headers and at least one stacks block.
-    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     // Normal: This stores a genesis stacks block anchored to the bitcoin
     // blockchain identified by setup.sweep_block_hash.
     setup.store_stacks_genesis_block(&db).await;
@@ -803,7 +788,7 @@ async fn complete_deposit_validation_fee_too_high() {
     // Normal: we take the deposit transaction as is from the test setup
     // and store it in the database. This is necessary for when we fetch
     // outstanding unfulfilled deposit requests.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // Normal: we take the sweep transaction as is from the test setup and
     // store it in the database.
@@ -816,10 +801,10 @@ async fn complete_deposit_validation_fee_too_high() {
     // Different: the actual assessed fee cannot be greater than the
     // max-fee, so here we adjust the max fee to pretend what would happen
     // during validation if assessed transaction fee exceeded that amount.
-    let assessed_fee = setup
-        .sweep_tx_info
-        .assess_input_fee(&setup.deposit_request.outpoint);
-    setup.deposit_info.max_fee = assessed_fee.unwrap().to_sat() - 1;
+    let outpoint = setup.deposits[0].1.outpoint;
+    let sweep_tx_info = &setup.sweep_tx_info.as_ref().unwrap().tx_info;
+    let assessed_fee = sweep_tx_info.assess_input_fee(&outpoint);
+    setup.deposits[0].0.max_fee = assessed_fee.unwrap().to_sat() - 1;
 
     // Normal: the request and how the signers voted needs to be added to
     // the database. Here the bitmap in the deposit request object
@@ -863,18 +848,25 @@ async fn complete_deposit_validation_sweep_tx_missing() {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
     let (rpc, faucet) = regtest::initialize_blockchain();
-    let setup = TestSweepSetup::new_setup(
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
         BitcoinCoreClient::new_regtest(),
         faucet,
-        1_000_000,
-        &mut rng,
+        &[amounts],
     );
+    setup.submit_sweep_tx(faucet);
 
     // Normal: the signers' block observer should be getting new block
     // events from bitcoin-core. We haven't hooked up our block observer,
     // so we need to manually update the database with new bitcoin block
     // headers and at least one stacks block.
-    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     // Normal: This stores a genesis stacks block anchored to the bitcoin
     // blockchain identified by setup.sweep_block_hash.
     setup.store_stacks_genesis_block(&db).await;
@@ -882,7 +874,7 @@ async fn complete_deposit_validation_sweep_tx_missing() {
     // Normal: we take the deposit transaction as is from the test setup
     // and store it in the database. This is necessary for when we fetch
     // outstanding unfulfilled deposit requests.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // Normal: we take the sweep transaction as is from the test setup and
     // store it in the database.
@@ -939,18 +931,25 @@ async fn complete_deposit_validation_sweep_reorged() {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
     let (rpc, faucet) = regtest::initialize_blockchain();
-    let setup = TestSweepSetup::new_setup(
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
         BitcoinCoreClient::new_regtest(),
         faucet,
-        1_000_000,
-        &mut rng,
+        &[amounts],
     );
+    setup.submit_sweep_tx(faucet);
 
     // Normal: the signers' block observer should be getting new block
     // events from bitcoin-core. We haven't hooked up our block observer,
     // so we need to manually update the database with new bitcoin block
     // headers and at least one stacks block.
-    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     // Normal: This stores a genesis stacks block anchored to the bitcoin
     // blockchain identified by setup.sweep_block_hash.
     setup.store_stacks_genesis_block(&db).await;
@@ -958,7 +957,7 @@ async fn complete_deposit_validation_sweep_reorged() {
     // Normal: we take the deposit transaction as is from the test setup
     // and store it in the database. This is necessary for when we fetch
     // outstanding unfulfilled deposit requests.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // Normal: we take the sweep transaction as is from the test setup and
     // store it in the database.
@@ -1025,18 +1024,25 @@ async fn complete_deposit_validation_deposit_not_in_sweep() {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
     let (rpc, faucet) = regtest::initialize_blockchain();
-    let setup = TestSweepSetup::new_setup(
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
         BitcoinCoreClient::new_regtest(),
         faucet,
-        1_000_000,
-        &mut rng,
+        &[amounts],
     );
+    setup.submit_sweep_tx(faucet);
 
     // Normal: the signers' block observer should be getting new block
     // events from bitcoin-core. We haven't hooked up our block observer,
     // so we need to manually update the database with new bitcoin block
     // headers and at least one stacks block.
-    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     // Normal: This stores a genesis stacks block anchored to the bitcoin
     // blockchain identified by setup.sweep_block_hash.
     setup.store_stacks_genesis_block(&db).await;
@@ -1044,7 +1050,7 @@ async fn complete_deposit_validation_deposit_not_in_sweep() {
     // Normal: we take the deposit transaction as is from the test setup
     // and store it in the database. This is necessary for when we fetch
     // outstanding unfulfilled deposit requests.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // Normal: we take the sweep transaction as is from the test setup and
     // store it in the database.
@@ -1110,18 +1116,25 @@ where
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
     let (rpc, faucet) = regtest::initialize_blockchain();
-    let setup = TestSweepSetup::new_setup(
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
         BitcoinCoreClient::new_regtest(),
         faucet,
-        1_000_000,
-        &mut rng,
+        &[amounts],
     );
+    setup.submit_sweep_tx(faucet);
 
     // Normal: the signers' block observer should be getting new block
     // events from bitcoin-core. We haven't hooked up our block observer,
     // so we need to manually update the database with new bitcoin block
     // headers and at least one stacks block.
-    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     // Normal: This stores a genesis stacks block anchored to the bitcoin
     // blockchain identified by setup.sweep_block_hash.
     setup.store_stacks_genesis_block(&db).await;
@@ -1129,7 +1142,7 @@ where
     // Normal: we take the deposit transaction as is from the test setup
     // and store it in the database. This is necessary for when we fetch
     // outstanding unfulfilled deposit requests.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // Normal: we take the sweep transaction as is from the test setup and
     // store it in the database.
@@ -1188,18 +1201,25 @@ async fn complete_deposit_validation_deposit_invalid_sweep() {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
     let (rpc, faucet) = regtest::initialize_blockchain();
-    let setup = TestSweepSetup::new_setup(
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
         BitcoinCoreClient::new_regtest(),
         faucet,
-        1_000_000,
-        &mut rng,
+        &[amounts],
     );
+    setup.submit_sweep_tx(faucet);
 
     // Normal: the signers' block observer should be getting new block
     // events from bitcoin-core. We haven't hooked up our block observer,
     // so we need to manually update the database with new bitcoin block
     // headers and at least one stacks block.
-    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     // Normal: This stores a genesis stacks block anchored to the bitcoin
     // blockchain identified by setup.sweep_block_hash.
     setup.store_stacks_genesis_block(&db).await;
@@ -1207,7 +1227,7 @@ async fn complete_deposit_validation_deposit_invalid_sweep() {
     // Normal: we take the deposit transaction as is from the test setup
     // and store it in the database. This is necessary for when we fetch
     // outstanding unfulfilled deposit requests.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // Normal: we take the sweep transaction as is from the test setup and
     // store it in the database.
@@ -1267,18 +1287,25 @@ async fn complete_deposit_validation_request_completed() {
     let db = testing::storage::new_test_database().await;
     let mut rng = get_rng();
     let (rpc, faucet) = regtest::initialize_blockchain();
-    let setup = TestSweepSetup::new_setup(
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(
+        signers,
         BitcoinCoreClient::new_regtest(),
         faucet,
-        1_000_000,
-        &mut rng,
+        &[amounts],
     );
+    setup.submit_sweep_tx(faucet);
 
     // Normal: the signers' block observer should be getting new block
     // events from bitcoin-core. We haven't hooked up our block observer,
     // so we need to manually update the database with new bitcoin block
     // headers and at least one stacks block.
-    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     // Normal: This stores a genesis stacks block anchored to the bitcoin
     // blockchain identified by setup.sweep_block_hash.
     setup.store_stacks_genesis_block(&db).await;
@@ -1286,7 +1313,7 @@ async fn complete_deposit_validation_request_completed() {
     // Normal: we take the deposit transaction as is from the test setup
     // and store it in the database. This is necessary for when we fetch
     // outstanding unfulfilled deposit requests.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // Normal: we take the sweep transaction as is from the test setup and
     // store it in the database.

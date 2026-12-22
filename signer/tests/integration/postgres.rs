@@ -97,7 +97,6 @@ use crate::containers::BitcoinContainerExt as _;
 use crate::setup::SweepAmounts;
 use crate::setup::SweepRequestKind;
 use crate::setup::TestSignerSet;
-use crate::setup::TestSweepSetup;
 use crate::setup::TestSweepSetup2;
 use crate::setup::backfill_bitcoin_blocks;
 use crate::setup::fetch_canonical_bitcoin_blockchain;
@@ -1100,27 +1099,34 @@ async fn should_not_return_swept_deposits_as_pending_accepted() {
     let mut rng = get_rng();
 
     // This query doesn't *need* bitcoind (it's just a query), we just need
-    // the transaction data in the database. We use the [`TestSweepSetup`]
+    // the transaction data in the database. We use the [`TestSweepSetup2`]
     // structure because it has helper functions for generating and storing
-    // sweep transactions, and the [`TestSweepSetup`] structure correctly
+    // sweep transactions, and the [`TestSweepSetup2`] structure correctly
     // sets up the database.
     let stack = TestContainersBuilder::start_bitcoin().await;
     let bitcoin = stack.bitcoin().await;
     let rpc = bitcoin.rpc();
     let faucet = &bitcoin.get_faucet();
 
-    let setup = TestSweepSetup::new_setup(bitcoin.get_client(), faucet, 1_000_000, &mut rng);
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
+    setup.submit_sweep_tx(faucet);
 
     let chain_tip = model::BitcoinBlockRef {
-        block_hash: setup.sweep_block_hash.into(),
-        block_height: setup.sweep_block_height,
+        block_hash: setup.sweep_tx_info.as_ref().unwrap().block_hash,
+        block_height: setup.sweep_tx_info.as_ref().unwrap().block_height,
     };
 
     let context_window = 20;
 
     // We need to manually update the database with new bitcoin block
     // headers.
-    crate::setup::backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    crate::setup::backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     setup.store_stacks_genesis_block(&db).await;
     // Storing the DKG shares stores the deposit's key set.
     setup.store_dkg_shares(&db).await;
@@ -1128,17 +1134,17 @@ async fn should_not_return_swept_deposits_as_pending_accepted() {
     // This isn't technically required right now, but the deposit
     // transaction is supposed to be there, so future versions of our query
     // can rely on that fact.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // The request needs to be added to the database. This stores
-    // `setup.deposit_request` into the database.
+    // `setup.deposits[0].1` into the database.
     setup.store_deposit_request(&db).await;
 
     // Store decisions to make it "accepted"
     setup.store_deposit_decisions(&db).await;
 
     let requests = db
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &setup.signer_keys)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &setup.signers.keys)
         .await
         .unwrap();
 
@@ -1149,7 +1155,7 @@ async fn should_not_return_swept_deposits_as_pending_accepted() {
     setup.store_sweep_tx(&db).await;
 
     let requests = db
-        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &setup.signer_keys)
+        .get_pending_accepted_deposit_requests(&chain_tip, context_window, &setup.signers.keys)
         .await
         .unwrap();
 
@@ -1167,7 +1173,7 @@ async fn should_not_return_swept_deposits_as_pending_accepted() {
             // this excludes the sweep tx block
             &deposit_block_ref,
             context_window,
-            &setup.signer_keys,
+            &setup.signers.keys,
         )
         .await
         .unwrap();
@@ -2955,37 +2961,44 @@ async fn get_swept_deposit_requests_returns_swept_deposit_requests() {
     let mut rng = get_rng();
 
     // This query doesn't *need* bitcoind (it's just a query), we just need
-    // the transaction data in the database. We use the [`TestSweepSetup`]
+    // the transaction data in the database. We use the [`TestSweepSetup2`]
     // structure because it has helper functions for generating and storing
-    // sweep transactions, and the [`TestSweepSetup`] structure correctly
+    // sweep transactions, and the [`TestSweepSetup2`] structure correctly
     // sets up the database.
     let stack = TestContainersBuilder::start_bitcoin().await;
     let bitcoin = stack.bitcoin().await;
     let rpc = bitcoin.rpc();
     let faucet = &bitcoin.get_faucet();
 
-    let setup = TestSweepSetup::new_setup(bitcoin.get_client(), faucet, 1_000_000, &mut rng);
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
+    setup.submit_sweep_tx(faucet);
 
     // We need to manually update the database with new bitcoin block
     // headers.
-    crate::setup::backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    crate::setup::backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
     setup.store_stacks_genesis_block(&db).await;
 
     // This isn't technically required right now, but the deposit
     // transaction is supposed to be there, so future versions of our query
     // can rely on that fact.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // The request needs to be added to the database. This stores
-    // `setup.deposit_request` into the database.
+    // `setup.deposits[0].1` into the database.
     setup.store_deposit_request(&db).await;
 
     // We take the sweep transaction as is from the test setup and
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
-    let chain_tip = setup.sweep_block_hash.into();
-    let stacks_tip = setup.stacks_genesis_block.block_hash;
+    let chain_tip = setup.sweep_block_hash().unwrap();
+    let stacks_tip = setup.stacks_blocks[0].block_hash;
     let context_window = 20;
 
     let mut requests = db
@@ -3000,13 +3013,15 @@ async fn get_swept_deposit_requests_returns_swept_deposit_requests() {
     // Its details should match that of the deposit request.
     let req = requests.pop().unwrap();
 
-    assert_eq!(req.amount, setup.deposit_request.amount);
-    assert_eq!(req.txid, setup.deposit_request.outpoint.txid.into());
-    assert_eq!(req.output_index, setup.deposit_request.outpoint.vout);
-    assert_eq!(req.recipient, setup.deposit_recipient.into());
-    assert_eq!(req.sweep_block_hash, setup.sweep_block_hash.into());
-    assert_eq!(req.sweep_block_height, setup.sweep_block_height);
-    assert_eq!(req.sweep_txid, setup.sweep_tx_info.compute_txid().into());
+    let (deposit_info, deposit_request, _) = &setup.deposits[0];
+    let sweep = setup.sweep_tx_info.as_ref().unwrap();
+    assert_eq!(req.amount, deposit_request.amount);
+    assert_eq!(req.txid, deposit_request.outpoint.txid.into());
+    assert_eq!(req.output_index, deposit_request.outpoint.vout);
+    assert_eq!(req.recipient, deposit_info.recipient.clone().into());
+    assert_eq!(req.sweep_block_hash, sweep.block_hash);
+    assert_eq!(req.sweep_block_height, sweep.block_height);
+    assert_eq!(req.sweep_txid, sweep.tx_info.compute_txid().into());
 
     signer::testing::storage::drop_db(db).await;
 }
@@ -3282,36 +3297,43 @@ async fn get_swept_deposit_requests_does_not_return_unswept_deposit_requests() {
     let mut rng = get_rng();
 
     // This query doesn't *need* bitcoind (it's just a query), we just need
-    // the transaction data in the database. We use the [`TestSweepSetup`]
+    // the transaction data in the database. We use the [`TestSweepSetup2`]
     // structure because it has helper functions for generating and storing
-    // sweep transactions, and the [`TestSweepSetup`] structure correctly
+    // sweep transactions, and the [`TestSweepSetup2`] structure correctly
     // sets up the database.
     let stack = TestContainersBuilder::start_bitcoin().await;
     let bitcoin = stack.bitcoin().await;
     let rpc = bitcoin.rpc();
     let faucet = &bitcoin.get_faucet();
 
-    let setup = TestSweepSetup::new_setup(bitcoin.get_client(), faucet, 1_000_000, &mut rng);
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
+    setup.submit_sweep_tx(faucet);
 
     // We need to manually update the database with new bitcoin block
     // headers.
-    crate::setup::backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
+    crate::setup::backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
 
     // This isn't technically required right now, but the deposit
     // transaction is supposed to be there, so future versions of our query
     // can rely on that fact.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // The request needs to be added to the database. This stores
-    // `setup.deposit_request` into the database.
+    // `setup.deposits[0].1` into the database.
     setup.store_deposit_request(&db).await;
 
     // We are supposed to store a sweep transaction, but we haven't, so the
     // deposit request is not considered swept.
-    let chain_tip = setup.sweep_block_hash.into();
+    let chain_tip = setup.sweep_block_hash().unwrap();
     let context_window = 20;
 
-    let stacks_chain_tip = setup.stacks_genesis_block.block_hash;
+    let stacks_chain_tip = setup.stacks_blocks[0].block_hash;
     let requests = db
         .get_swept_deposit_requests(&chain_tip, &stacks_chain_tip, context_window)
         .await
@@ -3337,19 +3359,27 @@ async fn get_swept_deposit_requests_does_not_return_deposit_requests_with_respon
     let mut rng = get_rng();
 
     // This query doesn't *need* bitcoind (it's just a query), we just need
-    // the transaction data in the database. We use the [`TestSweepSetup`]
+    // the transaction data in the database. We use the [`TestSweepSetup2`]
     // structure because it has helper functions for generating and storing
-    // sweep transactions, and the [`TestSweepSetup`] structure correctly
+    // sweep transactions, and the [`TestSweepSetup2`] structure correctly
     // sets up the database.
     let stack = TestContainersBuilder::start_bitcoin().await;
     let bitcoin = stack.bitcoin().await;
     let rpc = bitcoin.rpc();
     let faucet = &bitcoin.get_faucet();
 
-    let mut setup_fork =
-        TestSweepSetup::new_setup(bitcoin.get_client(), faucet, 2_000_000, &mut rng);
-    let mut setup_canonical =
-        TestSweepSetup::new_setup(bitcoin.get_client(), faucet, 1_000_000, &mut rng);
+    let [mut setup_fork, mut setup_canonical] = [2_000_000, 1_000_000].map(|amount| {
+        let signers = TestSignerSet::new(&mut rng);
+        let amounts = SweepAmounts {
+            amount,
+            max_fee: amount / 2,
+            kind: SweepRequestKind::DepositV1,
+        };
+        let client = bitcoin.get_client();
+        let mut setup = TestSweepSetup2::new_setup(signers, client, faucet, &[amounts]);
+        setup.submit_sweep_tx(faucet);
+        setup
+    });
 
     let context_window = 20;
 
@@ -3366,14 +3396,14 @@ async fn get_swept_deposit_requests_does_not_return_deposit_requests_with_respon
         // This isn't technically required right now, but the deposit
         // transaction is supposed to be there, so future versions of our query
         // can rely on that fact.
-        setup.store_deposit_tx(&db).await;
+        setup.store_deposit_txs(&db).await;
 
         // We take the sweep transaction as is from the test setup and
         // store it in the database.
         setup.store_sweep_tx(&db).await;
 
         // The request needs to be added to the database. This stores
-        // `setup.deposit_request` into the database.
+        // `setup.deposits[0].1` into the database.
         setup.store_deposit_request(&db).await;
     }
 
@@ -3420,11 +3450,11 @@ async fn get_swept_deposit_requests_does_not_return_deposit_requests_with_respon
     let event = CompletedDepositEvent {
         txid: fake::Faker.fake_with_rng::<StacksTxId, _>(&mut rng),
         block_id: setup_canonical_event_block.block_hash,
-        amount: setup_canonical.deposit_request.amount,
-        outpoint: setup_canonical.deposit_request.outpoint,
+        amount: setup_canonical.deposits[0].1.amount,
+        outpoint: setup_canonical.deposits[0].1.outpoint,
         sweep_block_hash: setup_canonical.deposit_block_hash.into(),
         sweep_block_height: 42u64.into(),
-        sweep_txid: setup_canonical.deposit_request.outpoint.txid.into(),
+        sweep_txid: setup_canonical.deposits[0].1.outpoint.txid.into(),
     };
     db.write_completed_deposit_event(&event).await.unwrap();
 
@@ -3432,11 +3462,11 @@ async fn get_swept_deposit_requests_does_not_return_deposit_requests_with_respon
     let event = CompletedDepositEvent {
         txid: fake::Faker.fake_with_rng::<StacksTxId, _>(&mut rng),
         block_id: setup_fork_event_block.block_hash,
-        amount: setup_fork.deposit_request.amount,
-        outpoint: setup_fork.deposit_request.outpoint,
+        amount: setup_fork.deposits[0].1.amount,
+        outpoint: setup_fork.deposits[0].1.outpoint,
         sweep_block_hash: setup_fork.deposit_block_hash.into(),
         sweep_block_height: 42u64.into(),
-        sweep_txid: setup_fork.deposit_request.outpoint.txid.into(),
+        sweep_txid: setup_fork.deposits[0].1.outpoint.txid.into(),
     };
     db.write_completed_deposit_event(&event).await.unwrap();
 
@@ -3448,7 +3478,7 @@ async fn get_swept_deposit_requests_does_not_return_deposit_requests_with_respon
     // The only deposit request has a confirmed complete-deposit
     // transaction on the canonical stacks blockchain.
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].amount, setup_fork.deposit_info.amount);
+    assert_eq!(requests[0].amount, setup_fork.deposits[0].0.amount);
 
     // Finally, we mine again on a block in the canonical chain
     let setup_fork_event_block = StacksBlock {
@@ -3464,11 +3494,11 @@ async fn get_swept_deposit_requests_does_not_return_deposit_requests_with_respon
     let event = CompletedDepositEvent {
         txid: fake::Faker.fake_with_rng::<StacksTxId, _>(&mut rng),
         block_id: setup_fork_event_block.block_hash,
-        amount: setup_fork.deposit_request.amount,
-        outpoint: setup_fork.deposit_request.outpoint,
+        amount: setup_fork.deposits[0].1.amount,
+        outpoint: setup_fork.deposits[0].1.outpoint,
         sweep_block_hash: setup_fork.deposit_block_hash.into(),
         sweep_block_height: 42u64.into(),
-        sweep_txid: setup_fork.deposit_request.outpoint.txid.into(),
+        sweep_txid: setup_fork.deposits[0].1.outpoint.txid.into(),
     };
     db.write_completed_deposit_event(&event).await.unwrap();
 
@@ -3783,16 +3813,23 @@ async fn get_swept_deposit_requests_response_tx_reorged() {
     let mut rng = get_rng();
 
     // This query doesn't *need* bitcoind (it's just a query), we just need
-    // the transaction data in the database. We use the [`TestSweepSetup`]
+    // the transaction data in the database. We use the [`TestSweepSetup2`]
     // structure because it has helper functions for generating and storing
-    // sweep transactions, and the [`TestSweepSetup`] structure correctly
+    // sweep transactions, and the [`TestSweepSetup2`] structure correctly
     // sets up the database.
     let stack = TestContainersBuilder::start_bitcoin().await;
     let bitcoin = stack.bitcoin().await;
     let rpc = bitcoin.rpc();
     let faucet = &bitcoin.get_faucet();
 
-    let setup = TestSweepSetup::new_setup(bitcoin.get_client(), faucet, 1_000_000, &mut rng);
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
+    setup.submit_sweep_tx(faucet);
 
     let context_window = 20;
 
@@ -3807,14 +3844,14 @@ async fn get_swept_deposit_requests_response_tx_reorged() {
     // This isn't technically required right now, but the deposit
     // transaction is supposed to be there, so future versions of our query
     // can rely on that fact.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // We take the sweep transaction as is from the test setup and
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
     // The request needs to be added to the database. This stores
-    // `setup.deposit_request` into the database.
+    // `setup.deposits[0].1` into the database.
     setup.store_deposit_request(&db).await;
 
     let stacks_tip = db.get_stacks_chain_tip(&chain_tip).await.unwrap().unwrap();
@@ -3838,11 +3875,11 @@ async fn get_swept_deposit_requests_response_tx_reorged() {
     let event = CompletedDepositEvent {
         txid: fake::Faker.fake_with_rng::<StacksTxId, _>(&mut rng),
         block_id: original_event_block.block_hash,
-        amount: setup.deposit_request.amount,
-        outpoint: setup.deposit_request.outpoint,
+        amount: setup.deposits[0].1.amount,
+        outpoint: setup.deposits[0].1.outpoint,
         sweep_block_hash: setup.deposit_block_hash.into(),
         sweep_block_height: 42u64.into(),
-        sweep_txid: setup.deposit_request.outpoint.txid.into(),
+        sweep_txid: setup.deposits[0].1.outpoint.txid.into(),
     };
     db.write_completed_deposit_event(&event).await.unwrap();
 
@@ -3859,7 +3896,7 @@ async fn get_swept_deposit_requests_response_tx_reorged() {
     // The deposit should no longer be confirmed.
     let requests = db
         .get_swept_deposit_requests(
-            &setup.sweep_block_hash.into(),
+            &setup.sweep_block_hash().unwrap(),
             &stacks_tip.block_hash,
             context_window,
         )
@@ -3887,16 +3924,23 @@ async fn get_swept_deposit_requests_boundary() {
     let mut rng = get_rng();
 
     // This query doesn't *need* bitcoind (it's just a query), we just need
-    // the transaction data in the database. We use the [`TestSweepSetup`]
+    // the transaction data in the database. We use the [`TestSweepSetup2`]
     // structure because it has helper functions for generating and storing
-    // sweep transactions, and the [`TestSweepSetup`] structure correctly
+    // sweep transactions, and the [`TestSweepSetup2`] structure correctly
     // sets up the database.
     let stack = TestContainersBuilder::start_bitcoin().await;
     let bitcoin = stack.bitcoin().await;
     let rpc = bitcoin.rpc();
     let faucet = &bitcoin.get_faucet();
 
-    let setup = TestSweepSetup::new_setup(bitcoin.get_client(), faucet, 1_000_000, &mut rng);
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
+    setup.submit_sweep_tx(faucet);
 
     let context_window = 10;
 
@@ -3908,14 +3952,14 @@ async fn get_swept_deposit_requests_boundary() {
     // This isn't technically required right now, but the deposit
     // transaction is supposed to be there, so future versions of our query
     // can rely on that fact.
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
 
     // We take the sweep transaction as is from the test setup and
     // store it in the database.
     setup.store_sweep_tx(&db).await;
 
     // The request needs to be added to the database. This stores
-    // `setup.deposit_request` into the database.
+    // `setup.deposits[0].1` into the database.
     setup.store_deposit_request(&db).await;
 
     // Sanity check for the scenario
@@ -3925,7 +3969,7 @@ async fn get_swept_deposit_requests_boundary() {
         .unwrap()
         .unwrap();
     let sweep_block = db
-        .get_bitcoin_block(&setup.sweep_block_hash.into())
+        .get_bitcoin_block(&setup.sweep_block_hash().unwrap())
         .await
         .unwrap()
         .unwrap();
@@ -3956,11 +4000,11 @@ async fn get_swept_deposit_requests_boundary() {
     let event = CompletedDepositEvent {
         txid: fake::Faker.fake_with_rng::<StacksTxId, _>(&mut rng),
         block_id: stacks_tip.block_hash,
-        amount: setup.deposit_request.amount,
-        outpoint: setup.deposit_request.outpoint,
-        sweep_block_hash: setup.sweep_block_hash.into(),
+        amount: setup.deposits[0].1.amount,
+        outpoint: setup.deposits[0].1.outpoint,
+        sweep_block_hash: setup.sweep_block_hash().unwrap(),
         sweep_block_height: 42u64.into(),
-        sweep_txid: setup.deposit_request.outpoint.txid.into(),
+        sweep_txid: setup.deposits[0].1.outpoint.txid.into(),
     };
     db.write_completed_deposit_event(&event).await.unwrap();
 

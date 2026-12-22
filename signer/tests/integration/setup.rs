@@ -77,7 +77,6 @@ use signer::testing::dummy::Unit;
 use testing_emily_client::apis::configuration::ApiKey as TestingEmilyApiKey;
 use testing_emily_client::apis::configuration::Configuration as TestingEmilyApiConfiguration;
 
-use crate::utxo_construction::generate_withdrawal;
 use crate::utxo_construction::make_deposit_request;
 use crate::utxo_construction::make_v2_deposit_request;
 use crate::utxo_construction::make_withdrawal;
@@ -113,342 +112,6 @@ impl IntoEmilyTestingConfig for EmilyApiConfiguration {
                 key: key.key.clone(),
             }),
         }
-    }
-}
-
-/// A struct containing an actual deposit and a sweep transaction. The
-/// sweep transaction was signed with the `signer` field's public key.
-pub struct TestSweepSetup {
-    /// The block hash of the bitcoin block that confirms the deposit
-    /// transaction.
-    pub deposit_block_hash: bitcoin::BlockHash,
-    /// The full validated deposit info
-    pub deposit_info: DepositInfo,
-    /// Where the corresponding sBTC will be minted.
-    pub deposit_recipient: PrincipalData,
-    /// The deposit request, and a bitmap for how the signers voted on it.
-    pub deposit_request: utxo::DepositRequest,
-    /// The bitcoin transaction that the user made as a deposit for sBTC.
-    pub deposit_tx_info: BitcoinTxInfo,
-    /// The signer object. It's public key represents the group of signers'
-    /// public keys, allowing us to abstract away the fact that there are
-    /// many signers needed to sign a transaction.
-    pub aggregated_signer: Recipient,
-    /// The public keys of the signer set. It is effectively controlled by
-    /// the above signer's private key.
-    pub signer_keys: Vec<PublicKey>,
-    /// The block hash of the bitcoin block that confirmed the sweep
-    /// transaction.
-    pub sweep_block_hash: bitcoin::BlockHash,
-    /// The height of the bitcoin block that confirmed the sweep
-    /// transaction.
-    pub sweep_block_height: BitcoinBlockHeight,
-    /// The transaction that swept in the deposit transaction.
-    pub sweep_tx_info: BitcoinTxInfo,
-    /// The withdrawal request, and a bitmap for how the signers voted on
-    /// it.
-    pub withdrawal_request: utxo::WithdrawalRequest,
-    /// The address that initiated with withdrawal request.
-    pub withdrawal_sender: PrincipalData,
-    /// This value affects whether a request is considered "accepted".
-    /// During validation, a signer won't sign a transaction if it is not
-    /// considered accepted but the collection of signers. Note that this
-    /// threshold is the bitcoin signature threshold, which for v1 matches
-    /// the signatures required on stacks.
-    pub signatures_required: u16,
-    /// The hash of the first stacks block.
-    pub stacks_genesis_block: model::StacksBlock,
-}
-
-impl TestSweepSetup {
-    /// Construct a new TestSweepSetup
-    ///
-    /// This is done as follows:
-    /// 1. Generating a new "signer" and "depositor" objects that control
-    ///    distinct private keys.
-    /// 2. The depositor constructs and confirms a proper deposit
-    ///    transaction, with a burn address on stacks as the recipient. The
-    ///    max fee is the entire deposit.
-    /// 3. Someone on the stacks network creates a withdrawal request to
-    ///    sweep out funds.
-    /// 4. The signer sweeps in the deposited funds and sweeps out the
-    ///    withdrawal funds in a proper sweep transaction, that is also
-    ///    confirmed on bitcoin.
-    /// 5. Generate a set of "signer keys" that kinda represent the
-    ///    signers. Transactions can be signed using only the private keys
-    ///    of the "signer" from (1).
-    pub fn new_setup<R>(
-        client: BitcoinCoreClient,
-        faucet: &Faucet,
-        amount: u64,
-        rng: &mut R,
-    ) -> Self
-    where
-        R: rand::Rng,
-    {
-        let rpc = faucet.rpc;
-        let signer = Recipient::new(AddressType::P2tr);
-        let depositor = Recipient::new(AddressType::P2tr);
-        let signers_public_key = signer.keypair.x_only_public_key().0;
-
-        // Start off with some initial UTXOs to work with.
-        faucet.send_to(100_000_000, &signer.address);
-        faucet.send_to(50_000_000, &depositor.address);
-        faucet.generate_blocks(1);
-
-        // Now lets make a deposit transaction and submit it
-        let utxo = depositor.get_utxos(rpc, None).pop().unwrap();
-
-        more_asserts::assert_lt!(amount, 50_000_000);
-        let max_fee = amount / 2;
-
-        let (deposit_tx, deposit_request, deposit_info) =
-            make_deposit_request(&depositor, amount, utxo, max_fee, signers_public_key);
-        rpc.send_raw_transaction(&deposit_tx).unwrap();
-        let deposit_block_hash = faucet.generate_blocks(1).pop().unwrap();
-
-        // This is randomly generated withdrawal request and the recipient
-        // who can sign for the withdrawal UTXO.
-        let (withdrawal_request, _withdrawal_recipient) = generate_withdrawal();
-        // Okay now we try to peg-in the deposit by making a transaction.
-        // Let's start by getting the signer's sole UTXO.
-        let signer_utxo = signer.get_utxos(rpc, None).pop().unwrap();
-
-        let mut requests = SbtcRequests {
-            deposits: vec![deposit_request],
-            withdrawals: vec![withdrawal_request],
-            signer_state: SignerBtcState {
-                output_key_set: SignerUtxoKeySet::V1(signers_public_key),
-                utxo: SignerUtxo {
-                    outpoint: OutPoint::new(signer_utxo.txid, signer_utxo.vout),
-                    amount: signer_utxo.amount.to_sat(),
-                    key_set: SignerUtxoKeySet::V1(signers_public_key),
-                },
-                fee_rate: 10.0,
-                last_fees: None,
-                op_return_version: OpReturnVersion::V1,
-                magic_bytes: *b"T3",
-            },
-            accept_threshold: 4,
-            num_signers: 7,
-            signer_utxo_signers: InputSigners::unconstrained(),
-            sbtc_limits: SbtcLimits::unlimited(),
-            max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
-        };
-
-        // There should only be one transaction here since there is only
-        // one deposit request and no withdrawal requests.
-        let txid = {
-            let mut transactions = requests.construct_transactions().unwrap();
-            assert_eq!(transactions.len(), 1);
-            let mut unsigned = transactions.pop().unwrap();
-
-            // Add the signature and/or other required information to the
-            // witness data.
-            signer::testing::set_witness_data(&mut unsigned, signer.keypair);
-            rpc.send_raw_transaction(&unsigned.tx).unwrap();
-            // Return the txid and the sweep transaction.
-            unsigned.tx.compute_txid()
-        };
-
-        // Let's sweep in the transaction
-        let sweep_block_hash = faucet.generate_blocks(1).pop().unwrap();
-        let sweep_block_height =
-            rpc.get_block_header_info(&sweep_block_hash).unwrap().height as u64;
-
-        let sweep_tx_info = client
-            .get_tx_info(&txid, &sweep_block_hash)
-            .unwrap()
-            .unwrap();
-
-        let deposit_tx_info = client
-            .get_tx_info(&deposit_tx.compute_txid(), &deposit_block_hash)
-            .unwrap()
-            .unwrap();
-
-        TestSweepSetup {
-            deposit_block_hash,
-            deposit_info,
-            deposit_recipient: PrincipalData::from(StacksAddress::burn_address(false)),
-            deposit_request: requests.deposits.pop().unwrap(),
-            deposit_tx_info,
-            sweep_tx_info,
-            sweep_block_height: sweep_block_height.into(),
-            sweep_block_hash,
-            signer_keys: signer::testing::wallet::create_signers_keys(rng, &signer, 7),
-            aggregated_signer: signer,
-            withdrawal_request: requests.withdrawals.pop().unwrap(),
-            withdrawal_sender: PrincipalData::from(StacksAddress::burn_address(false)),
-            signatures_required: 2,
-            stacks_genesis_block: model::StacksBlock {
-                block_hash: Faker.fake_with_rng(rng),
-                block_height: 0u64.into(),
-                parent_hash: StacksBlockId::first_mined().into(),
-                bitcoin_anchor: sweep_block_hash.into(),
-            },
-        }
-    }
-
-    /// Store a stacks genesis block that is on the canonical Stacks
-    /// blockchain identified by the sweep chain tip.
-    pub async fn store_stacks_genesis_block(&self, db: &PgStore) {
-        db.write_stacks_block(&self.stacks_genesis_block)
-            .await
-            .unwrap();
-    }
-
-    /// Store the deposit transaction into the database
-    pub async fn store_deposit_tx(&self, db: &PgStore) {
-        let bitcoin_tx_ref = BitcoinTxRef {
-            txid: self.deposit_tx_info.compute_txid().into(),
-            block_hash: self.deposit_block_hash.into(),
-        };
-
-        db.write_bitcoin_transaction(&bitcoin_tx_ref).await.unwrap();
-    }
-    /// Store the transaction that swept the deposit into the signers' UTXO
-    /// into the database
-    pub async fn store_sweep_tx(&self, db: &PgStore) {
-        let bitcoin_tx_ref = BitcoinTxRef {
-            txid: self.sweep_tx_info.compute_txid().into(),
-            block_hash: self.sweep_block_hash.into(),
-        };
-
-        db.write_bitcoin_transaction(&bitcoin_tx_ref).await.unwrap();
-
-        let mut signer_script_pubkeys = HashSet::new();
-        let signers_public_key = self
-            .aggregated_signer
-            .keypair
-            .x_only_public_key()
-            .0
-            .signers_script_pubkey();
-        signer_script_pubkeys.insert(signers_public_key);
-
-        for prevout in self.sweep_tx_info.to_inputs(&signer_script_pubkeys) {
-            db.write_tx_prevout(&prevout).await.unwrap();
-        }
-
-        for output in self.sweep_tx_info.to_tx_outputs(&signer_script_pubkeys) {
-            db.write_tx_output(&output).await.unwrap();
-        }
-    }
-
-    /// Store the deposit request in the database.
-    pub async fn store_deposit_request(&self, db: &PgStore) {
-        let deposit = Deposit {
-            tx_info: self.deposit_tx_info.clone(),
-            info: self.deposit_info.clone(),
-            block_hash: self.deposit_block_hash,
-        };
-        let deposit_request = model::DepositRequest::from(deposit);
-        db.write_deposit_request(&deposit_request).await.unwrap();
-    }
-
-    /// Store how the signers voted on the deposit request.
-    ///
-    /// The deposit request must be stored in the database before this
-    /// function is called.
-    ///
-    /// This function uses the `self.deposit_request.signer_bitmap` field
-    /// to generate the corresponding deposit signer votes and then stores
-    /// these decisions in the database.
-    pub async fn store_deposit_decisions(&self, db: &PgStore) {
-        let deposit_signers = self
-            .signer_keys
-            .iter()
-            .copied()
-            .zip(self.deposit_request.signer_bitmap)
-            .map(|(signer_pub_key, is_rejected)| model::DepositSigner {
-                txid: self.deposit_request.outpoint.txid.into(),
-                output_index: self.deposit_request.outpoint.vout,
-                signer_pub_key,
-                can_accept: !is_rejected,
-                can_sign: true,
-            });
-
-        for decision in deposit_signers {
-            db.write_deposit_signer_decision(&decision).await.unwrap();
-        }
-    }
-
-    pub async fn store_withdrawal_request(&self, db: &PgStore) {
-        let block = model::StacksBlock {
-            block_hash: self.withdrawal_request.block_hash,
-            block_height: 1u64.into(), // Sweep setup creates two stacks blocks, and withdrawal request is in the second one.
-            parent_hash: Faker.fake_with_rng(&mut OsRng),
-            bitcoin_anchor: self.sweep_block_hash.into(),
-        };
-        db.write_stacks_block(&block).await.unwrap();
-
-        let withdrawal_request = model::WithdrawalRequest {
-            request_id: self.withdrawal_request.request_id,
-            txid: self.withdrawal_request.txid,
-            block_hash: self.withdrawal_request.block_hash,
-            recipient: self.withdrawal_request.clone().script_pubkey,
-            amount: self.withdrawal_request.amount,
-            max_fee: self.withdrawal_request.max_fee,
-            sender_address: self.withdrawal_sender.clone().into(),
-            bitcoin_block_height: self.sweep_block_height,
-        };
-        db.write_withdrawal_request(&withdrawal_request)
-            .await
-            .unwrap();
-    }
-
-    /// We need to have a row in the dkg_shares table for the scriptPubKey
-    /// associated with the signers aggregate key.
-    pub async fn store_dkg_shares(&self, db: &PgStore) {
-        let aggregate_key: PublicKey = self.aggregated_signer.keypair.public_key().into();
-        let shares = EncryptedDkgShares {
-            script_pubkey: aggregate_key.signers_script_pubkey().into(),
-            tweaked_aggregate_key: aggregate_key.signers_tweaked_pubkey().unwrap(),
-            encrypted_private_shares: Vec::new(),
-            public_shares: Vec::new(),
-            aggregate_key,
-            signer_set_public_keys: self.signer_keys.clone(),
-            signature_share_threshold: self.signatures_required,
-            dkg_shares_status: model::DkgSharesStatus::Verified,
-            started_at_bitcoin_block_hash: self.deposit_block_hash.into(),
-            started_at_bitcoin_block_height: 0u64.into(),
-        };
-        db.write_encrypted_dkg_shares(&shares).await.unwrap();
-    }
-
-    /// Store a rotate keys transaction in the database. The details will
-    /// match the row inserted by the store_dkg_shares function.
-    pub async fn store_rotate_keys_event(&self, db: &PgStore) {
-        let signer_set = self.signer_keys.clone();
-        let wallet = SignerWallet::new(
-            &signer_set,
-            self.signatures_required,
-            NetworkKind::Regtest,
-            0,
-        )
-        .unwrap();
-
-        let address = wallet.address().clone();
-
-        let event = KeyRotationEvent {
-            txid: fake::Faker.fake(),
-            block_hash: self.stacks_genesis_block.block_hash,
-            aggregate_key: PublicKey::from(self.aggregated_signer.keypair.public_key()).into(),
-            signer_set,
-            signatures_required: self.signatures_required,
-            address: PrincipalData::from(address).into(),
-        };
-        db.write_rotate_keys_transaction(&event).await.unwrap();
-    }
-
-    // This is all normal happy path things that need to happen in order to
-    // pass validation of a Stacks transaction.
-    pub async fn store_happy_path_data(&mut self, db: &PgStore) {
-        self.store_deposit_tx(db).await;
-        self.store_sweep_tx(db).await;
-        self.store_dkg_shares(db).await;
-        self.store_deposit_request(db).await;
-        self.store_deposit_decisions(db).await;
-        self.store_withdrawal_request(db).await;
     }
 }
 
@@ -818,7 +481,7 @@ pub struct SignerUtxoVersions {
 }
 
 impl TestSweepSetup2 {
-    /// Construct a new TestSweepSetup
+    /// Construct a new TestSweepSetup2
     ///
     /// This is done as follows:
     /// 1. Generating a new "signer" and "depositor" objects that control
@@ -1474,6 +1137,18 @@ impl TestSweepSetup2 {
             address: PrincipalData::from(address).into(),
         };
         db.write_rotate_keys_transaction(&event).await.unwrap();
+    }
+
+    /// Store the data that needs to be in the database for a
+    /// complete-deposit contract call for the first deposit to pass
+    /// validation. The sweep transaction must have been confirmed.
+    pub async fn store_happy_path_data(&self, db: &PgStore) {
+        self.store_deposit_txs(db).await;
+        self.store_sweep_tx(db).await;
+        self.store_dkg_shares(db).await;
+        self.store_deposit_request(db).await;
+        self.store_deposit_decisions(db).await;
+        self.store_withdrawal_requests(db).await;
     }
 }
 

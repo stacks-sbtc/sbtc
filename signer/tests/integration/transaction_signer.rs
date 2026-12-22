@@ -30,7 +30,6 @@ use test_case::test_case;
 use signer::bitcoin::op_return::OpReturnVersion;
 use signer::bitcoin::utxo::RequestRef;
 use signer::bitcoin::utxo::Requests;
-use signer::bitcoin::utxo::SignerUtxoKeySet;
 use signer::bitcoin::utxo::UnsignedTransaction;
 use signer::bitcoin::validation::TxRequestIds;
 use signer::context::Context as _;
@@ -53,6 +52,7 @@ use signer::storage::model::BitcoinBlockRef;
 use signer::storage::model::BitcoinTxId;
 use signer::storage::model::BitcoinTxSigHash;
 use signer::storage::model::DkgSharesStatus;
+use signer::storage::model::KeySetVersion;
 use signer::storage::model::SigHash;
 use signer::storage::model::StacksBlockHash;
 use signer::storage::model::StacksTxId;
@@ -71,7 +71,6 @@ use crate::containers::BitcoinContainerExt as _;
 use crate::setup::SweepAmounts;
 use crate::setup::SweepRequestKind;
 use crate::setup::TestSignerSet;
-use crate::setup::TestSweepSetup;
 use crate::setup::TestSweepSetup2;
 use crate::setup::backfill_bitcoin_blocks;
 use crate::setup::fetch_canonical_bitcoin_blockchain;
@@ -114,12 +113,19 @@ async fn signing_set_validation_check_for_stacks_transactions() {
 
     // This confirms a deposit transaction, and has a nice helper function
     // for storing a real deposit.
-    let mut setup = TestSweepSetup::new_setup(bitcoin.get_client(), faucet, 10000, &mut rng);
+    let signers = TestSignerSet::new_with_threshold(&mut rng, 7, 2);
+    let amounts = SweepAmounts {
+        amount: 10_000,
+        max_fee: 5_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
+    setup.submit_sweep_tx(faucet);
 
     // Let's get the blockchain data into the database.
     let chain_tip = BitcoinBlockRef {
-        block_hash: setup.sweep_block_hash.into(),
-        block_height: setup.sweep_block_height,
+        block_hash: setup.sweep_tx_info.as_ref().unwrap().block_hash,
+        block_height: setup.sweep_tx_info.as_ref().unwrap().block_height,
     };
     backfill_bitcoin_blocks(&db, rpc, &chain_tip.block_hash).await;
 
@@ -143,7 +149,7 @@ async fn signing_set_validation_check_for_stacks_transactions() {
         context: ctx.clone(),
         context_window: 10000,
         wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-        signer_private_key: setup.aggregated_signer.keypair.secret_key().into(),
+        signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
         dkg_begin_pause: None,
         dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
@@ -222,12 +228,19 @@ async fn signer_rejects_stacks_txns_with_too_high_a_fee(
 
     // This confirms a deposit transaction, and has a nice helper function
     // for storing a real deposit.
-    let mut setup = TestSweepSetup::new_setup(bitcoin.get_client(), faucet, 10000, &mut rng);
+    let signers = TestSignerSet::new_with_threshold(&mut rng, 7, 2);
+    let amounts = SweepAmounts {
+        amount: 10_000,
+        max_fee: 5_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
+    setup.submit_sweep_tx(faucet);
 
     // Let's get the blockchain data into the database.
     let chain_tip = BitcoinBlockRef {
-        block_hash: setup.sweep_block_hash.into(),
-        block_height: setup.sweep_block_height,
+        block_hash: setup.sweep_tx_info.as_ref().unwrap().block_hash,
+        block_height: setup.sweep_tx_info.as_ref().unwrap().block_height,
     };
     backfill_bitcoin_blocks(&db, rpc, &chain_tip.block_hash).await;
 
@@ -251,7 +264,7 @@ async fn signer_rejects_stacks_txns_with_too_high_a_fee(
         context: ctx.clone(),
         context_window: 10000,
         wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-        signer_private_key: setup.aggregated_signer.keypair.secret_key().into(),
+        signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
         dkg_begin_pause: None,
         dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
@@ -320,12 +333,19 @@ async fn signer_rejects_multiple_attempts_in_tenure() {
 
     // This confirms a deposit transaction, and has a nice helper function
     // for storing a real deposit.
-    let mut setup = TestSweepSetup::new_setup(bitcoin.get_client(), faucet, 10000, &mut rng);
+    let signers = TestSignerSet::new_with_threshold(&mut rng, 7, 2);
+    let amounts = SweepAmounts {
+        amount: 10_000,
+        max_fee: 5_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
+    setup.submit_sweep_tx(faucet);
 
     // Let's get the blockchain data into the database.
     let chain_tip = BitcoinBlockRef {
-        block_hash: setup.sweep_block_hash.into(),
-        block_height: setup.sweep_block_height,
+        block_hash: setup.sweep_tx_info.as_ref().unwrap().block_hash,
+        block_height: setup.sweep_tx_info.as_ref().unwrap().block_height,
     };
     backfill_bitcoin_blocks(&db, rpc, &chain_tip.block_hash).await;
 
@@ -349,7 +369,7 @@ async fn signer_rejects_multiple_attempts_in_tenure() {
         context: ctx.clone(),
         context_window: 10000,
         wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-        signer_private_key: setup.aggregated_signer.keypair.secret_key().into(),
+        signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
         dkg_begin_pause: None,
         dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
@@ -446,11 +466,18 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
     let faucet = &bitcoin.get_faucet();
 
     // Create a test setup with a confirmed deposit transaction
-    let setup = TestSweepSetup::new_setup(bitcoin.get_client(), faucet, 10000, &mut rng);
+    let signers = TestSignerSet::new_with_threshold(&mut rng, 7, 2);
+    let amounts = SweepAmounts {
+        amount: 10_000,
+        max_fee: 5_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
+    setup.submit_sweep_tx(faucet);
 
     // Build the test context with mocked clients. The signer is the
     // setup's aggregated signer, whose votes the setup stores.
-    let signer_private_key = setup.aggregated_signer.keypair.secret_key().into();
+    let signer_private_key = setup.signers.private_key();
     let ctx = TestContext::builder()
         .with_storage(db.clone())
         .with_mocked_clients()
@@ -462,20 +489,20 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
     ctx.state().update_current_limits(SbtcLimits::unlimited());
     // Backfill the blockchain data into the database
     let chain_tip = BitcoinBlockRef {
-        block_hash: setup.sweep_block_hash.into(),
-        block_height: setup.sweep_block_height,
+        block_hash: setup.sweep_tx_info.as_ref().unwrap().block_hash,
+        block_height: setup.sweep_tx_info.as_ref().unwrap().block_height,
     };
     backfill_bitcoin_blocks(&db, rpc, &chain_tip.block_hash).await;
     let bitcoin_block = db.get_bitcoin_block(&chain_tip.block_hash).await.unwrap();
 
-    let public_aggregate_key = setup.aggregated_signer.keypair.public_key().into();
+    let public_aggregate_key = setup.signers.aggregate_key();
 
     // // Fill the signer's UTXO in the database
     fill_signers_utxo(&db, bitcoin_block.unwrap(), &public_aggregate_key, &mut rng).await;
 
     // Store the necessary data for passing validation
     setup.store_stacks_genesis_block(&db).await;
-    setup.store_deposit_tx(&db).await;
+    setup.store_deposit_txs(&db).await;
     setup.store_dkg_shares(&db).await;
     setup.store_rotate_keys_event(&db).await;
     setup.store_deposit_request(&db).await;
@@ -503,7 +530,7 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
         context: ctx.clone(),
         context_window: 10000,
         wsts_state_machines: LruCache::new(NonZeroUsize::new(100).unwrap()),
-        signer_private_key: setup.aggregated_signer.keypair.secret_key().into(),
+        signer_private_key: setup.signers.private_key(),
         last_presign_block: None,
         dkg_begin_pause: None,
         dkg_verification_state_machines: LruCache::new(NonZeroUsize::new(5).unwrap()),
@@ -512,7 +539,7 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
     };
 
     let sbtc_requests: TxRequestIds = TxRequestIds {
-        deposits: vec![setup.deposit_request.outpoint],
+        deposits: vec![setup.deposits[0].1.outpoint],
         withdrawals: vec![],
     };
 
@@ -523,7 +550,7 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
     };
 
     let sbtc_state = signer::bitcoin::utxo::SignerBtcState {
-        output_key_set: SignerUtxoKeySet::V1(setup.aggregated_signer.keypair.public_key().into()),
+        output_key_set: setup.signers.utxo_key_set(KeySetVersion::V1),
         utxo: ctx
             .get_storage()
             .get_signer_utxo(&chain_tip.block_hash)
@@ -540,7 +567,7 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
     // to obtain the sighashes and corresponding txid that should
     // be stored in the database
     let unsigned_tx = UnsignedTransaction::new(
-        Requests::new(vec![RequestRef::Deposit(&setup.deposit_request)]),
+        Requests::new(vec![RequestRef::Deposit(&setup.deposits[0].1)]),
         &sbtc_state,
     )
     .unwrap();

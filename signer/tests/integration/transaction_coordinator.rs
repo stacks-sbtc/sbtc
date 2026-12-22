@@ -177,7 +177,6 @@ use crate::setup::IntoEmilyTestingConfig as _;
 use crate::setup::SweepAmounts;
 use crate::setup::SweepRequestKind;
 use crate::setup::TestSignerSet;
-use crate::setup::TestSweepSetup;
 use crate::setup::TestSweepSetup2;
 use crate::setup::WithdrawalTriple;
 use crate::setup::backfill_bitcoin_blocks;
@@ -399,10 +398,17 @@ async fn process_complete_deposit() {
     let rpc = bitcoin.rpc();
     let faucet = &bitcoin.get_faucet();
 
-    let setup = TestSweepSetup::new_setup(bitcoin.get_client(), faucet, 1_000_000, &mut rng);
+    let signers = TestSignerSet::new(&mut rng);
+    let amounts = SweepAmounts {
+        amount: 1_000_000,
+        max_fee: 500_000,
+        kind: SweepRequestKind::DepositV1,
+    };
+    let mut setup = TestSweepSetup2::new_setup(signers, bitcoin.get_client(), faucet, &[amounts]);
+    setup.submit_sweep_tx(faucet);
 
-    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash).await;
-    setup.store_deposit_tx(&db).await;
+    backfill_bitcoin_blocks(&db, rpc, &setup.sweep_block_hash().unwrap()).await;
+    setup.store_deposit_txs(&db).await;
     setup.store_sweep_tx(&db).await;
     setup.store_dkg_shares(&db).await;
     setup.store_deposit_request(&db).await;
@@ -413,7 +419,7 @@ async fn process_complete_deposit() {
         block_hash: Faker.fake_with_rng(&mut OsRng),
         block_height: Faker.fake_with_rng(&mut OsRng),
         parent_hash: Faker.fake_with_rng(&mut OsRng),
-        bitcoin_anchor: setup.sweep_block_hash.into(),
+        bitcoin_anchor: setup.sweep_block_hash().unwrap(),
     };
     db.write_stacks_block(&stacks_block).await.unwrap();
 
@@ -484,7 +490,7 @@ async fn process_complete_deposit() {
 
     // Ensure we have a signers UTXO (as a donation, to not mess with the current
     // temporary `get_swept_deposit_requests` implementation)
-    push_utxo_donation(&context, &aggregate_key, &setup.sweep_block_hash).await;
+    push_utxo_donation(&context, &aggregate_key, &setup.sweep_block_hash().unwrap()).await;
 
     assert_eq!(
         context
@@ -531,7 +537,7 @@ async fn process_complete_deposit() {
         .await;
 
     // Get the private key of the coordinator of the signer set.
-    let private_key = select_coordinator(&setup.sweep_block_hash.into(), &signer_info);
+    let private_key = select_coordinator(&setup.sweep_block_hash().unwrap(), &signer_info);
     let config = context.config_mut();
     config.signer.bootstrap_signing_set = signer_info
         .first()
