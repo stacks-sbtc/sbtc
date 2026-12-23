@@ -626,6 +626,7 @@ async fn update_deposits(
 }
 
 const OP_DROP: u8 = opcodes::OP_DROP.to_u8();
+const OP_VERIFY: u8 = opcodes::OP_VERIFY.to_u8();
 const OP_CHECKSIG: u8 = opcodes::OP_CHECKSIG.to_u8();
 const OP_CHECKSIGADD: u8 = opcodes::OP_CHECKSIGADD.to_u8();
 const OP_NUMEQUAL: u8 = opcodes::OP_NUMEQUAL.to_u8();
@@ -648,14 +649,35 @@ fn sorted_sha256(mut pubkeys: Vec<[u8; 32]>) -> String {
 /// Parse the reclaim script to extract the pubkeys and hash them with sha256 in
 /// an order-independent way.
 /// Currently supports the sBTC Bridge, Leather and Asigna reclaim scripts.
+///
+/// The lock time check in these scripts can be followed by either `OP_DROP`
+/// or `OP_VERIFY`. The latter is what Miniscript generates, where the
+/// supported scripts are:
+///
+/// * `and_v(v:older(<lock-time>),pk(<key>))`
+/// * `and_v(v:older(<lock-time>),multi_a(<threshold>,<keys>))`
+///
+/// The hash depends only on the public keys, so both forms have the same
+/// hash when they have the same keys.
+///
+/// # Notes
+///
+/// Multi-sig scripts are only recognized when the threshold is at most 16,
+/// since larger numbers do not have their own opcode in bitcoin script.
+/// This function returns `None` for scripts with a larger threshold.
 fn extract_reclaim_pubkeys_hash(reclaim_script: &ScriptBuf) -> Option<String> {
     let reclaim = ReclaimScriptInputs::parse(reclaim_script).ok()?;
 
     match reclaim.user_script().as_bytes() {
         // The reclaim script used by sBTC Bridge and Leather.
-        [OP_DROP, OP_PUSHBYTES_32, pubkey @ .., OP_CHECKSIG] => Some(vec![pubkey.try_into().ok()?]),
+        [
+            OP_DROP | OP_VERIFY,
+            OP_PUSHBYTES_32,
+            pubkey @ ..,
+            OP_CHECKSIG,
+        ] => Some(vec![pubkey.try_into().ok()?]),
         // The multi-sig reclaim script used by Asigna.
-        [OP_DROP, keys_data @ .., OP_NUMEQUAL] => {
+        [OP_DROP | OP_VERIFY, keys_data @ .., OP_NUMEQUAL] => {
             // keys_data is a composed like below:
             // [OP_PUSHBYTES_32, pubkey1, OP_CHECKSIG,
             //  OP_PUSHBYTES_32, pubkey2, OP_CHECKSIGADD,
@@ -715,22 +737,27 @@ fn validate_reclaim_pubkeys(reclaim_pubkeys: &str) -> Result<Vec<[u8; 32]>, Erro
 mod tests {
     use super::*;
     use bitcoin::{
+        Opcode,
         key::rand::rngs::OsRng,
         secp256k1::{SECP256K1, SecretKey},
     };
     use test_case::test_case;
 
-    fn make_reclaim_script(pubkey: &[u8; 32]) -> ScriptBuf {
+    /// Make the part of a single key reclaim script that follows the lock
+    /// time check, starting with the given opcode.
+    fn make_reclaim_script(opcode: Opcode, pubkey: &[u8; 32]) -> ScriptBuf {
         ScriptBuf::builder()
-            .push_opcode(opcodes::OP_DROP)
+            .push_opcode(opcode)
             .push_slice(pubkey)
             .push_opcode(opcodes::OP_CHECKSIG)
             .into_script()
     }
 
-    fn make_asigna_reclaim_script(pubkeys: &[[u8; 32]]) -> ScriptBuf {
+    /// Make the part of a multi-sig reclaim script that follows the lock
+    /// time check, starting with the given opcode.
+    fn make_asigna_reclaim_script(opcode: Opcode, pubkeys: &[[u8; 32]]) -> ScriptBuf {
         let mut pubkeys_iter = pubkeys.iter();
-        let mut script = ScriptBuf::builder().push_opcode(opcodes::OP_DROP);
+        let mut script = ScriptBuf::builder().push_opcode(opcode);
         script = script
             .push_slice(pubkeys_iter.next().unwrap())
             .push_opcode(opcodes::OP_CHECKSIG);
@@ -748,19 +775,21 @@ mod tests {
         script.into_script()
     }
 
-    #[test]
-    fn test_parse_bridge_reclaim_pubkey_two_ways() {
+    #[test_case(opcodes::OP_DROP; "op-drop")]
+    #[test_case(opcodes::OP_VERIFY; "op-verify")]
+    fn test_parse_bridge_reclaim_pubkey_two_ways(opcode: Opcode) {
         let secret_key = SecretKey::new(&mut OsRng);
         let pubkey = secret_key.x_only_public_key(SECP256K1).0.serialize();
-        let reclaim_script = ReclaimScriptInputs::try_new(14, make_reclaim_script(&pubkey))
+        let reclaim_script = ReclaimScriptInputs::try_new(14, make_reclaim_script(opcode, &pubkey))
             .unwrap()
             .reclaim_script();
         let pubkey_from_script = extract_reclaim_pubkeys_hash(&reclaim_script).unwrap();
         assert_eq!(pubkey_from_script, hex::encode(Sha256::digest(pubkey)));
     }
 
-    #[test]
-    fn test_parse_asigna_reclaim_pubkey_two_ways() {
+    #[test_case(opcodes::OP_DROP; "op-drop")]
+    #[test_case(opcodes::OP_VERIFY; "op-verify")]
+    fn test_parse_asigna_reclaim_pubkey_two_ways(opcode: Opcode) {
         let mut pubkeys: Vec<[u8; 32]> = (0..3)
             .map(|_| {
                 SecretKey::new(&mut OsRng)
@@ -770,9 +799,10 @@ mod tests {
             })
             .collect();
 
-        let reclaim_script = ReclaimScriptInputs::try_new(14, make_asigna_reclaim_script(&pubkeys))
-            .unwrap()
-            .reclaim_script();
+        let reclaim_script =
+            ReclaimScriptInputs::try_new(14, make_asigna_reclaim_script(opcode, &pubkeys))
+                .unwrap()
+                .reclaim_script();
         let pubkey_from_script = extract_reclaim_pubkeys_hash(&reclaim_script).unwrap();
 
         pubkeys.sort();
@@ -784,8 +814,9 @@ mod tests {
         assert_eq!(expected_hash, pubkey_from_script);
     }
 
-    #[test]
-    fn test_parse_unknown_reclaim_pubkey() {
+    #[test_case(opcodes::OP_DROP; "op-drop")]
+    #[test_case(opcodes::OP_VERIFY; "op-verify")]
+    fn test_parse_unknown_reclaim_pubkey(opcode: Opcode) {
         let pubkeys: Vec<[u8; 32]> = (0..3)
             .map(|_| {
                 SecretKey::new(&mut OsRng)
@@ -795,7 +826,7 @@ mod tests {
             })
             .collect();
 
-        let mut script = make_asigna_reclaim_script(&pubkeys);
+        let mut script = make_asigna_reclaim_script(opcode, &pubkeys);
         // Add some trailing script
         script.push_opcode(opcodes::OP_HASH256);
         script.push_opcode(opcodes::OP_NUMEQUAL);
@@ -806,10 +837,11 @@ mod tests {
         assert!(extract_reclaim_pubkeys_hash(&reclaim_script).is_none());
     }
 
-    #[test]
-    fn test_parse_no_reclaim_pubkey() {
+    #[test_case(opcodes::OP_DROP; "op-drop")]
+    #[test_case(opcodes::OP_VERIFY; "op-verify")]
+    fn test_parse_no_reclaim_pubkey(opcode: Opcode) {
         let script = ScriptBuf::builder()
-            .push_opcode(opcodes::OP_DROP)
+            .push_opcode(opcode)
             .push_opcode(opcodes::OP_PUSHNUM_1)
             .push_opcode(opcodes::OP_NUMEQUAL)
             .into_script();
@@ -863,9 +895,52 @@ mod tests {
         assert_eq!(sorted_sha256(pubkeys1), sorted_sha256(pubkeys2));
     }
 
-    #[test_case(vec![[1u8; 32]]; "single-key")]
-    #[test_case(vec![[2u8; 32], [1u8; 32]]; "multi-keys")]
+    /// Check the pubkeys hash of fixed reclaim scripts, so that we do not
+    /// rely on our own script builders matching what wallets construct.
+    ///
+    /// The `OP_VERIFY` scripts were compiled by version 12.3.5 of the
+    /// `miniscript` crate from the following, where the lock time is 950:
+    ///
+    /// * `and_v(v:older(950),pk(<key>))`
+    /// * `and_v(v:older(950),multi_a(2,<key1>,<key2>,<key3>))`
+    ///
+    /// The `OP_DROP` scripts differ from these by only that opcode, and must
+    /// have the same hash. The keys in the multi-sig scripts are not sorted,
+    /// but the hash is over the sorted keys.
+    #[test_case("02b603b275201b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078fac", "ec3925bdbd24aa1cfd002f9ccf52f2bc30061721d8841e86c93c087c1fd2bdcb"; "op-drop-single-key")]
+    #[test_case("02b603b269201b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078fac", "ec3925bdbd24aa1cfd002f9ccf52f2bc30061721d8841e86c93c087c1fd2bdcb"; "op-verify-single-key")]
+    #[test_case("02b603b27520c4a51ca195d4b7fe6307de43a6dc7758eb60475fabe82862bc4299350c09c21cac20374bfe83198f423d763ddcad92837229b219117750cf8eee106f59f09ebac157ba20b08d2faade97ce5b7159fc49ed3a98ebfde9dcfe70ba6aaa614da225f4fcf8a6ba529c", "160f70c616284dbbadd31121d80701e95c0d3d65583a2922423a2c3a8fc41f55"; "op-drop-multi-keys")]
+    #[test_case("02b603b26920c4a51ca195d4b7fe6307de43a6dc7758eb60475fabe82862bc4299350c09c21cac20374bfe83198f423d763ddcad92837229b219117750cf8eee106f59f09ebac157ba20b08d2faade97ce5b7159fc49ed3a98ebfde9dcfe70ba6aaa614da225f4fcf8a6ba529c", "160f70c616284dbbadd31121d80701e95c0d3d65583a2922423a2c3a8fc41f55"; "op-verify-multi-keys")]
+    fn test_reclaim_pubkeys_hash_is_stable(reclaim_script: &str, expected_hash: &str) {
+        let reclaim_script = ScriptBuf::from_hex(reclaim_script).unwrap();
+        let pubkeys_hash = extract_reclaim_pubkeys_hash(&reclaim_script).unwrap();
+        assert_eq!(pubkeys_hash, expected_hash);
+    }
+
+    /// Only `OP_DROP` and `OP_VERIFY` are recognized after the lock time
+    /// check, even if the rest of the script is one that we know.
+    #[test]
+    fn test_parse_unknown_opcode_after_lock_time() {
+        let pubkeys = [[1u8; 32], [2u8; 32]];
+        let user_scripts = [
+            make_reclaim_script(opcodes::OP_NOP, &pubkeys[0]),
+            make_asigna_reclaim_script(opcodes::OP_NOP, &pubkeys),
+        ];
+
+        for user_script in user_scripts {
+            let reclaim_script = ReclaimScriptInputs::try_new(14, user_script)
+                .unwrap()
+                .reclaim_script();
+            assert!(extract_reclaim_pubkeys_hash(&reclaim_script).is_none());
+        }
+    }
+
+    #[test_case(opcodes::OP_DROP, vec![[1u8; 32]]; "op-drop-single-key")]
+    #[test_case(opcodes::OP_DROP, vec![[2u8; 32], [1u8; 32]]; "op-drop-multi-keys")]
+    #[test_case(opcodes::OP_VERIFY, vec![[1u8; 32]]; "op-verify-single-key")]
+    #[test_case(opcodes::OP_VERIFY, vec![[2u8; 32], [1u8; 32]]; "op-verify-multi-keys")]
     fn test_validate_reclaim_pubkeys_hash_matches_extract_reclaim_pubkeys_hash(
+        opcode: Opcode,
         pubkeys: Vec<[u8; 32]>,
     ) {
         let pubkeys_hex: String = pubkeys
@@ -877,8 +952,8 @@ mod tests {
         let query_pubkeys_hash = sorted_sha256(validated_pubkeys);
 
         let user_script = match pubkeys.len() {
-            1 => make_reclaim_script(pubkeys.first().unwrap()),
-            _ => make_asigna_reclaim_script(&pubkeys),
+            1 => make_reclaim_script(opcode, pubkeys.first().unwrap()),
+            _ => make_asigna_reclaim_script(opcode, &pubkeys),
         };
         let reclaim_script = ReclaimScriptInputs::try_new(14, user_script)
             .unwrap()
