@@ -746,11 +746,17 @@ async fn get_deposits_for_reclaim_pubkeys() {
 
     let mut expected_pubkey_data: HashMap<String, Vec<DepositInfo>> = HashMap::new();
     let mut create_requests: Vec<CreateDepositRequestBody> = Vec::new();
-    for pubkeys in reclaim_pubkeys.iter() {
+    // The lock time check in a reclaim script can be followed by either of
+    // these opcodes, where OP_VERIFY is the one that Miniscript uses. The
+    // deposits for both forms should be returned in the same lookup.
+    let reclaim_script_params = reclaim_pubkeys
+        .iter()
+        .flat_map(|pubkeys| [opcodes::OP_DROP, opcodes::OP_VERIFY].map(|opcode| (pubkeys, opcode)));
+    for (pubkeys, opcode) in reclaim_script_params {
         let mut iter = pubkeys.iter();
         let pubkey = iter.next().unwrap();
         let mut reclaim_user_script = ScriptBuf::builder()
-            .push_opcode(opcodes::OP_DROP)
+            .push_opcode(opcode)
             .push_slice(pubkey)
             .push_opcode(opcodes::OP_CHECKSIG);
 
@@ -825,7 +831,10 @@ async fn get_deposits_for_reclaim_pubkeys() {
         }
         // Add the pubkey data to the pubkey data hashmap that stores what
         // we expect to see from the pubkey.
-        expected_pubkey_data.insert(pubkey, expected_deposit_infos.clone());
+        expected_pubkey_data
+            .entry(pubkey)
+            .or_default()
+            .extend(expected_deposit_infos);
     }
 
     // The size of the chunks to grab from the api.
