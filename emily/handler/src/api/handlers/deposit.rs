@@ -659,6 +659,12 @@ fn sorted_sha256(mut pubkeys: Vec<[u8; 32]>) -> String {
 ///
 /// The hash depends only on the public keys, so both forms have the same
 /// hash when they have the same keys.
+///
+/// # Notes
+///
+/// Multi-sig scripts are only recognized when the threshold is at most 16,
+/// since larger numbers do not have their own opcode in bitcoin script.
+/// This function returns `None` for scripts with a larger threshold.
 fn extract_reclaim_pubkeys_hash(reclaim_script: &ScriptBuf) -> Option<String> {
     let reclaim = ReclaimScriptInputs::parse(reclaim_script).ok()?;
 
@@ -887,6 +893,28 @@ mod tests {
         let pubkeys1: Vec<[u8; 32]> = vec![[2u8; 32], [1u8; 32]];
         let pubkeys2: Vec<[u8; 32]> = vec![[1u8; 32], [2u8; 32]];
         assert_eq!(sorted_sha256(pubkeys1), sorted_sha256(pubkeys2));
+    }
+
+    /// Check the pubkeys hash of fixed reclaim scripts, so that we do not
+    /// rely on our own script builders matching what wallets construct.
+    ///
+    /// The `OP_VERIFY` scripts were compiled by version 12.3.5 of the
+    /// `miniscript` crate from the following, where the lock time is 950:
+    ///
+    /// * `and_v(v:older(950),pk(<key>))`
+    /// * `and_v(v:older(950),multi_a(2,<key1>,<key2>,<key3>))`
+    ///
+    /// The `OP_DROP` scripts differ from these by only that opcode, and must
+    /// have the same hash. The keys in the multi-sig scripts are not sorted,
+    /// but the hash is over the sorted keys.
+    #[test_case("02b603b275201b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078fac", "ec3925bdbd24aa1cfd002f9ccf52f2bc30061721d8841e86c93c087c1fd2bdcb"; "op-drop-single-key")]
+    #[test_case("02b603b269201b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078fac", "ec3925bdbd24aa1cfd002f9ccf52f2bc30061721d8841e86c93c087c1fd2bdcb"; "op-verify-single-key")]
+    #[test_case("02b603b27520c4a51ca195d4b7fe6307de43a6dc7758eb60475fabe82862bc4299350c09c21cac20374bfe83198f423d763ddcad92837229b219117750cf8eee106f59f09ebac157ba20b08d2faade97ce5b7159fc49ed3a98ebfde9dcfe70ba6aaa614da225f4fcf8a6ba529c", "160f70c616284dbbadd31121d80701e95c0d3d65583a2922423a2c3a8fc41f55"; "op-drop-multi-keys")]
+    #[test_case("02b603b26920c4a51ca195d4b7fe6307de43a6dc7758eb60475fabe82862bc4299350c09c21cac20374bfe83198f423d763ddcad92837229b219117750cf8eee106f59f09ebac157ba20b08d2faade97ce5b7159fc49ed3a98ebfde9dcfe70ba6aaa614da225f4fcf8a6ba529c", "160f70c616284dbbadd31121d80701e95c0d3d65583a2922423a2c3a8fc41f55"; "op-verify-multi-keys")]
+    fn test_reclaim_pubkeys_hash_is_stable(reclaim_script: &str, expected_hash: &str) {
+        let reclaim_script = ScriptBuf::from_hex(reclaim_script).unwrap();
+        let pubkeys_hash = extract_reclaim_pubkeys_hash(&reclaim_script).unwrap();
+        assert_eq!(pubkeys_hash, expected_hash);
     }
 
     /// Only `OP_DROP` and `OP_VERIFY` are recognized after the lock time
