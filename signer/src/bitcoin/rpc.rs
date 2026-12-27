@@ -1,5 +1,7 @@
 //! Contains client wrappers for bitcoin core and electrum.
 
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{TcpStream, ToSocketAddrs as _};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -364,6 +366,225 @@ impl TryFrom<&BitcoinCoreClientParams> for BitcoinCoreClient {
     }
 }
 
+/// Minimal HTTP/1.1 JSON-RPC transport that sends the URL's original host (domain name or
+/// literal IP) in the `Host` header instead of the resolved `SocketAddr` IP used by
+/// `jsonrpc 0.18`'s `SimpleHttpTransport`.
+#[derive(Debug, Clone)]
+struct HostHeaderHttpTransport {
+    connect_target: String,
+    host_header: String,
+    path: String,
+    basic_auth: String,
+    timeout: Duration,
+}
+
+impl HostHeaderHttpTransport {
+    fn new(
+        url: &str,
+        username: String,
+        password: String,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        let parsed = Url::parse(url).map_err(Error::InvalidUrl)?;
+        let host_header = format_host_header(&parsed)?;
+        let port = parsed.port_or_known_default().unwrap_or(8332);
+        let raw_host = parsed
+            .host_str()
+            .ok_or(Error::InvalidUrl(url::ParseError::EmptyHost))?;
+        let connect_target = if raw_host.contains(':') && !raw_host.starts_with('[') {
+            format!("[{raw_host}]:{port}")
+        } else {
+            format!("{raw_host}:{port}")
+        };
+        let path = match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_string(),
+        };
+        let creds = format!("{username}:{password}");
+        let basic_auth = format!("Basic {}", encode_base64(creds.as_bytes()));
+
+        Ok(Self {
+            connect_target,
+            host_header,
+            path,
+            basic_auth,
+            timeout,
+        })
+    }
+
+    fn send_json<R>(&self, req: &impl serde::Serialize) -> Result<R, JsonRpcError>
+    where
+        R: for<'a> serde::de::Deserialize<'a>,
+    {
+        let body = serde_json::to_vec(req).map_err(JsonRpcError::Json)?;
+        let addrs: Vec<_> = self
+            .connect_target
+            .to_socket_addrs()
+            .map_err(|e| JsonRpcError::Transport(Box::new(e)))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(JsonRpcError::Transport(Box::new(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("could not resolve {}", self.connect_target),
+            ))));
+        }
+
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, self.timeout) {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut stream = connected.ok_or_else(|| {
+            JsonRpcError::Transport(Box::new(last_err.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("could not connect to {}", self.connect_target),
+                )
+            })))
+        })?;
+        stream
+            .set_read_timeout(Some(self.timeout))
+            .map_err(|e| JsonRpcError::Transport(Box::new(e)))?;
+        stream
+            .set_write_timeout(Some(self.timeout))
+            .map_err(|e| JsonRpcError::Transport(Box::new(e)))?;
+
+        write!(
+            stream,
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAuthorization: {}\r\nConnection: close\r\n\r\n",
+            self.path,
+            self.host_header,
+            body.len(),
+            self.basic_auth,
+        )
+        .and_then(|()| stream.write_all(&body))
+        .and_then(|()| stream.flush())
+        .map_err(|e| JsonRpcError::Transport(Box::new(e)))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader
+            .read_line(&mut status_line)
+            .map_err(|e| JsonRpcError::Transport(Box::new(e)))?;
+
+        let status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| {
+                JsonRpcError::Transport(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("malformed HTTP status line: {}", status_line.trim()),
+                )))
+            })?;
+
+        let mut content_length: Option<usize> = None;
+        loop {
+            let mut line = String::new();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| JsonRpcError::Transport(Box::new(e)))?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse::<usize>().ok();
+            }
+        }
+
+        let resp_bytes = match content_length {
+            Some(len) => {
+                let mut buf = vec![0u8; len];
+                reader
+                    .read_exact(&mut buf)
+                    .map_err(|e| JsonRpcError::Transport(Box::new(e)))?;
+                buf
+            }
+            None => {
+                let mut buf = Vec::new();
+                reader
+                    .read_to_end(&mut buf)
+                    .map_err(|e| JsonRpcError::Transport(Box::new(e)))?;
+                buf
+            }
+        };
+
+        // Bitcoin Core returns JSON-RPC error bodies with HTTP 500; try parsing JSON first
+        // before falling back to an HTTP status error, matching jsonrpc's SimpleHttpTransport.
+        match serde_json::from_slice::<R>(&resp_bytes) {
+            Ok(parsed) => Ok(parsed),
+            Err(json_err) if status_code != 200 => Err(JsonRpcError::Transport(Box::new(
+                std::io::Error::other(format!("HTTP {status_code}: {json_err}")),
+            ))),
+            Err(json_err) => Err(JsonRpcError::Json(json_err)),
+        }
+    }
+}
+
+impl jsonrpc::Transport for HostHeaderHttpTransport {
+    fn send_request(&self, req: jsonrpc::Request<'_>) -> Result<jsonrpc::Response, JsonRpcError> {
+        self.send_json(&req)
+    }
+
+    fn send_batch(
+        &self,
+        reqs: &[jsonrpc::Request<'_>],
+    ) -> Result<Vec<jsonrpc::Response>, JsonRpcError> {
+        self.send_json(&reqs)
+    }
+
+    fn fmt_target(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "http://{}{}", self.host_header, self.path)
+    }
+}
+
+fn format_host_header(url: &Url) -> Result<String, Error> {
+    let host = url
+        .host_str()
+        .ok_or(Error::InvalidUrl(url::ParseError::EmptyHost))?;
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    Ok(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    })
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 impl BitcoinCoreClient {
     /// Return a bitcoin-core RPC client. Will error if the URL is an invalid URL.
     ///
@@ -376,14 +597,15 @@ impl BitcoinCoreClient {
         password: String,
         timeout: Duration,
     ) -> Result<Self, Error> {
-        let transport = simple_http::Builder::new()
+        // Validate URL through simple_http first to preserve the existing error variant.
+        let _ = simple_http::Builder::new()
             .url(url)
-            .map_err(|error| Error::BitcoinCoreRpcClient(error, url.to_string()))?
-            .auth(username, Some(password))
-            .timeout(timeout)
-            .build();
+            .map_err(|error| Error::BitcoinCoreRpcClient(error, url.to_string()))?;
 
-        let client = Arc::new(bitcoincore_rpc::Client::from_jsonrpc(transport.into()));
+        let transport = HostHeaderHttpTransport::new(url, username, password, timeout)?;
+        let client = Arc::new(bitcoincore_rpc::Client::from_jsonrpc(
+            bitcoincore_rpc::jsonrpc::Client::with_transport(transport),
+        ));
         Ok(Self { inner: client })
     }
 
@@ -1002,5 +1224,98 @@ mod tests {
         // did for the vin field. Things should validate now.
         tx_info.tx.input.reverse();
         tx_info.validate().unwrap();
+    }
+
+    #[test]
+    fn format_host_header_preserves_domain_and_ipv6() {
+        let with_port = Url::parse("http://btc.example.com:8332/").unwrap();
+        assert_eq!(
+            format_host_header(&with_port).unwrap(),
+            "btc.example.com:8332"
+        );
+
+        let without_port = Url::parse("http://btc.example.com/").unwrap();
+        assert_eq!(
+            format_host_header(&without_port).unwrap(),
+            "btc.example.com"
+        );
+
+        let ipv6 = Url::parse("http://[::1]:18443/").unwrap();
+        assert_eq!(format_host_header(&ipv6).unwrap(), "[::1]:18443");
+    }
+
+    #[test]
+    fn bitcoin_core_client_sends_url_hostname_in_host_header() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut headers = Vec::new();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, val)) = line.split_once(':')
+                    && name.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = val.trim().parse().unwrap();
+                }
+                headers.push(line);
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+
+            let resp = r#"{"result":100,"error":null,"id":1}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            )
+            .unwrap();
+            stream.flush().unwrap();
+            headers
+        });
+
+        let client = BitcoinCoreClient::new(
+            &format!("http://localhost:{port}"),
+            "user".to_string(),
+            "pass".to_string(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let height: u64 = client.inner_client().call("getblockcount", &[]).unwrap();
+        assert_eq!(height, 100);
+
+        let headers = server.join().unwrap();
+        let host_header = headers
+            .iter()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("host")
+                    .then(|| val.trim().to_string())
+            })
+            .expect("request must include a Host header");
+        assert_eq!(host_header, format!("localhost:{port}"));
+
+        let auth_header = headers
+            .iter()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("authorization")
+                    .then(|| val.trim().to_string())
+            })
+            .expect("request must include an Authorization header");
+        assert_eq!(auth_header, "Basic dXNlcjpwYXNz");
     }
 }
