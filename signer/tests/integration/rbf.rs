@@ -13,8 +13,10 @@ mod serial {
     use rand::Rng as _;
     use rand::distributions::Uniform;
     use signer::DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX;
+    use signer::bitcoin::op_return::OpReturnVersion;
     use signer::bitcoin::utxo::DepositRequest;
     use signer::bitcoin::utxo::Fees;
+    use signer::bitcoin::utxo::InputSigners;
     use signer::bitcoin::utxo::RequestRef;
     use signer::bitcoin::utxo::SbtcRequests;
     use signer::bitcoin::utxo::SignerBtcState;
@@ -225,12 +227,14 @@ mod serial {
                 },
                 fee_rate: ctx.initial_fee_rate,
                 last_fees: None,
+                op_return_version: OpReturnVersion::V1,
                 // The value here isn't important, but it matches what happens
                 // in Nakamoto testnet.
                 magic_bytes: *b"T3",
             },
             accept_threshold: failure_threshold,
             num_signers: 2 * failure_threshold,
+            signer_utxo_signers: InputSigners::unconstrained(),
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
         };

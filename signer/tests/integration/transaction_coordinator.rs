@@ -55,6 +55,7 @@ use secp256k1::SECP256K1;
 use signer::MAX_BITCOIN_FEE_RATE;
 use signer::MIN_BITCOIN_FEE_RATE;
 use signer::bitcoin::BitcoinInteract;
+use signer::bitcoin::op_return::OpReturnVersion;
 use signer::bitcoin::poller::BitcoinChainTipPoller;
 use signer::bitcoin::rpc::BitcoinCoreClient;
 use signer::bitcoin::utxo::BASE_WITHDRAWAL_TX_VSIZE;
@@ -62,6 +63,8 @@ use signer::bitcoin::utxo::BitcoinInputsOutputs as _;
 use signer::bitcoin::utxo::BitcoinSignerSet;
 use signer::bitcoin::utxo::DepositRequest;
 use signer::bitcoin::utxo::Fees;
+use signer::bitcoin::utxo::InputSigners;
+use signer::bitcoin::utxo::RequestRef;
 use signer::bitcoin::utxo::SOLO_DEPOSIT_TX_VSIZE;
 use signer::bitcoin::utxo::SignerUtxoKeySet;
 use signer::bitcoin::utxo::TxDeconstructor as _;
@@ -80,6 +83,7 @@ use signer::stacks::api::StacksInteract;
 use signer::stacks::wallet::SignerWallet;
 use signer::storage::model::BitcoinBlockHeight;
 use signer::storage::model::KeyRotationEvent;
+use signer::storage::model::KeySetVersion;
 use signer::storage::model::StacksBlockRef;
 use signer::storage::model::WithdrawalTxOutput;
 use signer::testing::btc::build_emily_request;
@@ -101,8 +105,9 @@ use testing_emily_client::apis::withdrawal_api;
 use testing_emily_client::models::Chainstate;
 use testing_emily_client::models::WithdrawalStatus as TestingEmilyWithdrawalStatus;
 
-use sbtc::WITHDRAWAL_MIN_CONFIRMATIONS;
 use signer::WITHDRAWAL_BLOCKS_EXPIRY;
+use signer::WITHDRAWAL_FINALITY_MIN_BITCOIN_BLOCKS;
+use signer::WITHDRAWAL_FINALITY_MIN_STACKS_BLOCKS;
 use signer::context::SbtcLimits;
 use signer::context::TxCoordinatorEvent;
 use signer::keys::PrivateKey;
@@ -142,6 +147,7 @@ use signer::emily_client::EmilyClient;
 use signer::error::Error;
 use signer::keys;
 use signer::keys::PublicKey;
+use signer::keys::PublicKeyXOnly;
 use signer::keys::SignerScriptPubKey as _;
 use signer::network;
 use signer::network::in_memory::InMemoryNetwork;
@@ -279,6 +285,27 @@ where
 
     assert_eq!(contract_call.contract_name.as_str(), T::CONTRACT_NAME);
     assert_eq!(contract_call.function_name.as_str(), T::FUNCTION_NAME);
+}
+
+/// Return the Bitcoin txid of the deposit in a `complete-deposit-wrapper`
+/// call.
+///
+/// The contract stores that txid in little-endian order.
+fn completed_deposit_txid(tx: &StacksTransaction) -> Option<model::BitcoinTxId> {
+    let TransactionPayload::ContractCall(call) = &tx.payload else {
+        return None;
+    };
+    if call.function_name.as_str() != CompleteDepositV1::FUNCTION_NAME {
+        return None;
+    }
+    let ClarityValue::Sequence(SequenceData::Buffer(buffer)) = call.function_args.first()? else {
+        return None;
+    };
+    let Ok(mut bytes) = <[u8; 32]>::try_from(buffer.data.as_slice()) else {
+        return None;
+    };
+    bytes.reverse();
+    Some(model::BitcoinTxId::from(bytes))
 }
 
 /// Trait for `IntegrationTestContext` wrappers
@@ -600,9 +627,24 @@ async fn mock_stacks_core<D, B, E>(
     broadcast_stacks_tx: Sender<StacksTransaction>,
 ) {
     ctx.with_stacks_client(|client| {
-        client
-            .expect_get_tenure_info()
-            .returning(move || Box::pin(std::future::ready(Ok(DUMMY_TENURE_INFO.clone()))));
+        // We report the tallest stacks block on the canonical bitcoin
+        // blockchain as the stacks chain tip, so that tests can grow the
+        // stacks blockchain by writing stacks blocks to the database.
+        let tip_db = db.clone();
+        client.expect_get_tenure_info().returning(move || {
+            let db = tip_db.clone();
+            Box::pin(async move {
+                let mut tenure_info = DUMMY_TENURE_INFO.clone();
+                let Some(bitcoin_chain_tip) = db.get_bitcoin_canonical_chain_tip().await? else {
+                    return Ok(tenure_info);
+                };
+                if let Some(stacks_chain_tip) = db.get_stacks_chain_tip(&bitcoin_chain_tip).await? {
+                    tenure_info.tip_block_id = stacks_chain_tip.block_hash;
+                    tenure_info.tip_height = stacks_chain_tip.block_height;
+                }
+                Ok(tenure_info)
+            })
+        });
 
         client.expect_get_block().returning(|_| {
             let response = Ok(NakamotoBlock {
@@ -1934,6 +1976,12 @@ async fn pseudo_random_dkg() {
     // the signers.
     wait_for_tenure_completed(&signers, chain_tip).await;
 
+    signers
+        .iter()
+        .map(|(_, db, _, _)| testing::storage::wait_for_dkg(db, 3))
+        .join_all()
+        .await;
+
     for (_, db, keypair, _) in signers.iter() {
         let count = db.get_encrypted_dkg_shares_count().await.unwrap();
         assert_eq!(count, 3);
@@ -2350,7 +2398,7 @@ async fn sign_bitcoin_transaction() {
 /// ```
 ///
 /// then, once everything is up and running, run the test.
-#[test(tokio::test)]
+#[tokio::test]
 async fn sign_bitcoin_transaction_multiple_locking_keys() {
     let (_, signer_key_pairs): (_, [Keypair; 3]) = testing::wallet::regtest_bootstrap_wallet();
 
@@ -2393,7 +2441,7 @@ async fn sign_bitcoin_transaction_multiple_locking_keys() {
             .with_mocked_stacks_client()
             .modify_settings(|settings| {
                 settings.signer.dkg_min_bitcoin_block_height = Some(dkg_run_two_height.into());
-                settings.signer.bitcoin_processing_delay = Duration::from_millis(200);
+                settings.signer.bitcoin_processing_delay = Duration::from_secs(1);
             })
             .build();
 
@@ -2414,7 +2462,7 @@ async fn sign_bitcoin_transaction_multiple_locking_keys() {
     //   that each coordinator will broadcast a rotate keys transaction.
     // =========================================================================
     let (broadcast_stacks_tx, rx) = tokio::sync::broadcast::channel(10);
-    let stacks_tx_stream = BroadcastStream::new(rx);
+    let mut stacks_tx_stream = BroadcastStream::new(rx);
 
     for (ctx, db, _, _) in signers.iter_mut() {
         let broadcast_stacks_tx = broadcast_stacks_tx.clone();
@@ -2559,6 +2607,9 @@ async fn sign_bitcoin_transaction_multiple_locking_keys() {
         make_deposit_request(&depositor1, amount, utxo, max_fee, signers_public_key);
     rpc.send_raw_transaction(&deposit_tx).unwrap();
 
+    let mut expected_deposit_txids: HashSet<model::BitcoinTxId> =
+        HashSet::from([deposit_tx.compute_txid().into()]);
+
     assert_eq!(deposit_tx.compute_txid(), deposit_request.outpoint.txid);
 
     let body = build_emily_request(&deposit_info, &deposit_tx);
@@ -2675,6 +2726,7 @@ async fn sign_bitcoin_transaction_multiple_locking_keys() {
     let (deposit_tx, _, deposit_info) =
         make_deposit_request(&depositor2, amount, utxo, max_fee, signers_public_key2);
     rpc.send_raw_transaction(&deposit_tx).unwrap();
+    expected_deposit_txids.insert(deposit_tx.compute_txid().into());
 
     let body = build_emily_request(&deposit_info, &deposit_tx);
     deposit_api::create_deposit(emily_client.config(), body)
@@ -2688,6 +2740,7 @@ async fn sign_bitcoin_transaction_multiple_locking_keys() {
     let (deposit_tx, _, deposit_info) =
         make_deposit_request(&depositor1, amount, utxo, max_fee, signers_public_key1);
     rpc.send_raw_transaction(&deposit_tx).unwrap();
+    expected_deposit_txids.insert(deposit_tx.compute_txid().into());
 
     let body = build_emily_request(&deposit_info, &deposit_tx);
     deposit_api::create_deposit(emily_client.config(), body)
@@ -2732,14 +2785,24 @@ async fn sign_bitcoin_transaction_multiple_locking_keys() {
     // - Check that the sweep transaction spend to the signers'
     //   scriptPubKey.
     // =========================================================================
-    let sleep_fut = Sleep::for_secs(5);
-    let broadcast_stacks_txs: Vec<StacksTransaction> = stacks_tx_stream
-        .take_until(sleep_fut)
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let mut broadcast_stacks_txs = Vec::new();
+    let mut completed_deposit_txids = HashSet::new();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while completed_deposit_txids != expected_deposit_txids {
+            let tx = stacks_tx_stream
+                .next()
+                .await
+                .expect("stacks transaction stream ended")
+                .expect("stacks transaction stream lagged");
+
+            if let Some(txid) = completed_deposit_txid(&tx) {
+                completed_deposit_txids.insert(txid);
+            }
+            broadcast_stacks_txs.push(tx);
+        }
+    })
+    .await
+    .expect("timed out waiting for complete-deposit transactions");
 
     let mut complete_deposit_txs: Vec<StacksTransaction> = broadcast_stacks_txs
         .iter()
@@ -2755,19 +2818,8 @@ async fn sign_bitcoin_transaction_multiple_locking_keys() {
     // We should try to mint for each of the three deposits. But since the
     // signers continually submit Stacks transaction for each swept
     // deposit, we need to deduplicate the contract calls before checking.
-    complete_deposit_txs.sort_by_key(|tx| match &tx.payload {
-        // The first argument in the contract call is the transaction ID
-        // of the deposit
-        TransactionPayload::ContractCall(cc) => match cc.function_args.first() {
-            Some(ClarityValue::Sequence(SequenceData::Buffer(buff))) => buff.data.clone(),
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    });
-    complete_deposit_txs.dedup_by_key(|tx| match &tx.payload {
-        TransactionPayload::ContractCall(cc) => cc.function_args.first().cloned(),
-        _ => None,
-    });
+    complete_deposit_txs.sort_by_key(completed_deposit_txid);
+    complete_deposit_txs.dedup_by_key(|tx| completed_deposit_txid(tx));
 
     // We ran DKG twice, so we should observe two distinct rotate-keys
     // contract calls. Since we call rotate keys with each bitcoin block we
@@ -3968,6 +4020,9 @@ async fn test_get_btc_state_with_no_available_sweep_transactions() {
     let db = testing::storage::new_test_database().await;
 
     let context = TestContext::builder()
+        .modify_settings(|settings| {
+            settings.signer.even_fees_block_height = Some(2_u64.into());
+        })
         .with_storage(db.clone())
         .with_mocked_clients()
         .build();
@@ -4100,21 +4155,27 @@ async fn test_get_btc_state_with_no_available_sweep_transactions() {
     );
     assert_eq!(btc_state.fee_rate, 1.3);
     assert_eq!(btc_state.last_fees, None);
+    assert_eq!(btc_state.op_return_version, OpReturnVersion::V1);
     assert_eq!(btc_state.magic_bytes, [b'T', b'3']);
 
     // Let's grab the state again, this time we expect fees from
     // "bitcoin-core" that are too high.
+    let chain_tip_at_activation = model::BitcoinBlockRef {
+        block_height: 2_u64.into(),
+        ..chain_tip
+    };
     let btc_state = coord
-        .get_btc_state(&chain_tip, &signer_set.output_key_set())
+        .get_btc_state(&chain_tip_at_activation, &signer_set.output_key_set())
         .await
         .unwrap();
 
     assert_eq!(btc_state.fee_rate, MAX_BITCOIN_FEE_RATE);
+    assert_eq!(btc_state.op_return_version, OpReturnVersion::V2);
 
     // Let's grab the state one last time, where this time we expect fees
     // from "bitcoin-core" that are too low.
     let btc_state = coord
-        .get_btc_state(&chain_tip, &signer_set.output_key_set())
+        .get_btc_state(&chain_tip_at_activation, &signer_set.output_key_set())
         .await
         .unwrap();
 
@@ -4396,6 +4457,7 @@ fn create_test_setup(
         withdrawal_sender: PrincipalData::from(StacksAddress::burn_address(false)),
         signatures_required,
         client: bitcoin_client.clone(),
+        op_return_version: OpReturnVersion::V1,
     }
 }
 
@@ -5088,29 +5150,69 @@ async fn sign_bitcoin_transaction_withdrawals() {
     }
 
     // =========================================================================
-    // Step 7 - Confirm WITHDRAWAL_MIN_CONFIRMATIONS more blocks so that
-    //          the signers process the withdrawal request.
+    // Step 7 - Checkpoint the withdrawal and confirm the checkpoint so
+    //          that the signers process the withdrawal request.
     // -------------------------------------------------------------------------
-    // - Generate WITHDRAWAL_MIN_CONFIRMATIONS blocks the deposit request.
-    //   This will trigger the block observer to update the database.
+    // - Generate bitcoin blocks on top of the withdrawal request. This
+    //   will trigger the block observer to update the database.
+    // - Start two successor Stacks tenures. The block-commit electing the
+    //   second tenure checkpoints the withdrawal's Stacks ancestry.
+    // - Build the required number of Bitcoin blocks on that checkpoint.
     // - Each RequestDecider process should vote on the withdrawal request
     //   and submit the votes to each other.
     // - The coordinator should submit a sweep transaction with an output
-    //   fulfilling the withdrawal request.
+    //   fulfilling the withdrawal request once there are
+    //   WITHDRAWAL_FINALITY_MIN_BITCOIN_BLOCKS Bitcoin blocks on top of the
+    //   checkpoint.
     // =========================================================================
     let (ctx, _, _, _) = signers.first().unwrap();
-    for _ in 0..WITHDRAWAL_MIN_CONFIRMATIONS - 1 {
+    let mut stacks_block = db
+        .get_stacks_block(&stacks_chain_tip)
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..2 {
         let chain_tip = faucet.generate_block().into();
         wait_for_tenure_completed(&signers, chain_tip).await;
         // The mempool should be empty, since the signers do not act on the
-        // withdrawal unless they've observed WITHDRAWAL_MIN_CONFIRMATIONS
-        // from the chain tip of when the withdrawal request was created.
+        // withdrawal before its Bitcoin checkpoint is confirmed.
         let txids = ctx.bitcoin_client.inner_client().get_raw_mempool().unwrap();
         assert!(txids.is_empty());
+
+        stacks_block = model::StacksBlock {
+            block_hash: Faker.fake_with_rng(&mut OsRng),
+            block_height: stacks_block.block_height + 1,
+            parent_hash: stacks_block.block_hash,
+            bitcoin_anchor: chain_tip,
+        };
+        for (_, db, _, _) in signers.iter() {
+            db.write_stacks_block(&stacks_block).await.unwrap();
+        }
     }
 
-    let chain_tip = faucet.generate_block().into();
-    wait_for_tenure_completed(&signers, chain_tip).await;
+    // The second successor tenure is the checkpoint tenure. Extend it so
+    // that it cannot be skipped under the Stacks signer reorg rules.
+    for _ in 1..WITHDRAWAL_FINALITY_MIN_STACKS_BLOCKS {
+        stacks_block = model::StacksBlock {
+            block_hash: Faker.fake_with_rng(&mut OsRng),
+            block_height: stacks_block.block_height + 1,
+            parent_hash: stacks_block.block_hash,
+            bitcoin_anchor: stacks_block.bitcoin_anchor,
+        };
+        for (_, db, _, _) in signers.iter() {
+            db.write_stacks_block(&stacks_block).await.unwrap();
+        }
+    }
+
+    for confirmation in 1..=WITHDRAWAL_FINALITY_MIN_BITCOIN_BLOCKS {
+        let chain_tip = faucet.generate_block().into();
+        wait_for_tenure_completed(&signers, chain_tip).await;
+
+        if confirmation < WITHDRAWAL_FINALITY_MIN_BITCOIN_BLOCKS {
+            let txids = ctx.bitcoin_client.inner_client().get_raw_mempool().unwrap();
+            assert!(txids.is_empty());
+        }
+    }
 
     let mut txids = ctx.bitcoin_client.inner_client().get_raw_mempool().unwrap();
     assert_eq!(txids.len(), 1);
@@ -5586,11 +5688,16 @@ async fn process_rejected_withdrawal(is_completed: bool, is_in_mempool: bool) {
 }
 
 /// Test that the coordinator doesn't try to sign a complete deposit stacks tx
-/// for a swept deposit if the smart contract consider the deposit confirmed.
-#[test_case(true; "deposit completed")]
-#[test_case(false; "deposit not completed")]
+/// for a swept deposit if the smart contract consider the deposit confirmed,
+/// or if the recipient's contract name is too long for Stacks 4.1.
+#[test_case(true, false; "deposit completed")]
+#[test_case(false, false; "deposit not completed")]
+#[test_case(false, true; "recipient contract name too long")]
 #[tokio::test]
-async fn coordinator_skip_onchain_completed_deposits(deposit_completed: bool) {
+async fn coordinator_skip_onchain_completed_deposits(
+    deposit_completed: bool,
+    long_contract_name: bool,
+) {
     let stack = TestContainersBuilder::start_bitcoin().await;
     let bitcoin = stack.bitcoin().await;
     let rpc = bitcoin.rpc();
@@ -5666,6 +5773,11 @@ async fn coordinator_skip_onchain_completed_deposits(deposit_completed: bool) {
     setup.store_dkg_shares(&db).await;
     setup.store_donation(&db).await;
     setup.store_deposit_txs(&db).await;
+    if long_contract_name {
+        let issuer = StacksAddress::burn_address(false);
+        let recipient = format!("{issuer}.{}", "a".repeat(41));
+        setup.deposits[0].0.recipient = PrincipalData::parse(&recipient).unwrap();
+    }
     setup.store_deposit_request(&db).await;
     setup.store_deposit_decisions(&db).await;
     setup.store_sweep_tx(&db).await;
@@ -5733,7 +5845,7 @@ async fn coordinator_skip_onchain_completed_deposits(deposit_completed: bool) {
 
     let network_msg = tokio::time::timeout(signing_round_max_duration, fake_signer.receive()).await;
 
-    if deposit_completed {
+    if deposit_completed || long_contract_name {
         network_msg.expect_err("expected timeout, got something instead");
     } else {
         let network_msg = network_msg.expect("failed to get a msg").unwrap();
@@ -5777,6 +5889,10 @@ mod get_eligible_pending_withdrawal_requests {
         >,
         SignerNetworkInstance,
     >;
+
+    fn withdrawal_finality_height(height: u64) -> Option<BitcoinBlockHeight> {
+        Some(height.into())
+    }
 
     /// Creates [`WithdrawalSigner`]s for each vote in the provided slice,
     /// zipped together with the signer keys from the provided
@@ -5894,7 +6010,7 @@ mod get_eligible_pending_withdrawal_requests {
         num_expected_results: usize,
         expiry_window: u64,
         expiry_buffer: u64,
-        min_confirmations: u64,
+        withdrawal_finality_height: Option<BitcoinBlockHeight>,
         at_block_height: BitcoinBlockHeight,
     }
 
@@ -5909,7 +6025,7 @@ mod get_eligible_pending_withdrawal_requests {
                 num_expected_results: 1,
                 expiry_window: 24,
                 expiry_buffer: 0,
-                min_confirmations: 0,
+                withdrawal_finality_height: withdrawal_finality_height(u64::MAX),
                 at_block_height: 0u64.into(),
             }
         }
@@ -5936,25 +6052,27 @@ mod get_eligible_pending_withdrawal_requests {
         ..Default::default()
     }; "amount_over_per_withdrawal_limit")]
     #[test_case(TestParams {
-        // This case will calculate the confirmations as:
-        // chain_length (10) - min_confirmations (6) = 4 (maximum block height),
-        // at_block_height (5) > 4 (maximum).
+        // The finality height is an exclusive boundary, so a request at
+        // exactly that height is not final.
         chain_length: 10,
-        at_block_height: 5u64.into(),
-        min_confirmations: 6,
+        at_block_height: 3u64.into(),
+        withdrawal_finality_height: withdrawal_finality_height(3),
         num_expected_results: 0,
         ..Default::default()
-    }; "insufficient_confirmations_one_too_few")]
+    }; "request_at_finality_height_is_not_final")]
     #[test_case(TestParams {
-        // This case will calculate the confirmations as:
-        // chain_length (10) - min_confirmations(6) = 4 (maximum block height),
-        // at_block_height (4) <= 4.
+        // A request immediately below the exclusive boundary is final.
         chain_length: 10,
-        at_block_height: 4u64.into(),
-        min_confirmations: 6,
+        at_block_height: 2u64.into(),
+        withdrawal_finality_height: withdrawal_finality_height(3),
         num_expected_results: 1,
         ..Default::default()
-    }; "exact_number_of_confirmations_allowed")]
+    }; "request_below_finality_height_is_final")]
+    #[test_case(TestParams {
+        withdrawal_finality_height: None,
+        num_expected_results: 0,
+        ..Default::default()
+    }; "missing_finality_height_fails_closed")]
     #[test_case(TestParams {
         signature_threshold: 2,
         num_approves: 1,
@@ -6028,6 +6146,7 @@ mod get_eligible_pending_withdrawal_requests {
             bitcoin_chain_tip: &bitcoin_chain_tip,
             stacks_chain_tip: &stacks_chain_tip,
             sbtc_limits: &params.sbtc_limits,
+            withdrawal_finality_height: params.withdrawal_finality_height,
         };
 
         // Create a request below the dust limit.
@@ -6049,7 +6168,6 @@ mod get_eligible_pending_withdrawal_requests {
             &db,
             params.expiry_window,
             params.expiry_buffer,
-            params.min_confirmations,
             &get_requests_params,
         )
         .await
@@ -6330,6 +6448,7 @@ where
             outpoint: req.outpoint,
             max_fee,
             signer_bitmap: BitArray::ZERO,
+            input_signers: InputSigners::unconstrained(),
             amount: *amount,
             deposit_script: deposit_script.clone(),
             reclaim_script_hash: model::TaprootScriptHash::from(&reclaim_script),
@@ -6738,6 +6857,7 @@ async fn construct_and_sign_bitcoin_sbtc_transactions_fee_logic(
             // This test signs with a v1 signer set, and the chain tip
             // below has a random height.
             settings.signer.v2_signing_block_height = Some(u64::MAX.into());
+            settings.signer.even_fees_block_height = Some(u64::MAX.into());
         })
         .build();
 
@@ -6885,9 +7005,43 @@ async fn construct_and_sign_bitcoin_sbtc_transactions_fee_logic(
         }
     }
 
-    // Create more bitcoin blocks to ensure the withdrawals are considered valid
+    // Create two successor tenures and then enough Bitcoin blocks to
+    // confirm the checkpoint created by the second successor tenure.
     let mut bitcoin_chain_tip = bitcoin_block;
-    for _ in 0..WITHDRAWAL_MIN_CONFIRMATIONS {
+    let mut stacks_chain_tip = stacks_block;
+    for _ in 0..2 {
+        bitcoin_chain_tip = model::BitcoinBlock {
+            block_height: bitcoin_chain_tip.block_height + 1,
+            parent_hash: bitcoin_chain_tip.block_hash,
+            ..Faker.fake_with_rng(&mut rng)
+        };
+        storage
+            .write_bitcoin_block(&bitcoin_chain_tip)
+            .await
+            .unwrap();
+
+        stacks_chain_tip = model::StacksBlock {
+            block_hash: Faker.fake_with_rng(&mut rng),
+            block_height: stacks_chain_tip.block_height + 1,
+            parent_hash: stacks_chain_tip.block_hash,
+            bitcoin_anchor: bitcoin_chain_tip.block_hash,
+        };
+        storage.write_stacks_block(&stacks_chain_tip).await.unwrap();
+    }
+
+    // The second successor tenure is the checkpoint tenure. Extend it so
+    // that the withdrawal finality query can use it as a checkpoint.
+    for _ in 1..WITHDRAWAL_FINALITY_MIN_STACKS_BLOCKS {
+        stacks_chain_tip = model::StacksBlock {
+            block_hash: Faker.fake_with_rng(&mut rng),
+            block_height: stacks_chain_tip.block_height + 1,
+            parent_hash: stacks_chain_tip.block_hash,
+            bitcoin_anchor: stacks_chain_tip.bitcoin_anchor,
+        };
+        storage.write_stacks_block(&stacks_chain_tip).await.unwrap();
+    }
+
+    for _ in 0..WITHDRAWAL_FINALITY_MIN_BITCOIN_BLOCKS {
         bitcoin_chain_tip = model::BitcoinBlock {
             block_height: bitcoin_chain_tip.block_height + 1,
             parent_hash: bitcoin_chain_tip.block_hash,
@@ -6900,6 +7054,22 @@ async fn construct_and_sign_bitcoin_sbtc_transactions_fee_logic(
     }
     let bitcoin_chain_tip: model::BitcoinBlockRef = bitcoin_chain_tip.into();
     state.set_bitcoin_chain_tip(bitcoin_chain_tip);
+    state.set_stacks_chain_tip(stacks_chain_tip.clone().into());
+    storage
+        .set_canonical_bitcoin_blockchain(&bitcoin_chain_tip.block_hash)
+        .await
+        .unwrap();
+    let withdrawal_finality_height = storage
+        .get_withdrawal_finality_height(
+            &stacks_chain_tip.block_hash,
+            WITHDRAWAL_FINALITY_MIN_BITCOIN_BLOCKS,
+            bitcoin_chain_tip
+                .block_height
+                .saturating_sub(WITHDRAWAL_BLOCKS_EXPIRY),
+        )
+        .await
+        .unwrap();
+    state.set_withdrawal_finality_height(withdrawal_finality_height);
 
     // Create our coordinator
     let network = network::in_memory::InMemoryNetwork::new();
@@ -6927,7 +7097,7 @@ async fn construct_and_sign_bitcoin_sbtc_transactions_fee_logic(
     let requests = coordinator
         .get_pending_requests(
             &bitcoin_chain_tip,
-            &stacks_block.block_hash,
+            &stacks_chain_tip.block_hash,
             &active_signer_set,
         )
         .await
@@ -6974,6 +7144,301 @@ async fn construct_and_sign_bitcoin_sbtc_transactions_fee_logic(
     } else {
         assert_eq!(expected_deposits.len() + expected_withdrawals.len(), 0);
     }
+
+    testing::storage::drop_db(db).await;
+}
+
+/// Check that the coordinator limits the votes against a transaction by
+/// the key set locking the signers' UTXO, rather than by the current
+/// signer set's threshold, when the two differ.
+///
+/// Both key sets have the same three signers. The deposits are locked by
+/// a 2-of-3 key set, so one vote against leaves each deposit with enough
+/// signers. Whether the deposit with a vote against gets swept depends on
+/// whether the signers' UTXO can tolerate that vote.
+#[test_case(3, false; "signers' UTXO needs every signer")]
+#[test_case(2, true; "signers' UTXO tolerates one vote against")]
+#[tokio::test]
+async fn pending_requests_use_the_signer_utxo_key_set(
+    utxo_signatures_required: u16,
+    expect_rejected_deposit_swept: bool,
+) {
+    let mut rng = get_rng();
+    let db = testing::storage::new_test_database().await;
+
+    let context = TestContext::builder()
+        .with_storage(db.clone())
+        .with_mocked_clients()
+        .build();
+    context
+        .with_bitcoin_client(|client| {
+            client
+                .expect_estimate_fee_rate()
+                .returning(|_| Box::pin(std::future::ready(Ok(10.0))));
+        })
+        .await;
+    context
+        .state()
+        .update_current_limits(SbtcLimits::unlimited());
+
+    let signer_keys = testing::wsts::generate_signer_set_public_keys(&mut rng, 3);
+    let signer_set: BTreeSet<PublicKey> = signer_keys.iter().copied().collect();
+    let current_key_set =
+        sbtc::SignerKeySet::derive(signer_keys.iter().copied().map(Into::into), 2).unwrap();
+    let current_signer_set = BitcoinSignerSet::V2 {
+        signer_public_keys: signer_set.clone(),
+        key_set: current_key_set,
+    };
+
+    // The signers' UTXO is locked by an older v2 key set of the same
+    // signers, which only differs in its threshold.
+    let utxo_key_set = model::SignerKeySet::from(
+        sbtc::SignerKeySet::derive(
+            signer_keys.iter().copied().map(Into::into),
+            utxo_signatures_required,
+        )
+        .unwrap(),
+    );
+    // The deposits are locked by a 2-of-3 v1 key set.
+    let aggregate_key = PublicKey::combine_keys(&signer_keys).unwrap();
+    let deposit_key_set = model::SignerKeySet {
+        key_set_id: PublicKeyXOnly::from(aggregate_key).into(),
+        version: KeySetVersion::V1,
+        script_pubkey: aggregate_key.signers_script_pubkey().into(),
+        public_keys: signer_keys
+            .iter()
+            .map(|key| KeySetVersion::V1.member_key(key))
+            .collect(),
+        signatures_required: 2,
+    };
+    db.write_signer_key_set(&utxo_key_set).await.unwrap();
+    db.write_signer_key_set(&deposit_key_set).await.unwrap();
+
+    let bitcoin_block: model::BitcoinBlock = Faker.fake_with_rng(&mut rng);
+    db.write_bitcoin_block(&bitcoin_block).await.unwrap();
+
+    let utxo_txid: model::BitcoinTxId = Faker.fake_with_rng(&mut rng);
+    db.write_bitcoin_transaction(&model::BitcoinTxRef {
+        block_hash: bitcoin_block.block_hash,
+        txid: utxo_txid,
+    })
+    .await
+    .unwrap();
+    db.write_tx_output(&model::TxOutput {
+        txid: utxo_txid,
+        output_index: 0,
+        script_pubkey: utxo_key_set.script_pubkey.clone(),
+        amount: 500_000_000,
+        output_type: model::TxOutputType::Donation,
+    })
+    .await
+    .unwrap();
+
+    // Every signer accepts the first deposit, while the first signer
+    // votes against the second one.
+    let mut deposit_outpoints = Vec::new();
+    for num_votes_against in [0, 1] {
+        let deposit_request = model::DepositRequest {
+            amount: 1_000_000,
+            max_fee: 100_000,
+            lock_time: 150,
+            key_set_id: deposit_key_set.key_set_id,
+            ..Faker.fake_with_rng(&mut rng)
+        };
+        db.write_deposit_request(&deposit_request).await.unwrap();
+        db.write_bitcoin_transaction(&model::BitcoinTxRef {
+            block_hash: bitcoin_block.block_hash,
+            txid: deposit_request.txid,
+        })
+        .await
+        .unwrap();
+
+        for (index, signer_public_key) in signer_set.iter().enumerate() {
+            let decision = model::DepositSigner {
+                txid: deposit_request.txid,
+                output_index: deposit_request.output_index,
+                signer_pub_key: *signer_public_key,
+                can_accept: index >= num_votes_against,
+                can_sign: true,
+            };
+            db.write_deposit_signer_decision(&decision).await.unwrap();
+        }
+        deposit_outpoints.push(deposit_request.outpoint());
+    }
+
+    let network = InMemoryNetwork::new();
+    let coordinator = TxCoordinatorEventLoop {
+        context: context.clone(),
+        network: network.connect(),
+        private_key: context.config().signer.private_key,
+        context_window: 100,
+        signing_round_max_duration: Duration::from_millis(100),
+        bitcoin_presign_request_max_duration: Duration::from_millis(100),
+        dkg_max_duration: Duration::from_secs(10),
+        is_epoch3: true,
+    };
+
+    let bitcoin_chain_tip = model::BitcoinBlockRef::from(bitcoin_block);
+    let stacks_chain_tip: model::StacksBlockHash = Faker.fake_with_rng(&mut rng);
+    let requests = coordinator
+        .get_pending_requests(&bitcoin_chain_tip, &stacks_chain_tip, &current_signer_set)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Both deposits pass the storage layer's filtering, so any difference
+    // comes from packaging.
+    assert_eq!(requests.deposits.len(), 2);
+
+    // Bit `i` is set when the `i`-th signer in the sorted current signer
+    // set can sign for the signers' UTXO. All three current signers are
+    // in the UTXO's key set, so the low three bits are set.
+    let expected_utxo_signers = InputSigners {
+        signer_bitmap: BitArray::new(0b111u128.to_le_bytes()),
+        signatures_required: utxo_signatures_required,
+    };
+    assert_eq!(requests.signer_utxo_signers, expected_utxo_signers);
+
+    let transactions = requests.construct_transactions().unwrap();
+    let swept_deposits: HashSet<_> = transactions
+        .iter()
+        .flat_map(|tx| tx.requests.iter().filter_map(RequestRef::as_deposit))
+        .map(|deposit| deposit.outpoint)
+        .collect();
+
+    let expected_swept_deposits: HashSet<_> = deposit_outpoints
+        .into_iter()
+        .take(if expect_rejected_deposit_swept { 2 } else { 1 })
+        .collect();
+    assert_eq!(swept_deposits, expected_swept_deposits);
+
+    testing::storage::drop_db(db).await;
+}
+
+/// Check that the coordinator skips stored deposits to contract names
+/// longer than 40 bytes.
+#[tokio::test]
+async fn pending_requests_skip_deposits_to_long_contract_names() {
+    let mut rng = get_rng();
+    let db = testing::storage::new_test_database().await;
+
+    let context = TestContext::builder()
+        .with_storage(db.clone())
+        .with_mocked_clients()
+        .build();
+    context
+        .with_bitcoin_client(|client| {
+            client
+                .expect_estimate_fee_rate()
+                .returning(|_| Box::pin(std::future::ready(Ok(10.0))));
+        })
+        .await;
+    context
+        .state()
+        .update_current_limits(SbtcLimits::unlimited());
+
+    let signer_keys = testing::wsts::generate_signer_set_public_keys(&mut rng, 3);
+    let signer_set: BTreeSet<PublicKey> = signer_keys.iter().copied().collect();
+    let key_set =
+        sbtc::SignerKeySet::derive(signer_keys.iter().copied().map(Into::into), 2).unwrap();
+    let model_key_set = model::SignerKeySet::from(key_set.clone());
+    db.write_signer_key_set(&model_key_set).await.unwrap();
+    let current_signer_set = BitcoinSignerSet::V2 {
+        signer_public_keys: signer_set.clone(),
+        key_set,
+    };
+    // A v1 key set, since v2 deposits need a real deposit script.
+    let aggregate_key = PublicKey::combine_keys(&signer_keys).unwrap();
+    let deposit_key_set = model::SignerKeySet {
+        key_set_id: PublicKeyXOnly::from(aggregate_key).into(),
+        version: KeySetVersion::V1,
+        script_pubkey: aggregate_key.signers_script_pubkey().into(),
+        public_keys: signer_keys
+            .iter()
+            .map(|key| KeySetVersion::V1.member_key(key))
+            .collect(),
+        signatures_required: 2,
+    };
+    db.write_signer_key_set(&deposit_key_set).await.unwrap();
+
+    let bitcoin_block: model::BitcoinBlock = Faker.fake_with_rng(&mut rng);
+    db.write_bitcoin_block(&bitcoin_block).await.unwrap();
+
+    let utxo_txid: model::BitcoinTxId = Faker.fake_with_rng(&mut rng);
+    db.write_bitcoin_transaction(&model::BitcoinTxRef {
+        block_hash: bitcoin_block.block_hash,
+        txid: utxo_txid,
+    })
+    .await
+    .unwrap();
+    db.write_tx_output(&model::TxOutput {
+        txid: utxo_txid,
+        output_index: 0,
+        script_pubkey: model_key_set.script_pubkey.clone(),
+        amount: 500_000_000,
+        output_type: model::TxOutputType::Donation,
+    })
+    .await
+    .unwrap();
+
+    // Every signer accepts both deposits, which only differ in the
+    // length of their recipient's contract name.
+    let issuer = StacksAddress::burn_address(false);
+    let mut deposit_outpoints = Vec::new();
+    for name_length in [40, 41] {
+        let name = "a".repeat(name_length);
+        let recipient = PrincipalData::parse(&format!("{issuer}.{name}")).unwrap();
+        let deposit_request = model::DepositRequest {
+            amount: 1_000_000,
+            max_fee: 100_000,
+            lock_time: 150,
+            key_set_id: deposit_key_set.key_set_id,
+            recipient: recipient.into(),
+            ..Faker.fake_with_rng(&mut rng)
+        };
+        db.write_deposit_request(&deposit_request).await.unwrap();
+        db.write_bitcoin_transaction(&model::BitcoinTxRef {
+            block_hash: bitcoin_block.block_hash,
+            txid: deposit_request.txid,
+        })
+        .await
+        .unwrap();
+
+        for signer_public_key in signer_set.iter() {
+            let decision = model::DepositSigner {
+                txid: deposit_request.txid,
+                output_index: deposit_request.output_index,
+                signer_pub_key: *signer_public_key,
+                can_accept: true,
+                can_sign: true,
+            };
+            db.write_deposit_signer_decision(&decision).await.unwrap();
+        }
+        deposit_outpoints.push(deposit_request.outpoint());
+    }
+
+    let network = InMemoryNetwork::new();
+    let coordinator = TxCoordinatorEventLoop {
+        context: context.clone(),
+        network: network.connect(),
+        private_key: context.config().signer.private_key,
+        context_window: 100,
+        signing_round_max_duration: Duration::from_millis(100),
+        bitcoin_presign_request_max_duration: Duration::from_millis(100),
+        dkg_max_duration: Duration::from_secs(10),
+        is_epoch3: true,
+    };
+
+    let bitcoin_chain_tip = model::BitcoinBlockRef::from(bitcoin_block);
+    let stacks_chain_tip: model::StacksBlockHash = Faker.fake_with_rng(&mut rng);
+    let requests = coordinator
+        .get_pending_requests(&bitcoin_chain_tip, &stacks_chain_tip, &current_signer_set)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let outpoints: Vec<_> = requests.deposits.iter().map(|req| req.outpoint).collect();
+    assert_eq!(outpoints, deposit_outpoints[..1]);
 
     testing::storage::drop_db(db).await;
 }

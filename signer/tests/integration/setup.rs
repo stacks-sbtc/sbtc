@@ -25,10 +25,12 @@ use sbtc::testing::regtest::Faucet;
 use sbtc::testing::regtest::Recipient;
 use signer::DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX;
 use signer::bitcoin::BitcoinInteract as _;
+use signer::bitcoin::op_return::OpReturnVersion;
 use signer::bitcoin::rpc::BitcoinCoreClient;
 use signer::bitcoin::rpc::BitcoinTxInfo;
 use signer::bitcoin::utxo;
 use signer::bitcoin::utxo::Fees;
+use signer::bitcoin::utxo::InputSigners;
 use signer::bitcoin::utxo::SbtcRequests;
 use signer::bitcoin::utxo::SignerBtcState;
 use signer::bitcoin::utxo::SignerUtxo;
@@ -38,6 +40,7 @@ use signer::bitcoin::validation::WithdrawalValidationResult;
 use signer::block_observer;
 use signer::block_observer::Deposit;
 use signer::codec::Encode as _;
+use signer::config::DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS;
 use signer::config::NetworkKind;
 use signer::context::Context as _;
 use signer::context::SbtcLimits;
@@ -217,10 +220,12 @@ impl TestSweepSetup {
                 },
                 fee_rate: 10.0,
                 last_fees: None,
+                op_return_version: OpReturnVersion::V1,
                 magic_bytes: *b"T3",
             },
             accept_threshold: 4,
             num_signers: 7,
+            signer_utxo_signers: InputSigners::unconstrained(),
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
         };
@@ -696,6 +701,9 @@ pub struct TestSweepSetup2 {
     pub signatures_required: u16,
     /// The bitcoin client to use when needed
     pub client: BitcoinCoreClient,
+    /// The `OP_RETURN` version of the sweep transaction, which determines
+    /// how its fee is assessed to each request.
+    pub op_return_version: OpReturnVersion,
 }
 
 impl TestSweepSetup2 {
@@ -732,6 +740,10 @@ impl TestSweepSetup2 {
                 (depositor, *dep)
             })
             .collect();
+        // Each send spends the change from the faucet's previous send, and
+        // bitcoin core rejects chains of more than 25 unconfirmed
+        // transactions, so we confirm the sends before making more.
+        faucet.generate_blocks(1);
 
         // Start off with some initial UTXOs to work with.
 
@@ -816,6 +828,7 @@ impl TestSweepSetup2 {
             withdrawal_sender: PrincipalData::from(StacksAddress::burn_address(false)),
             signatures_required: 2,
             client,
+            op_return_version: OpReturnVersion::V1,
         }
     }
 
@@ -940,10 +953,12 @@ impl TestSweepSetup2 {
                 },
                 fee_rate: 10.0,
                 last_fees,
+                op_return_version: self.op_return_version,
                 magic_bytes: *b"T3",
             },
             accept_threshold: 4,
             num_signers: 7,
+            signer_utxo_signers: InputSigners::unconstrained(),
             sbtc_limits: SbtcLimits::unlimited(),
             max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
         };
@@ -1296,7 +1311,12 @@ pub async fn new_emily_setup() -> (EmilyClient, EmilyTables) {
         .build()
         .unwrap();
 
-    let emily_client = EmilyClient::new(configuration, Duration::from_secs(1), None);
+    let emily_client = EmilyClient::new(
+        configuration,
+        Duration::from_secs(1),
+        None,
+        DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS.get() as usize,
+    );
 
     (emily_client, tables)
 }

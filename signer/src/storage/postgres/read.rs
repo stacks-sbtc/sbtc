@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 use bitcoin::OutPoint;
 
 use crate::{
     DEPOSIT_LOCKTIME_BLOCK_BUFFER, MAX_MEMPOOL_PACKAGE_TX_COUNT, MAX_REORG_BLOCK_COUNT,
-    WITHDRAWAL_BLOCKS_EXPIRY,
+    WITHDRAWAL_BLOCKS_EXPIRY, WITHDRAWAL_FINALITY_MIN_STACKS_BLOCKS,
     bitcoin::{
         utxo::{SignerUtxo, SignerUtxoKeySet},
         validation::{
@@ -122,15 +123,71 @@ impl From<PgSignerUtxo> for SignerUtxo {
         }
     }
 }
+
+/// A convenience struct for retrieving a signer key set.
+#[derive(sqlx::FromRow)]
+struct PgSignerKeySet {
+    /// The ID of the key set.
+    key_set_id: model::KeySetId,
+    /// The version of the script that locks funds to this key set.
+    script_version: model::KeySetVersion,
+    /// The scriptPubKey that locks funds to this key set.
+    script_pubkey: model::ScriptPubKey,
+    /// The public keys of the key set's members. These are identity keys
+    /// for v1 key sets and derived keys for v2 key sets.
+    signer_public_keys: Vec<PublicKeyXOnly>,
+    /// The number of signatures needed to spend funds locked to this key
+    /// set.
+    #[sqlx(try_from = "i32")]
+    signatures_required: u16,
+}
+
+/// A convenience struct for retrieving a deposit request along with the
+/// key set locking it.
+#[derive(sqlx::FromRow)]
+struct PgDepositRequestWithKeySet {
+    /// The deposit request.
+    #[sqlx(flatten)]
+    request: model::DepositRequest,
+    /// The key set locking the deposit.
+    #[sqlx(flatten)]
+    key_set: PgSignerKeySet,
+}
+
+impl From<PgDepositRequestWithKeySet> for model::DepositRequestWithKeySet {
+    fn from(row: PgDepositRequestWithKeySet) -> Self {
+        model::DepositRequestWithKeySet {
+            request: row.request,
+            key_set: row.key_set.into(),
+        }
+    }
+}
+
+impl From<PgSignerKeySet> for model::SignerKeySet {
+    fn from(row: PgSignerKeySet) -> Self {
+        model::SignerKeySet {
+            key_set_id: row.key_set_id,
+            version: row.script_version,
+            script_pubkey: row.script_pubkey,
+            public_keys: row.signer_public_keys.into_iter().collect(),
+            signatures_required: row.signatures_required,
+        }
+    }
+}
+
 /// Read-accessors to the Postgres database.
 pub struct PgRead;
 
 impl PgRead {
-    /// This function returns the bitcoin block height of the first
-    /// confirmed sweep that happened on or after the given minimum block
-    /// height.
+    /// Return the earliest confirmed sweep height at or above
+    /// `min_block_height`, excluding sweeps in the withdrawal's approved
+    /// packages and sweeps this signer saw confirmed on any fork below
+    /// that height. That excludes every ancestor of the withdrawal's
+    /// sweeps. It can also exclude an older conflicting sweep that a reorg
+    /// moved, which delays rejection until a later sweep confirms.
     async fn get_least_txo_height<'e, E>(
         executor: &'e mut E,
+        id: &model::QualifiedRequestId,
         chain_tip: &model::BitcoinBlockHash,
         min_block_height: BitcoinBlockHeight,
     ) -> Result<Option<BitcoinBlockHeight>, Error>
@@ -149,12 +206,37 @@ impl PgRead {
               ON bb.block_hash = bt.block_hash
             WHERE bo.output_type = 'signers_output'
               AND bi.prevout_type = 'signers_input'
+              -- Skip sweeps in the packages that this signer approved
+              -- for the withdrawal request. Each chain tip has one
+              -- package, so these are the rows under its chain tips.
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM sbtc_signer.bitcoin_tx_sighashes AS bts
+                  JOIN sbtc_signer.bitcoin_withdrawals_outputs AS bwo
+                    ON bwo.bitcoin_chain_tip = bts.chain_tip
+                  WHERE bts.txid = bi.txid
+                    AND bts.prevout_type = 'signers_input'
+                    AND bwo.request_id = $3
+                    AND bwo.stacks_block_hash = $4
+              )
+              -- Check every fork, since a reorg can move an ancestor of
+              -- the withdrawal's sweep above the approval height.
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM sbtc_signer.bitcoin_transactions AS earlier
+                  JOIN sbtc_signer.bitcoin_blocks AS earlier_block
+                    ON earlier_block.block_hash = earlier.block_hash
+                  WHERE earlier.txid = bi.txid
+                    AND earlier_block.block_height < $2
+              )
             ORDER BY bb.block_height ASC
             LIMIT 1;
             "#,
         )
         .bind(chain_tip)
         .bind(i64::try_from(min_block_height).map_err(Error::ConversionDatabaseInt)?)
+        .bind(i64::try_from(id.request_id).map_err(Error::ConversionDatabaseInt)?)
+        .bind(id.block_hash)
         .fetch_optional(executor)
         .await
         .map_err(Error::SqlxQuery)
@@ -721,6 +803,104 @@ impl PgRead {
         .map_err(Error::SqlxQuery)
     }
 
+    /// The SQL query that returns the exclusive upper bound for final
+    /// withdrawal-request burn-view heights.
+    pub const GET_WITHDRAWAL_FINALITY_HEIGHT_QUERY: &str = r#"
+        -- get_withdrawal_finality_height
+        WITH RECURSIVE confirmed_bitcoin_block AS (
+            -- This is the newest Bitcoin block with the required number of
+            -- canonical descendants.
+            SELECT block_height
+            FROM sbtc_signer.bitcoin_blocks
+            WHERE is_canonical
+            ORDER BY block_height DESC
+            OFFSET $2
+            LIMIT 1
+        ),
+        stacks_blockchain AS (
+            SELECT
+                sb.parent_hash
+              , sb.bitcoin_anchor
+              , bitcoin_anchor.block_height AS canonical_tenure_height
+              -- We have only visited the Stacks chain tip at this point.
+              , 1::BIGINT AS tenure_block_count
+              , NULL::BIGINT AS checkpoint_tenure_height
+            FROM sbtc_signer.stacks_blocks AS sb
+            JOIN sbtc_signer.bitcoin_blocks AS bitcoin_anchor
+              ON bitcoin_anchor.block_hash = sb.bitcoin_anchor
+             AND bitcoin_anchor.is_canonical
+            CROSS JOIN confirmed_bitcoin_block
+            WHERE sb.block_hash = $1
+              AND bitcoin_anchor.block_height >= $4
+
+            UNION ALL
+
+            SELECT
+                parent.parent_hash
+              , parent.bitcoin_anchor
+              , bitcoin_anchor.block_height AS canonical_tenure_height
+              -- Only adjacent blocks on the walked chain with the same anchor
+              -- count toward the checkpoint tenure. Counting the whole table
+              -- could combine blocks from different Stacks forks.
+              , CASE
+                    WHEN parent.bitcoin_anchor = child.bitcoin_anchor
+                    THEN child.tenure_block_count + 1
+                    ELSE 1
+                END AS tenure_block_count
+              , COALESCE(
+                    child.checkpoint_tenure_height,
+                    CASE
+                        WHEN parent.bitcoin_anchor = child.bitcoin_anchor
+                         AND child.tenure_block_count + 1 >= $3
+                         AND bitcoin_anchor.block_height <= confirmed_bitcoin_block.block_height
+                        THEN bitcoin_anchor.block_height
+                        ELSE NULL
+                    END
+                ) AS checkpoint_tenure_height
+            FROM sbtc_signer.stacks_blocks AS parent
+            JOIN stacks_blockchain AS child
+              ON parent.block_hash = child.parent_hash
+            JOIN sbtc_signer.bitcoin_blocks AS bitcoin_anchor
+              ON bitcoin_anchor.block_hash = parent.bitcoin_anchor
+             AND bitcoin_anchor.is_canonical
+            CROSS JOIN confirmed_bitcoin_block
+            -- Stop as soon as the exclusive bound has been found. In the normal
+            -- case this only visits the checkpoint tenure and its parent, rather
+            -- than the entire Stacks chain.
+            WHERE (
+                    child.checkpoint_tenure_height IS NULL
+                 OR child.canonical_tenure_height >= child.checkpoint_tenure_height
+            )
+              AND bitcoin_anchor.block_height >= $4
+        )
+        SELECT canonical_tenure_height AS withdrawal_finality_height
+        FROM stacks_blockchain
+        WHERE canonical_tenure_height < checkpoint_tenure_height
+        ORDER BY canonical_tenure_height DESC
+        LIMIT 1
+    "#;
+
+    /// Return the exclusive upper bound for final withdrawal-request
+    /// burn-view heights.
+    async fn get_withdrawal_finality_height<'e, E>(
+        executor: &'e mut E,
+        stacks_chain_tip: &model::StacksBlockHash,
+        min_confirmations: u64,
+        minimum_withdrawal_height: BitcoinBlockHeight,
+    ) -> Result<Option<BitcoinBlockHeight>, Error>
+    where
+        &'e mut E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query_scalar::<_, BitcoinBlockHeight>(Self::GET_WITHDRAWAL_FINALITY_HEIGHT_QUERY)
+            .bind(stacks_chain_tip)
+            .bind(i64::try_from(min_confirmations).map_err(Error::ConversionDatabaseInt)?)
+            .bind(WITHDRAWAL_FINALITY_MIN_STACKS_BLOCKS)
+            .bind(minimum_withdrawal_height)
+            .fetch_optional(executor)
+            .await
+            .map_err(Error::SqlxQuery)
+    }
+
     pub async fn get_bitcoin_block<'e, E>(
         executor: &'e mut E,
         block_hash: &model::BitcoinBlockHash,
@@ -860,6 +1040,7 @@ impl PgRead {
         chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
         signer_public_key: &PublicKey,
+        limit: u16,
     ) -> Result<Vec<model::DepositRequest>, Error>
     where
         &'e mut E: sqlx::PgExecutor<'e>,
@@ -899,17 +1080,24 @@ impl PgRead {
               , deposit_requests.key_set_id
               , deposit_requests.sender_script_pub_keys
             FROM transactions_in_window transactions
-            JOIN sbtc_signer.deposit_requests AS deposit_requests USING (txid)
+            JOIN sbtc_signer.deposit_requests AS deposit_requests
+              ON deposit_requests.txid = transactions.txid
+            JOIN sbtc_signer.signer_key_sets AS key_sets
+              ON key_sets.key_set_id = deposit_requests.key_set_id
             LEFT JOIN sbtc_signer.deposit_signers AS ds
               ON ds.txid = deposit_requests.txid
              AND ds.output_index = deposit_requests.output_index
              AND ds.signer_pub_key = $3
             WHERE ds.txid IS NULL
+            -- Same order for every signer at a tip, reshuffled each block.
+            ORDER BY sha256(deposit_requests.txid || int4send(deposit_requests.output_index) || $1)
+            LIMIT $4
             "#,
         )
         .bind(chain_tip)
         .bind(i32::from(context_window))
         .bind(signer_public_key)
+        .bind(i32::from(limit))
         .fetch_all(executor)
         .await
         .map_err(Error::SqlxQuery)
@@ -919,8 +1107,8 @@ impl PgRead {
         executor: &'e mut E,
         chain_tip: &model::BitcoinBlockRef,
         context_window: u16,
-        threshold: u16,
-    ) -> Result<Vec<model::DepositRequest>, Error>
+        signer_set: &[PublicKey],
+    ) -> Result<Vec<model::DepositRequestWithKeySet>, Error>
     where
         E: 'static,
         for<'c> &'c mut E: sqlx::PgExecutor<'c>,
@@ -933,7 +1121,7 @@ impl PgRead {
         let minimum_acceptable_unlock_height =
             *chain_tip.block_height as i32 + DEPOSIT_LOCKTIME_BLOCK_BUFFER as i32 + 1;
 
-        sqlx::query_as::<_, model::DepositRequest>(
+        let rows = sqlx::query_as::<_, PgDepositRequestWithKeySet>(
             r#"
             WITH transactions_in_window AS (
                 SELECT
@@ -943,7 +1131,9 @@ impl PgRead {
                 JOIN sbtc_signer.bitcoin_transactions transactions ON
                     transactions.block_hash = blocks_in_window.block_hash
             ),
-            -- First we get all the deposits that are accepted by enough signers
+            -- First we get the deposits accepted by enough signers in the
+            -- current signer set, where enough is the threshold of the
+            -- key set locking the deposit.
             accepted_deposits AS (
                 SELECT
                     deposit_requests.txid
@@ -956,46 +1146,46 @@ impl PgRead {
                   , deposit_requests.lock_time
                   , deposit_requests.key_set_id
                   , deposit_requests.sender_script_pub_keys
+                  , sks.script_version
+                  , sks.script_pubkey
+                  , sks.signer_public_keys
+                  , sks.signatures_required
                 FROM transactions_in_window transactions
                 JOIN sbtc_signer.deposit_requests deposit_requests USING(txid)
+                JOIN sbtc_signer.signer_key_sets AS sks USING(key_set_id)
                 JOIN sbtc_signer.deposit_signers signers USING(txid, output_index)
                 WHERE
                     signers.can_accept
                     AND signers.can_sign
-                    AND (transactions.block_height + deposit_requests.lock_time) >= $4
-                GROUP BY deposit_requests.txid, deposit_requests.output_index
-                HAVING COUNT(signers.txid) >= $3
+                    AND signers.signer_pub_key = ANY($4::BYTEA[])
+                    AND (transactions.block_height + deposit_requests.lock_time) >= $3
+                GROUP BY
+                    deposit_requests.txid
+                  , deposit_requests.output_index
+                  , sks.key_set_id
+                HAVING COUNT(signers.txid) >= sks.signatures_required
             )
             -- Then we only consider the ones not swept yet (in the canonical chain)
             SELECT accepted_deposits.*
             FROM accepted_deposits
-            LEFT JOIN sbtc_signer.bitcoin_tx_inputs AS bti
-              ON bti.prevout_txid = accepted_deposits.txid
-             AND bti.prevout_output_index = accepted_deposits.output_index
-            LEFT JOIN transactions_in_window
-              ON bti.txid = transactions_in_window.txid
-            GROUP BY
-                accepted_deposits.txid
-              , accepted_deposits.output_index
-              , accepted_deposits.spend_script
-              , accepted_deposits.reclaim_script_hash
-              , accepted_deposits.recipient
-              , accepted_deposits.amount
-              , accepted_deposits.max_fee
-              , accepted_deposits.lock_time
-              , accepted_deposits.key_set_id
-              , accepted_deposits.sender_script_pub_keys
-            HAVING
-                COUNT(transactions_in_window.txid) = 0
+            WHERE NOT EXISTS (
+                SELECT TRUE
+                FROM sbtc_signer.bitcoin_tx_inputs AS bti
+                JOIN transactions_in_window AS tiw USING (txid)
+                WHERE bti.prevout_txid = accepted_deposits.txid
+                  AND bti.prevout_output_index = accepted_deposits.output_index
+            )
             "#,
         )
         .bind(chain_tip.block_hash)
         .bind(i32::from(context_window))
-        .bind(i32::from(threshold))
         .bind(minimum_acceptable_unlock_height)
+        .bind(signer_set)
         .fetch_all(&mut *executor)
         .await
-        .map_err(Error::SqlxQuery)
+        .map_err(Error::SqlxQuery)?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 
     pub async fn get_deposit_request_signer_votes<'e, E>(
@@ -1015,7 +1205,7 @@ impl PgRead {
             deposit_votes AS (
                 SELECT
                     signer_pub_key AS signer_public_key
-                  , can_accept AND can_sign AS is_accepted
+                  , can_accept AS is_accepted
                 FROM sbtc_signer.deposit_signers AS ds
                 WHERE TRUE
                   AND ds.txid = $2
@@ -1137,6 +1327,7 @@ impl PgRead {
                 DepositRequestSigningData::V1 {
                     signers_public_key: key.into(),
                     dkg_shares_status: dkg_shares.map(|shares| shares.dkg_shares_status),
+                    recipient: summary.recipient,
                 }
             }
             model::KeySetId::V2(_) => {
@@ -1252,6 +1443,45 @@ impl PgRead {
         .fetch_one(executor)
         .await
         .map_err(Error::SqlxQuery)
+    }
+
+    async fn get_confirmed_deposit_outpoints<'e, E>(
+        executor: &'e mut E,
+        context_window: u16,
+    ) -> Result<HashSet<OutPoint>, Error>
+    where
+        &'e mut E: sqlx::PgExecutor<'e>,
+    {
+        let rows = sqlx::query_as::<_, (model::BitcoinTxId, i32)>(
+            r#"
+            WITH blocks_in_window AS (
+                SELECT block_hash
+                FROM sbtc_signer.bitcoin_blocks
+                WHERE is_canonical
+                ORDER BY block_height DESC
+                LIMIT $1
+            )
+            SELECT dr.txid, dr.output_index
+            FROM blocks_in_window
+            JOIN sbtc_signer.bitcoin_transactions AS bt
+              ON bt.block_hash = blocks_in_window.block_hash
+            JOIN sbtc_signer.deposit_requests AS dr
+              ON dr.txid = bt.txid
+            "#,
+        )
+        .bind(i64::from(context_window))
+        .fetch_all(executor)
+        .await
+        .map_err(Error::SqlxQuery)?;
+
+        rows.into_iter()
+            .map(|(txid, output_index)| {
+                Ok(OutPoint {
+                    txid: txid.into(),
+                    vout: u32::try_from(output_index).map_err(Error::ConversionDatabaseInt)?,
+                })
+            })
+            .collect()
     }
 
     async fn get_withdrawal_signers<'e, E>(
@@ -1931,6 +2161,57 @@ impl PgRead {
         .map_err(Error::SqlxQuery)
     }
 
+    async fn get_all_key_rotation_events<'e, E>(
+        executor: &'e mut E,
+    ) -> Result<Vec<model::KeyRotationEvent>, Error>
+    where
+        &'e mut E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query_as::<_, model::KeyRotationEvent>(
+            r#"
+            SELECT
+                txid
+              , block_hash
+              , address
+              , aggregate_key
+              , signer_set
+              , signatures_required
+            FROM sbtc_signer.rotate_keys_transactions
+            ORDER BY txid, block_hash
+            "#,
+        )
+        .fetch_all(executor)
+        .await
+        .map_err(Error::SqlxQuery)
+    }
+
+    async fn get_key_rotation_by_address<'e, E>(
+        executor: &'e mut E,
+        address: &model::StacksPrincipal,
+    ) -> Result<Option<model::KeyRotationEvent>, Error>
+    where
+        &'e mut E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query_as::<_, model::KeyRotationEvent>(
+            r#"
+            SELECT
+                txid
+              , block_hash
+              , address
+              , aggregate_key
+              , signer_set
+              , signatures_required
+            FROM sbtc_signer.rotate_keys_transactions
+            WHERE address = $1
+            LIMIT 1
+            "#,
+        )
+        .bind(address)
+        .fetch_optional(executor)
+        .await
+        .map_err(Error::SqlxQuery)
+    }
+
     async fn key_rotation_exists<'e, E>(
         executor: &'e mut E,
         stacks_chain_tip: &model::StacksBlockHash,
@@ -2003,6 +2284,32 @@ impl PgRead {
         )
         .fetch_all(executor)
         .await
+        .map_err(Error::SqlxQuery)
+    }
+
+    async fn get_signer_key_set<'e, E>(
+        executor: &'e mut E,
+        key_set_id: &model::KeySetId,
+    ) -> Result<Option<model::SignerKeySet>, Error>
+    where
+        &'e mut E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query_as::<_, PgSignerKeySet>(
+            r#"
+            SELECT
+                key_set_id
+              , script_version
+              , script_pubkey
+              , signer_public_keys
+              , signatures_required
+            FROM sbtc_signer.signer_key_sets
+            WHERE key_set_id = $1
+            "#,
+        )
+        .bind(key_set_id)
+        .fetch_optional(executor)
+        .await
+        .map(|row| row.map(model::SignerKeySet::from))
         .map_err(Error::SqlxQuery)
     }
 
@@ -2208,14 +2515,16 @@ impl PgRead {
         E: 'static,
         for<'c> &'c mut E: sqlx::PgExecutor<'c>,
     {
-        // We want to find the first sweep transaction that happened
-        // *after* the last time the signers considered sweeping the
-        // withdrawal request. We do this in two stages:
+        // We want to find the first eligible sweep transaction that
+        // happened *after* the last time the signers considered sweeping
+        // the withdrawal request. We do this in two stages:
         // 1. Find the block height of the last time that the signers
         //    considered the withdrawal request (the query right below this
         //    comment).
         // 2. Find the least height of any sweep transaction confirmed in a
         //    block with height greater than the height returned from (1).
+        //    Skip sweeps in the withdrawal's approved packages and sweeps
+        //    confirmed at or below that height.
         let last_considered_height = sqlx::query_scalar::<_, Option<BitcoinBlockHeight>>(
             r#"
             SELECT MAX(bb.block_height)
@@ -2242,10 +2551,11 @@ impl PgRead {
 
         // We now know that the signers considered this withdrawal request
         // at least once. We now try to find the height of the oldest
-        // signer TXO whose height is greater than the height from above.
+        // eligible signer TXO whose height is greater than the height from
+        // above.
         let chain_tip_hash = &bitcoin_chain_tip.block_hash;
         let least_txo_height =
-            Self::get_least_txo_height(executor, chain_tip_hash, min_block_height).await?;
+            Self::get_least_txo_height(executor, id, chain_tip_hash, min_block_height).await?;
         // If this returns None, then the sweep itself could be in the
         // mempool. If that's the case then this is definitely active.
         let Some(least_txo_height) = least_txo_height else {
@@ -2659,12 +2969,14 @@ impl DbRead for PgStore {
         chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
         signer_public_key: &PublicKey,
+        limit: u16,
     ) -> Result<Vec<model::DepositRequest>, Error> {
         PgRead::get_pending_deposit_requests(
             self.get_connection().await?.as_mut(),
             chain_tip,
             context_window,
             signer_public_key,
+            limit,
         )
         .await
     }
@@ -2673,13 +2985,13 @@ impl DbRead for PgStore {
         &self,
         chain_tip: &model::BitcoinBlockRef,
         context_window: u16,
-        threshold: u16,
-    ) -> Result<Vec<model::DepositRequest>, Error> {
+        signer_set: &[PublicKey],
+    ) -> Result<Vec<model::DepositRequestWithKeySet>, Error> {
         PgRead::get_pending_accepted_deposit_requests(
             self.get_connection().await?.as_mut(),
             chain_tip,
             context_window,
-            threshold,
+            signer_set,
         )
         .await
     }
@@ -2761,6 +3073,17 @@ impl DbRead for PgStore {
             .await
     }
 
+    async fn get_confirmed_deposit_outpoints(
+        &self,
+        context_window: u16,
+    ) -> Result<HashSet<OutPoint>, Error> {
+        PgRead::get_confirmed_deposit_outpoints(
+            self.get_connection().await?.as_mut(),
+            context_window,
+        )
+        .await
+    }
+
     async fn get_withdrawal_signers(
         &self,
         request_id: u64,
@@ -2804,6 +3127,21 @@ impl DbRead for PgStore {
             stacks_chain_tip,
             min_bitcoin_height,
             signature_threshold,
+        )
+        .await
+    }
+
+    async fn get_withdrawal_finality_height(
+        &self,
+        stacks_chain_tip: &StacksBlockHash,
+        min_confirmations: u64,
+        minimum_withdrawal_height: BitcoinBlockHeight,
+    ) -> Result<Option<BitcoinBlockHeight>, Error> {
+        PgRead::get_withdrawal_finality_height(
+            self.get_connection().await?.as_mut(),
+            stacks_chain_tip,
+            min_confirmations,
+            minimum_withdrawal_height,
         )
         .await
     }
@@ -2905,6 +3243,17 @@ impl DbRead for PgStore {
         PgRead::get_last_key_rotation(self.get_connection().await?.as_mut(), chain_tip).await
     }
 
+    async fn get_all_key_rotation_events(&self) -> Result<Vec<model::KeyRotationEvent>, Error> {
+        PgRead::get_all_key_rotation_events(self.get_connection().await?.as_mut()).await
+    }
+
+    async fn get_key_rotation_by_address(
+        &self,
+        address: &model::StacksPrincipal,
+    ) -> Result<Option<model::KeyRotationEvent>, Error> {
+        PgRead::get_key_rotation_by_address(self.get_connection().await?.as_mut(), address).await
+    }
+
     async fn key_rotation_exists(
         &self,
         stacks_chain_tip: &StacksBlockHash,
@@ -2924,6 +3273,13 @@ impl DbRead for PgStore {
 
     async fn get_signers_script_pubkeys(&self) -> Result<Vec<model::Bytes>, Error> {
         PgRead::get_signers_script_pubkeys(self.get_connection().await?.as_mut()).await
+    }
+
+    async fn get_signer_key_set(
+        &self,
+        key_set_id: &model::KeySetId,
+    ) -> Result<Option<model::SignerKeySet>, Error> {
+        PgRead::get_signer_key_set(self.get_connection().await?.as_mut(), key_set_id).await
     }
 
     async fn get_signer_utxo(
@@ -3109,6 +3465,7 @@ impl DbRead for PgTransaction<'_> {
         chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
         signer_public_key: &crate::keys::PublicKey,
+        limit: u16,
     ) -> Result<Vec<model::DepositRequest>, Error> {
         let mut tx = self.tx.lock().await;
         PgRead::get_pending_deposit_requests(
@@ -3116,6 +3473,7 @@ impl DbRead for PgTransaction<'_> {
             chain_tip,
             context_window,
             signer_public_key,
+            limit,
         )
         .await
     }
@@ -3124,13 +3482,13 @@ impl DbRead for PgTransaction<'_> {
         &self,
         chain_tip: &model::BitcoinBlockRef,
         context_window: u16,
-        signatures_required: u16,
-    ) -> Result<Vec<model::DepositRequest>, Error> {
+        signer_set: &[PublicKey],
+    ) -> Result<Vec<model::DepositRequestWithKeySet>, Error> {
         PgRead::get_pending_accepted_deposit_requests(
             self.tx.lock().await.as_mut(),
             chain_tip,
             context_window,
-            signatures_required,
+            signer_set,
         )
         .await
     }
@@ -3142,6 +3500,14 @@ impl DbRead for PgTransaction<'_> {
     ) -> Result<bool, Error> {
         let mut tx = self.tx.lock().await;
         PgRead::deposit_request_exists(tx.as_mut(), txid, output_index).await
+    }
+
+    async fn get_confirmed_deposit_outpoints(
+        &self,
+        context_window: u16,
+    ) -> Result<HashSet<OutPoint>, Error> {
+        let mut tx = self.tx.lock().await;
+        PgRead::get_confirmed_deposit_outpoints(tx.as_mut(), context_window).await
     }
 
     async fn get_deposit_request_report(
@@ -3253,6 +3619,21 @@ impl DbRead for PgTransaction<'_> {
         .await
     }
 
+    async fn get_withdrawal_finality_height(
+        &self,
+        stacks_chain_tip: &StacksBlockHash,
+        min_confirmations: u64,
+        minimum_withdrawal_height: BitcoinBlockHeight,
+    ) -> Result<Option<BitcoinBlockHeight>, Error> {
+        PgRead::get_withdrawal_finality_height(
+            self.tx.lock().await.as_mut(),
+            stacks_chain_tip,
+            min_confirmations,
+            minimum_withdrawal_height,
+        )
+        .await
+    }
+
     async fn get_pending_rejected_withdrawal_requests(
         &self,
         bitcoin_chain_tip: &BitcoinBlockRef,
@@ -3353,6 +3734,19 @@ impl DbRead for PgTransaction<'_> {
         PgRead::get_last_key_rotation(tx.as_mut(), chain_tip).await
     }
 
+    async fn get_all_key_rotation_events(&self) -> Result<Vec<model::KeyRotationEvent>, Error> {
+        let mut tx = self.tx.lock().await;
+        PgRead::get_all_key_rotation_events(tx.as_mut()).await
+    }
+
+    async fn get_key_rotation_by_address(
+        &self,
+        address: &model::StacksPrincipal,
+    ) -> Result<Option<model::KeyRotationEvent>, Error> {
+        let mut tx = self.tx.lock().await;
+        PgRead::get_key_rotation_by_address(tx.as_mut(), address).await
+    }
+
     async fn key_rotation_exists(
         &self,
         stacks_chain_tip: &model::StacksBlockHash,
@@ -3373,6 +3767,13 @@ impl DbRead for PgTransaction<'_> {
     async fn get_signers_script_pubkeys(&self) -> Result<Vec<model::Bytes>, Error> {
         let mut tx = self.tx.lock().await;
         PgRead::get_signers_script_pubkeys(tx.as_mut()).await
+    }
+
+    async fn get_signer_key_set(
+        &self,
+        key_set_id: &model::KeySetId,
+    ) -> Result<Option<model::SignerKeySet>, Error> {
+        PgRead::get_signer_key_set(self.tx.lock().await.as_mut(), key_set_id).await
     }
 
     async fn get_signer_utxo(

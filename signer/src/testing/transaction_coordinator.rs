@@ -10,6 +10,9 @@ use std::time::Duration;
 use super::get_rng;
 use crate::bitcoin::MockBitcoinInteract;
 use crate::bitcoin::rpc::BitcoinTxInfo;
+use crate::bitcoin::rpc::BitcoinTxVin;
+use crate::bitcoin::rpc::BitcoinTxVinPrevout;
+use crate::bitcoin::rpc::OutputScriptPubKey;
 use crate::bitcoin::utxo::BitcoinSignerSet;
 use crate::bitcoin::utxo::SignerUtxo;
 use crate::bitcoin::utxo::SignerUtxoKeySet;
@@ -289,6 +292,10 @@ where
 
         // Get the chain tips from storage.
         let (bitcoin_chain_tip, stacks_chain_tip) = storage.get_chain_tips().await;
+        let withdrawal_finality_height = bitcoin_chain_tip.block_height.saturating_add(1u64);
+        context
+            .state()
+            .set_withdrawal_finality_height(Some(withdrawal_finality_height));
 
         // Get pending withdrawals from coordinator
         let pending_requests = coordinator
@@ -303,7 +310,8 @@ where
             .block_height
             .saturating_sub(crate::WITHDRAWAL_BLOCKS_EXPIRY);
 
-        // Get pending withdrawals from storage.
+        // Get pending withdrawals before applying the in-memory finality
+        // constraint.
         let withdrawals_in_storage = storage
             .get_pending_accepted_withdrawal_requests(
                 bitcoin_chain_tip.as_ref(),
@@ -314,9 +322,6 @@ where
             .await
             .expect("Error extracting withdrawals from db");
 
-        let max_processable_height = bitcoin_chain_tip
-            .block_height
-            .saturating_sub(sbtc::WITHDRAWAL_MIN_CONFIRMATIONS);
         let min_processable_height = bitcoin_chain_tip
             .block_height
             .saturating_sub(crate::WITHDRAWAL_BLOCKS_EXPIRY)
@@ -325,18 +330,6 @@ where
         // Assert that there are some withdrawals for test consistency
         assert!(!withdrawals_in_storage.is_empty());
         for withdrawal in withdrawals_in_storage {
-            if withdrawal.bitcoin_block_height > max_processable_height {
-                assert!(!withdrawals
-                    .iter()
-                    .any(|w| w.request_id == withdrawal.request_id && w.txid == withdrawal.txid));
-                tracing::info!(
-                    request_id = %withdrawal.request_id,
-                    block_height = %withdrawal.bitcoin_block_height,
-                    %max_processable_height,
-                    "skipping asserting withdrawal exists as it doesn't have enough confirmations");
-                continue;
-            }
-
             if withdrawal.bitcoin_block_height <= min_processable_height {
                 assert!(!withdrawals
                     .iter()
@@ -349,10 +342,21 @@ where
                 continue;
             }
 
+            if withdrawal.bitcoin_block_height >= withdrawal_finality_height {
+                assert!(!withdrawals
+                    .iter()
+                    .any(|w| w.request_id == withdrawal.request_id && w.txid == withdrawal.txid));
+                tracing::info!(
+                    request_id = %withdrawal.request_id,
+                    block_height = %withdrawal.bitcoin_block_height,
+                    %withdrawal_finality_height,
+                    "skipping asserting withdrawal exists as it is not final");
+                continue;
+            }
+
             tracing::info!(
                 request_id = %withdrawal.request_id,
                 block_height = %withdrawal.bitcoin_block_height,
-                %max_processable_height,
                 "checking withdrawal");
             assert!(
                 withdrawals
@@ -733,6 +737,10 @@ where
         let output_index: u32 = (2..200).choose(&mut rng).unwrap();
 
         let mut output = vec![bitcoin::TxOut::NULL; output_index as usize];
+        output[1] = bitcoin::TxOut {
+            value: bitcoin::Amount::ZERO,
+            script_pubkey: bitcoin::ScriptBuf::new_op_return([0; 3]),
+        };
         output.push(bitcoin::TxOut {
             value: bitcoin::Amount::from_sat(withdrawal_req.amount),
             script_pubkey: bitcoin_aggregate_key.signers_script_pubkey(),
@@ -741,7 +749,10 @@ where
         // Create test data for the withdrawal sweep tx
         let sweep_block_hash = bitcoin::BlockHash::all_zeros();
         let sweep_tx = bitcoin::Transaction {
-            input: vec![],
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint::new(bitcoin::Txid::all_zeros(), 0),
+                ..Default::default()
+            }],
             output,
             version: bitcoin::transaction::Version::TWO,
             lock_time: bitcoin::absolute::LockTime::ZERO,
@@ -757,7 +768,16 @@ where
         let sweep_tx_info = BitcoinTxInfo {
             fee: Some(bitcoin::Amount::from_sat(1000)),
             tx: sweep_tx.clone(),
-            vin: Vec::new(),
+            vin: vec![BitcoinTxVin {
+                txid: Some(bitcoin::Txid::all_zeros()),
+                vout: Some(0),
+                prevout: Some(BitcoinTxVinPrevout {
+                    value: bitcoin::Amount::from_sat(1000),
+                    script_pubkey: OutputScriptPubKey {
+                        script: bitcoin_aggregate_key.signers_script_pubkey(),
+                    },
+                }),
+            }],
         };
 
         let withdrawal_req = model::SweptWithdrawalRequest {

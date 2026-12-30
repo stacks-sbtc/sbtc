@@ -189,6 +189,13 @@ pub struct SignerSetInfo {
     pub signatures_required: u16,
 }
 
+impl SignerSetInfo {
+    /// Return whether the registry holds this signer set and threshold.
+    pub fn matches(&self, signer_set: &BTreeSet<PublicKey>, signatures_required: u16) -> bool {
+        &self.signer_set == signer_set && self.signatures_required == signatures_required
+    }
+}
+
 /// A trait detailing the interface with the Stacks API and Stacks Nodes.
 #[cfg_attr(any(test, feature = "testing"), mockall::automock)]
 pub trait StacksInteract: Send + Sync {
@@ -495,8 +502,7 @@ pub enum SubmitTxResponse {
 
 /// The account info for a stacks address.
 pub struct AccountInfo {
-    /// The total balance of the account in micro-STX. This amount includes
-    /// the amount locked.
+    /// The unlocked balance of the account in micro-STX.
     pub balance: u128,
     /// The amount locked (stacked) in micro-STX.
     pub locked: u128,

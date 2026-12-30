@@ -15,6 +15,7 @@ use signer::stacks::wallet::SignerWallet;
 use signer::storage::DbRead as _;
 use signer::storage::DbWrite as _;
 use signer::storage::model::BitcoinBlock;
+use signer::storage::model::BitcoinBlockRef;
 use signer::storage::model::DkgSharesStatus;
 use signer::storage::model::EncryptedDkgShares;
 use signer::storage::model::KeyRotationEvent;
@@ -28,6 +29,7 @@ use signer::testing::get_rng;
 
 use fake::Fake as _;
 use signer::testing::storage::model::TestData;
+use test_case::test_case;
 
 use crate::setup::set_verification_status;
 
@@ -166,6 +168,25 @@ fn make_rotate_key(setup: &TestRotateKeySetup) -> (RotateKeysV1, ReqContext) {
     (rotate_key, req_ctx)
 }
 
+/// Record readiness for `num_ready` members, including us, at a stored
+/// `chain_tip`.
+fn record_readiness<C>(
+    ctx: &C,
+    rotate_keys: &RotateKeysV1,
+    chain_tip: BitcoinBlockRef,
+    num_ready: usize,
+) where
+    C: signer::context::Context,
+{
+    let state = ctx.state();
+    let key_set_id = state.configured_key_set_id().unwrap();
+    let our_key = ctx.config().signer.public_key();
+    let peers = rotate_keys.new_keys.iter().filter(|key| **key != our_key);
+    for sender in peers.take(num_ready.saturating_sub(1)) {
+        state.record_rotation_readiness(*sender, chain_tip, key_set_id);
+    }
+}
+
 /// Assert that rotate-keys validation failed for the expected policy reason.
 fn assert_rotate_keys_error(error: Error, expected: RotateKeysErrorMsg) {
     match error {
@@ -200,6 +221,7 @@ async fn rotate_key_validation_switches_to_v2_checks_at_activation() {
             settings.signer.v2_signing_block_height = Some(activation_height);
             settings.signer.dkg_disable_block_height = Some(activation_height);
             settings.signer.bootstrap_signing_set = configured_signers;
+            settings.signer.private_key = setup.aggregated_signer.keypair.secret_key().into();
             settings.signer.bootstrap_signatures_required = setup.signatures_required;
             settings.signer.deployer = StacksAddress::burn_address(false);
         })
@@ -220,9 +242,10 @@ async fn rotate_key_validation_switches_to_v2_checks_at_activation() {
         Err(Error::NoDkgShares)
     );
 
-    // At the activation height, the configured signer set is authoritative
-    // and no DKG row is needed.
+    // At activation, config replaces DKG shares; readiness is required.
     req_ctx.chain_tip.block_height = activation_height;
+    let required = rotate_keys.num_ready_signers_required();
+    record_readiness(&ctx, &rotate_keys, req_ctx.chain_tip, required);
     rotate_keys.validate(&ctx, &req_ctx).await.unwrap();
 
     let mut wrong_signer_set = rotate_keys.clone();
@@ -319,6 +342,7 @@ async fn rotate_key_validation_v2_rejects_registry_up_to_date() {
             settings.signer.v2_signing_block_height = Some(activation_height);
             settings.signer.dkg_disable_block_height = Some(activation_height);
             settings.signer.bootstrap_signing_set = configured_signers;
+            settings.signer.private_key = setup.aggregated_signer.keypair.secret_key().into();
             settings.signer.bootstrap_signatures_required = setup.signatures_required;
             settings.signer.deployer = StacksAddress::burn_address(false);
         })
@@ -326,6 +350,9 @@ async fn rotate_key_validation_v2_rejects_registry_up_to_date() {
 
     let (_, req_ctx) = make_rotate_key(&setup);
     let rotate_keys = RotateKeysV1::load(&ctx, &req_ctx.chain_tip).await.unwrap();
+
+    let required = rotate_keys.num_ready_signers_required();
+    record_readiness(&ctx, &rotate_keys, req_ctx.chain_tip, required);
 
     // A different threshold means the registry is not yet up to date, even
     // when it already contains the configured signer set.
@@ -349,6 +376,65 @@ async fn rotate_key_validation_v2_rejects_registry_up_to_date() {
         rotate_keys.validate(&ctx, &req_ctx).await.unwrap_err(),
         RotateKeysErrorMsg::RegistryUpToDate,
     );
+
+    testing::storage::drop_db(db).await;
+}
+
+/// A 2-of-5 rotation requires three ready members after DKG ends.
+#[test_case(2, false; "at the threshold without the margin")]
+#[test_case(3, true; "at the threshold with the margin")]
+#[tokio::test]
+async fn rotate_key_validation_v2_needs_a_ready_signer_set(num_ready: usize, is_ready: bool) {
+    let db = testing::storage::new_test_database().await;
+    let mut rng = get_rng();
+    let test_model_params = testing::storage::model::Params {
+        num_bitcoin_blocks: 20,
+        num_stacks_blocks_per_bitcoin_block: 3,
+        num_deposit_requests_per_block: 0,
+        num_withdraw_requests_per_block: 0,
+        num_signers_per_request: 0,
+        consecutive_blocks: false,
+    };
+    TestData::generate(&mut rng, &[], &test_model_params)
+        .write_to(&db)
+        .await;
+
+    let setup = TestRotateKeySetup::new(&db, 2, 5, &mut rng).await;
+    let configured_signers = setup.signer_keys.iter().copied().collect();
+    let ctx = TestContext::builder()
+        .with_storage(db.clone())
+        .with_mocked_clients()
+        .modify_settings(|settings| {
+            settings.signer.v2_signing_block_height = Some(0_u64.into());
+            settings.signer.dkg_disable_block_height = Some(0_u64.into());
+            settings.signer.bootstrap_signing_set = configured_signers;
+            settings.signer.private_key = setup.aggregated_signer.keypair.secret_key().into();
+            settings.signer.bootstrap_signatures_required = setup.signatures_required;
+            settings.signer.deployer = StacksAddress::burn_address(false);
+        })
+        .build();
+
+    let (_, req_ctx) = make_rotate_key(&setup);
+    let rotate_keys = RotateKeysV1::load(&ctx, &req_ctx.chain_tip).await.unwrap();
+    assert_eq!(rotate_keys.num_ready_signers_required(), 3);
+
+    // No peers are ready yet.
+    assert_rotate_keys_error(
+        rotate_keys.validate(&ctx, &req_ctx).await.unwrap_err(),
+        RotateKeysErrorMsg::SignerSetNotReady { num_ready: 1, num_required: 3 },
+    );
+
+    record_readiness(&ctx, &rotate_keys, req_ctx.chain_tip, num_ready);
+
+    let result = rotate_keys.validate(&ctx, &req_ctx).await;
+    if is_ready {
+        result.unwrap();
+    } else {
+        assert_rotate_keys_error(
+            result.unwrap_err(),
+            RotateKeysErrorMsg::SignerSetNotReady { num_ready, num_required: 3 },
+        );
+    }
 
     testing::storage::drop_db(db).await;
 }

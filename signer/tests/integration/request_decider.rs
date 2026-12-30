@@ -16,6 +16,7 @@ use emily_client::apis::deposit_api;
 use emily_client::models::CreateDepositRequestBody;
 use signer::bitcoin::MockBitcoinInteract;
 use signer::blocklist_client::BlocklistClient;
+use signer::config::DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS;
 use signer::context::Context as _;
 use signer::emily_client::EmilyClient;
 use signer::emily_client::MockEmilyInteract;
@@ -177,7 +178,7 @@ async fn handle_pending_deposit_request_address_script_pub_key() {
 
     let signer_public_key = setup.aggregated_signer.keypair.public_key().into();
     let mut requests = db
-        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key)
+        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key, u16::MAX)
         .await
         .unwrap();
     // There should only be the one deposit request that we just fetched.
@@ -264,7 +265,7 @@ async fn handle_pending_deposit_request_not_in_signing_set() {
 
     let signer_public_key = setup.aggregated_signer.keypair.public_key().into();
     let mut requests = db
-        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key)
+        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key, u16::MAX)
         .await
         .unwrap();
     // There should only be the one deposit request that we just fetched.
@@ -326,6 +327,7 @@ async fn persist_received_deposit_decision_fetches_missing_deposit_requests() {
         Duration::from_secs(1),
         Duration::from_secs(1),
         None,
+        DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS,
     )
     .unwrap();
 
@@ -493,7 +495,7 @@ async fn blocklist_client_retry(num_failures: u8, failing_iters: u8) {
 
     let signer_public_key = setup.aggregated_signer.keypair.public_key().into();
     let mut requests = db
-        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key)
+        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key, u16::MAX)
         .await
         .unwrap();
     // There should only be the one deposit request that we just fetched.
@@ -644,7 +646,7 @@ async fn do_not_procceed_with_blocked_addresses(is_withdrawal: bool, is_blocked:
     let signer_public_key = setup.aggregated_signer.keypair.public_key().into();
 
     let deposit_requests = db
-        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key)
+        .get_pending_deposit_requests(&chain_tip, 100, &signer_public_key, u16::MAX)
         .await
         .unwrap();
     let withdrawal_requests = db

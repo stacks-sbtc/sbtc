@@ -4,10 +4,12 @@ use sbtc::idpack::BitmapSegmenter;
 use sbtc::idpack::Segmenter as _;
 
 use crate::GOSSIPSUB_MAX_TRANSMIT_SIZE;
+use crate::GOSSIPSUB_READ_BUFFER_SLACK;
 use crate::MAX_MEMPOOL_PACKAGE_SIZE;
 use crate::MAX_MEMPOOL_PACKAGE_TX_COUNT;
 
-use super::utxo::MAX_BASE_TX_VSIZE;
+use super::utxo::ABSOLUTE_MAX_BASE_TX_VSIZE;
+use super::utxo::InputSigners;
 use super::utxo::OP_RETURN_AVAILABLE_SIZE;
 
 /// Protobuf overhead per `TxRequestIds` element in the
@@ -29,12 +31,13 @@ use super::utxo::OP_RETURN_AVAILABLE_SIZE;
 /// field tag.
 const BAG_OVERHEAD: usize = 4;
 
-/// The protobuf overhead in bytes of wrapping a `BitcoinPreSignRequest`
-/// inside a `Signed<SignerMessage>` in libp2p gossipsub.
+/// The bytes that we set aside when sizing a `BitcoinPreSignRequest` so
+/// that, once wrapped in a `Signed<SignerMessage>` and published over
+/// libp2p gossipsub, receivers accept it.
 ///
 /// Note that the gossipsub `max_transmit_size` check applies to the
-/// encoded `Signed<SignerMessage>` bytes during publishing, and the full
-/// wire frame on receive [1].
+/// encoded `Signed<SignerMessage>` bytes during publishing, and to the
+/// full wire frame on receive; see [`GOSSIPSUB_MAX_TRANSMIT_SIZE`].
 ///
 /// This overhead accounts for:
 /// 1. The `fee_rate` and `last_fees` fields of the `BitcoinPreSignRequest`
@@ -44,7 +47,7 @@ const BAG_OVERHEAD: usize = 4;
 ///    chain tip block hash.
 /// 3. The protobuf fields added by libp2p-gossipsub. Each published
 ///    message is wrapped in a Message protobuf. The `Message` proto adds
-///    five fields around our payload [2]:
+///    five fields around our payload [1]:
 ///
 ///    ```proto
 ///    message Message {
@@ -57,7 +60,7 @@ const BAG_OVERHEAD: usize = 4;
 ///    }
 ///    ```
 ///
-///    These fields are populated in `build_raw_message` [3] in libp2p and
+///    These fields are populated in `build_raw_message` [2] in libp2p and
 ///    have the following max sizes:
 ///    1. 75 bytes. The `from` field is a peer ID, which is a
 ///       Multihash<64>. It needs 73 bytes in Rust and maxes out at 75
@@ -71,18 +74,21 @@ const BAG_OVERHEAD: usize = 4;
 ///       the message, DER encoded.
 ///    6. 33 bytes. The `key` field is the secp256k1 compressed public key
 ///       of the signer.
+/// 4. The start of the next RPC, which can sit in the receiver's read
+///    buffer when it checks the size of our RPC; see
+///    [`GOSSIPSUB_READ_BUFFER_SLACK`].
 ///
-/// [1]: <https://github.com/libp2p/rust-libp2p/blob/84153a559bdbcb92a48413dd2a31035800cb882d/misc/quick-protobuf-codec/src/lib.rs#L74-L89>
-/// [2]: <https://github.com/libp2p/rust-libp2p/blob/84153a559bdbcb92a48413dd2a31035800cb882d/protocols/gossipsub/src/generated/rpc.proto#L16-L23>
-/// [3]: <https://github.com/libp2p/rust-libp2p/blob/84153a559bdbcb92a48413dd2a31035800cb882d/protocols/gossipsub/src/behaviour.rs#L2810-L2821>
+/// [1]: <https://github.com/libp2p/rust-libp2p/blob/f2244686b3ad217d6cb62e5703e6d7fa90e20d99/protocols/gossipsub/src/generated/rpc.proto#L27-L34>
+/// [2]: <https://github.com/libp2p/rust-libp2p/blob/f2244686b3ad217d6cb62e5703e6d7fa90e20d99/protocols/gossipsub/src/behaviour.rs#L3044-L3128>
 ///
-/// Note that this overhead varies slightly with the inner payload size
+/// Note that items 1 through 3 vary slightly with the inner payload size
 /// because protobuf length varints grow with the encoded length. A
 /// Signed<SignerMessage> with an empty `BitcoinPreSignRequest` measures
 /// 162 bytes of overhead; and measures 168 bytes of overhead with a
 /// near-maximum-size `BitcoinPreSignRequest`. And as we can see from
-/// above, the libp2p gossipsub code adds around 200 bytes of overhead.
-const SIGNED_MESSAGE_OVERHEAD: usize = 1024;
+/// above, the libp2p gossipsub code adds around 200 bytes of overhead. We
+/// set aside 1 KiB for these items.
+const SIGNED_MESSAGE_OVERHEAD: usize = 1024 + GOSSIPSUB_READ_BUFFER_SLACK;
 
 /// Maximum serialized size of a `BitcoinPreSignRequest` message, not
 /// accounting for the `fee_rate` and `last_fees` fields.
@@ -109,7 +115,7 @@ pub const MAX_PRESIGN_REQUEST_SIZE: usize = GOSSIPSUB_MAX_TRANSMIT_SIZE - SIGNED
 /// are under this limit, then the transaction package will be under the
 /// bitcoin vsize limit, whatever the signers' key set.
 const PACKAGE_MAX_VSIZE: u64 = ((MAX_MEMPOOL_PACKAGE_SIZE as f64
-    - MAX_MEMPOOL_PACKAGE_TX_COUNT as f64 * MAX_BASE_TX_VSIZE)
+    - MAX_MEMPOOL_PACKAGE_TX_COUNT as f64 * ABSOLUTE_MAX_BASE_TX_VSIZE)
     / 5000.0) as u64
     * 5000;
 
@@ -123,7 +129,8 @@ const PACKAGE_MAX_VSIZE: u64 = ((MAX_MEMPOOL_PACKAGE_SIZE as f64
 /// ## Constraints
 ///
 /// Each bag is subject to the following constraints:
-/// 1. The combined votes against cannot exceed `max_votes_against`
+/// 1. The combined votes against cannot exceed `max_votes_against`, and
+///    every input must still have enough signers
 /// 2. The number of items requiring signatures cannot exceed
 ///    `max_needs_signature`
 /// 3. Withdrawal IDs must fit within the OP_RETURN size limit (~77 bytes)
@@ -135,6 +142,8 @@ const PACKAGE_MAX_VSIZE: u64 = ((MAX_MEMPOOL_PACKAGE_SIZE as f64
 /// - `max_votes_against`: Maximum allowed votes against for any bag
 /// - `max_needs_signature`: Maximum number of items requiring signatures in a
 ///   bag
+/// - `signer_utxo_signers`: The signers that can sign for the signers'
+///   UTXO, which the first bag spends
 ///
 /// ## Notes
 /// - Items that exceed constraints individually are silently ignored
@@ -146,6 +155,7 @@ pub fn compute_optimal_packages<I, T>(
     items: I,
     max_votes_against: u32,
     max_needs_signature: u16,
+    signer_utxo_signers: InputSigners,
 ) -> impl Iterator<Item = Vec<T>>
 where
     I: IntoIterator<Item = T>,
@@ -154,7 +164,7 @@ where
     // Now we just add each item into a bag, and return the
     // collection of bags afterward.
     // Create config and packager
-    let config = PackagerConfig::new(max_votes_against, max_needs_signature);
+    let config = PackagerConfig::new(max_votes_against, max_needs_signature, signer_utxo_signers);
     let mut packager = BestFitPackager::new(config);
 
     for item in items {
@@ -175,6 +185,7 @@ where
 /// 3. The virtual size of the request when included in a sweep transaction.
 /// 4. Whether the withdrawal IDs can fit within an OP_RETURN output's
 ///    size limits.
+/// 5. Which signers can sign for the request's input, if it has one.
 ///
 /// This trait has methods that capture all of these factors.
 pub trait Weighted {
@@ -199,6 +210,10 @@ pub trait Weighted {
     /// ## Returns
     /// A bitmap representing votes against this item.
     fn votes(&self) -> u128;
+
+    /// The signers that can sign for this item, or `None` for items that
+    /// are not inputs, like withdrawals.
+    fn input_signers(&self) -> Option<&InputSigners>;
 
     /// The virtual size of the item in vbytes. This is supposed to be the
     /// total bitcoin weight of the request once signed on the bitcoin
@@ -261,6 +276,12 @@ struct PackagerConfig {
     /// This prevents the `BitcoinPreSignRequest` from exceeding the
     /// gossipsub wire message size limit.
     max_total_presign_size: usize,
+    /// The signers that can sign for the signers' UTXO.
+    ///
+    /// Only the first bag spends the signers' UTXO, and it may be locked
+    /// by an older key set than the current one. Later bags spend new
+    /// signer outputs from earlier bags.
+    signer_utxo_signers: InputSigners,
 }
 
 impl PackagerConfig {
@@ -270,13 +291,16 @@ impl PackagerConfig {
     /// - `max_votes_against`: Maximum allowed votes against for any bag
     /// - `max_signatures`: Maximum number of items requiring signatures in a
     ///   bag
+    /// - `signer_utxo_signers`: The signers that can sign for the signers'
+    ///   UTXO
     ///
     /// ## Returns
     /// A new `PackagerConfig` with default values for other constraints.
-    fn new(max_votes_against: u32, max_signatures: u16) -> Self {
+    fn new(max_votes_against: u32, max_signatures: u16, signer_utxo_signers: InputSigners) -> Self {
         Self {
             max_votes_against,
             max_signatures,
+            signer_utxo_signers,
             max_total_vsize: PACKAGE_MAX_VSIZE,
             max_op_return_size: OP_RETURN_AVAILABLE_SIZE,
             max_total_presign_size: MAX_PRESIGN_REQUEST_SIZE,
@@ -300,6 +324,8 @@ struct Bag<T> {
     items: Vec<T>,
     /// Combined votes bitmap (using bitwise OR)
     votes_bitmap: u128,
+    /// The distinct input signers of the items in this bag
+    input_signers: Vec<InputSigners>,
     /// Count of items requiring signatures
     items_needing_signatures: u16,
     /// Total virtual size of items in this bag
@@ -323,6 +349,7 @@ where
         Bag {
             config,
             votes_bitmap: 0,
+            input_signers: Vec::new(),
             items_needing_signatures: 0,
             vsize: 0,
             items: Vec::new(),
@@ -353,6 +380,11 @@ where
     /// - `item`: Item to add to the bag
     fn add_item(&mut self, item: T) {
         self.votes_bitmap |= item.votes();
+        if let Some(input_signers) = item.input_signers()
+            && !self.input_signers.contains(input_signers)
+        {
+            self.input_signers.push(*input_signers);
+        }
         self.items_needing_signatures += item.needs_signature() as u16;
         self.vsize += item.vsize();
 
@@ -370,7 +402,8 @@ where
     /// constraints.
     ///
     /// An item is compatible when:
-    /// 1. Combined votes against ≤ max_votes_against
+    /// 1. Combined votes against ≤ max_votes_against, and every input
+    ///    still has enough signers
     /// 2. Combined signature requirements ≤ max_signatures
     /// 3. Withdrawal ID (if any) fits within remaining OP_RETURN space
     ///
@@ -391,10 +424,21 @@ where
     /// - `item`: Item to check for vote compatibility
     ///
     /// ## Returns
-    /// `true` if the combined votes don't exceed the maximum allowed.
+    /// `true` if the combined votes don't exceed the maximum allowed and
+    /// every input still has enough signers.
     fn votes_compatible(&self, item: &T) -> bool {
         let combined_votes = self.votes_bitmap | item.votes();
-        combined_votes.count_ones() <= self.config.max_votes_against
+        let within_max_votes = combined_votes.count_ones() <= self.config.max_votes_against;
+
+        // A signer that votes against any item won't sign any input.
+        let inputs_have_enough_signers = self
+            .input_signers
+            .iter()
+            .chain(item.input_signers())
+            .chain([&self.config.signer_utxo_signers])
+            .all(|input_signers| input_signers.has_enough_signers(combined_votes));
+
+        within_max_votes && inputs_have_enough_signers
     }
 
     /// Check if an item's signature requirement is compatible with this bag.
@@ -571,9 +615,15 @@ impl<T: Weighted> BestFitPackager<T> {
         let mut total_presign_size = self
             .total_presign_size
             .saturating_add(item.presign_weight());
+        let lacks_signers = item
+            .input_signers()
+            .into_iter()
+            .chain([&self.config.signer_utxo_signers])
+            .any(|input_signers| !input_signers.has_enough_signers(item.votes()));
 
         // Early exits for items exceeding our bag-independent limits.
         if votes_against > self.config.max_votes_against
+            || lacks_signers
             || total_package_vsize > self.config.max_total_vsize
             || total_presign_size > self.config.max_total_presign_size
         {
@@ -695,6 +745,7 @@ mod tests {
                 config,
                 items: Vec::new(),
                 votes_bitmap: 0,
+                input_signers: Vec::new(),
                 items_needing_signatures: 0,
                 vsize: 0,
                 withdrawal_ids: Vec::new(),
@@ -813,6 +864,10 @@ mod tests {
             votes.load()
         }
 
+        fn input_signers(&self) -> Option<&InputSigners> {
+            None
+        }
+
         fn vsize(&self) -> u64 {
             self.vsize
         }
@@ -909,8 +964,12 @@ mod tests {
         expected_bag_vsizes: [0, 0],
     } ; "votes-against-placement")]
     fn returns_optimal_placements<const N: usize>(case: VotesTestCase<N>) {
-        let ans =
-            compute_optimal_packages(case.items, case.max_votes_against, case.max_needs_signature);
+        let ans = compute_optimal_packages(
+            case.items,
+            case.max_votes_against,
+            case.max_needs_signature,
+            InputSigners::unconstrained(),
+        );
         let collection = ans.collect::<Vec<_>>();
         let iter = collection
             .iter()
@@ -932,7 +991,7 @@ mod tests {
     /// and large sets that exceed the size limit.
     #[test]
     fn test_can_fit_withdrawal_ids() {
-        let config = PackagerConfig::new(1, 10);
+        let config = PackagerConfig::new(1, 10, InputSigners::unconstrained());
         let bag = Bag::<RequestItem>::new(config);
 
         // Small set should fit
@@ -955,14 +1014,23 @@ mod tests {
 
         let max_needs_signature = 100;
         let max_votes_against = 3;
-        let packages1 =
-            compute_optimal_packages(items.clone(), max_votes_against, max_needs_signature)
-                .collect::<Vec<_>>();
+        let packages1 = compute_optimal_packages(
+            items.clone(),
+            max_votes_against,
+            max_needs_signature,
+            InputSigners::unconstrained(),
+        )
+        .collect::<Vec<_>>();
 
         items.shuffle(&mut rng);
 
-        let packages2 = compute_optimal_packages(items, max_votes_against, max_needs_signature)
-            .collect::<Vec<_>>();
+        let packages2 = compute_optimal_packages(
+            items,
+            max_votes_against,
+            max_needs_signature,
+            InputSigners::unconstrained(),
+        )
+        .collect::<Vec<_>>();
 
         assert_ne!(packages1, packages2);
     }
@@ -971,7 +1039,7 @@ mod tests {
     #[test]
     fn test_bag_collects_withdrawal_ids() {
         // Create a bag with one withdrawal ID
-        let config = PackagerConfig::new(1, 10);
+        let config = PackagerConfig::new(1, 10, InputSigners::unconstrained());
         let mut bag = Bag::new(config);
         bag.add_item(RequestItem::no_votes().wid(42));
 
@@ -1008,7 +1076,7 @@ mod tests {
     #[test_case(&[1], &[1], 1 => true; "same_votes_within_max")]
     #[test_case(&[1, 2], &[1], 2 => true; "combined_unique_votes_at_limit")]
     fn test_votes_compatible(bag_votes: &[usize], item_votes: &[usize], max_votes: u32) -> bool {
-        let config = PackagerConfig::new(max_votes, 5);
+        let config = PackagerConfig::new(max_votes, 5, InputSigners::unconstrained());
         let bag = Bag::from_items(config, vec![RequestItem::with_votes(bag_votes).vsize(10)]);
         let item = RequestItem::with_votes(item_votes).vsize(10);
         bag.votes_compatible(&item)
@@ -1025,7 +1093,7 @@ mod tests {
     #[test_case(4, true, 5 => true; "under_max_sigs_sig_required")]
     #[test_case(5, true, 5 => false; "at_max_sigs_sig_required")]
     fn test_signatures_compatible(bag_sigs: u16, item_needs_sig: bool, max_sigs: u16) -> bool {
-        let config = PackagerConfig::new(2, max_sigs);
+        let config = PackagerConfig::new(2, max_sigs, InputSigners::unconstrained());
 
         // Create a bag with the specified number of signatures
         let mut bag = Bag::from_items(
@@ -1058,7 +1126,7 @@ mod tests {
     #[test_case((1..50).collect::<Vec<u64>>(), Some(300) => true; "many_small_ids_compatible")]
     #[test_case(vec![1, 2, 4, 5], Some(3) => true; "new_id_within_existing_range")]
     fn test_withdrawal_id_compatible(bag_ids: Vec<u64>, item_id: Option<u64>) -> bool {
-        let config = PackagerConfig::new(2, 5);
+        let config = PackagerConfig::new(2, 5, InputSigners::unconstrained());
 
         // Create a bag with specified withdrawal IDs
         let mut bag = Bag::new(config);
@@ -1107,7 +1175,7 @@ mod tests {
         let last_safe_id = ids.pop().unwrap();
 
         // Create the bag with the IDs that are just under the limit
-        let config = PackagerConfig::new(2, 5);
+        let config = PackagerConfig::new(2, 5, InputSigners::unconstrained());
         let mut bag = Bag::<RequestItem>::new(config);
         bag.withdrawal_ids = ids;
 
@@ -1133,7 +1201,7 @@ mod tests {
     /// for an item to be compatible.
     #[test]
     fn test_is_compatible() {
-        let config = PackagerConfig::new(2, 5);
+        let config = PackagerConfig::new(2, 5, InputSigners::unconstrained());
 
         // Create a bag with 1 vote against and 2 signatures needed
         let bag = Bag::from_items(
@@ -1167,7 +1235,7 @@ mod tests {
     #[test_case(&[2], &[1] => 2; "two_differences")]
     #[test_case(&[1, 2], &[1] => 1; "one_difference")]
     fn test_compatibility_score(bag_votes: &[usize], item_votes: &[usize]) -> u32 {
-        let config = PackagerConfig::new(5, 10);
+        let config = PackagerConfig::new(5, 10, InputSigners::unconstrained());
         let bag = Bag::from_items(config, vec![RequestItem::with_votes(bag_votes).vsize(10)]);
         let item = RequestItem::with_votes(item_votes).vsize(10);
         bag.compatibility_score(&item)
@@ -1218,7 +1286,7 @@ mod tests {
         test_item: RequestItem,
         expected_result: Option<usize>,
     ) {
-        let config = PackagerConfig::new(2, 5);
+        let config = PackagerConfig::new(2, 5, InputSigners::unconstrained());
         let mut packager = BestFitPackager::<RequestItem>::new(config);
 
         // Setup bags
@@ -1250,7 +1318,7 @@ mod tests {
     /// - Handling withdrawal ID constraints
     #[test]
     fn test_insert_item() {
-        let config = PackagerConfig::new(2, 5);
+        let config = PackagerConfig::new(2, 5, InputSigners::unconstrained());
         let mut packager = BestFitPackager::<RequestItem>::new(config);
 
         // Add first item - should create a new bag
@@ -1317,7 +1385,8 @@ mod tests {
         items.push(RequestItem::with_vote(1).wid(3000)); // Different vote pattern
         items.push(RequestItem::no_votes().wid(10000)); // Large ID
 
-        let bags = compute_optimal_packages(items, 1, 5).collect::<Vec<_>>();
+        let bags = compute_optimal_packages(items, 1, 5, InputSigners::unconstrained())
+            .collect::<Vec<_>>();
 
         // Verify multiple bags were created due to both vote and withdrawal ID constraints
         assert!(bags.len() > 1);
@@ -1360,7 +1429,7 @@ mod tests {
     #[test]
     fn test_insert_item_respects_presign_size_limit() {
         let max_signatures = 10000;
-        let config = PackagerConfig::new(5, max_signatures);
+        let config = PackagerConfig::new(5, max_signatures, InputSigners::unconstrained());
         let mut packager = BestFitPackager::<RequestItem>::new(config);
 
         // Each deposit has presign weight DEPOSIT_PRESIGN_WEIGHT (48 bytes).
@@ -1405,6 +1474,7 @@ mod tests {
                 outpoint: Unit.fake_with_rng::<bitcoin::OutPoint, _>(&mut rng),
                 max_fee: 10_000,
                 signer_bitmap: BitArray::ZERO,
+                input_signers: InputSigners::unconstrained(),
                 amount: 100_000,
                 deposit_script: bitcoin::ScriptBuf::new(),
                 reclaim_script_hash: TaprootScriptHash::zeros(),
@@ -1557,6 +1627,7 @@ mod tests {
                 outpoint: Unit.fake_with_rng::<bitcoin::OutPoint, _>(&mut rng),
                 max_fee: 10_000,
                 signer_bitmap: BitArray::ZERO,
+                input_signers: InputSigners::unconstrained(),
                 amount: 100_000,
                 deposit_script: bitcoin::ScriptBuf::new(),
                 reclaim_script_hash: TaprootScriptHash::zeros(),
@@ -1599,7 +1670,11 @@ mod tests {
         // that we stop producing bags because of the pre-sign request
         // size. We also want to inspect the total_presign_size and check
         // it against reality.
-        let mut config = PackagerConfig::new(max_votes_against, max_needs_signature);
+        let mut config = PackagerConfig::new(
+            max_votes_against,
+            max_needs_signature,
+            InputSigners::unconstrained(),
+        );
         // We want the max_total_vsize to be as large as possible to make
         // sure that we only stop adding items because of the pre-sign
         // request size.

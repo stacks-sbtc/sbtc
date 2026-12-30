@@ -52,11 +52,18 @@ use crate::storage::model::TxPrevoutType;
 use crate::util::FutureExt as _;
 use bitcoin::Amount;
 use bitcoin::BlockHash;
+use bitcoin::OutPoint;
 use bitcoin::ScriptBuf;
+use bitcoin::hashes::Hash as _;
 use futures::stream::StreamExt as _;
 use sbtc::deposits::CreateDepositRequest;
 use sbtc::deposits::DepositInfo;
+use sha2::Digest as _;
 use std::collections::HashSet;
+
+use crate::MAX_DEPOSIT_VALIDATIONS_PER_BLOCK;
+use crate::WITHDRAWAL_BLOCKS_EXPIRY;
+use crate::WITHDRAWAL_FINALITY_MIN_BITCOIN_BLOCKS;
 
 /// Per-block budget for retrying Emily `GET /limits`.
 const LIMITS_RETRY_BUDGET: Duration = Duration::from_secs(120);
@@ -185,6 +192,10 @@ where
                     )
                     .increment(1);
 
+                    if let Err(error) = self.write_registry_signer_key_set().await {
+                        tracing::error!(%error, "could not write the registry signer key set");
+                    }
+
                     if let Err(error) = self.process_bitcoin_chain_tip(block_hash).await {
                         tracing::error!(%error, "could not process bitcoin blocks");
                     }
@@ -212,7 +223,7 @@ where
                     }
 
                     tracing::info!("loading latest deposit requests from Emily");
-                    if let Err(error) = self.load_latest_deposit_requests().await {
+                    if let Err(error) = self.load_latest_deposit_requests(&chain_tip).await {
                         tracing::error!(%error, "could not load latest deposit requests from Emily");
                     }
 
@@ -233,13 +244,50 @@ where
     }
 }
 
+/// The rank of a deposit request at the given bitcoin chain tip.
+fn deposit_request_rank(outpoint: &OutPoint, chain_tip: &BitcoinBlockHash) -> [u8; 32] {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(outpoint.txid.to_byte_array());
+    hasher.update(outpoint.vout.to_be_bytes());
+    hasher.update(chain_tip.as_ref());
+    hasher.finalize().into()
+}
+
 impl<C: Context, B> BlockObserver<C, B> {
     /// Fetch deposit requests from Emily and store the ones that pass
     /// validation into the database.
+    ///
+    /// Requests already stored within the context window are skipped. Of
+    /// the rest, we validate the [`MAX_DEPOSIT_VALIDATIONS_PER_BLOCK`]
+    /// with the lowest [`deposit_request_rank`] at the given chain tip.
     #[tracing::instrument(skip_all)]
-    async fn load_latest_deposit_requests(&self) -> Result<(), Error> {
+    async fn load_latest_deposit_requests(&self, chain_tip: &BitcoinBlockRef) -> Result<(), Error> {
         let requests = self.context.get_emily_client().get_deposits().await?;
-        self.load_requests(&requests).await
+        let context_window = self.context.config().signer.context_window;
+        let known = self
+            .context
+            .get_storage()
+            .get_confirmed_deposit_outpoints(context_window)
+            .await?;
+
+        let fetched = requests.len();
+        let mut selected: Vec<CreateDepositRequest> = requests
+            .into_iter()
+            .filter(|request| !known.contains(&request.outpoint))
+            .collect();
+
+        // Sort the deposit requests pseudorandomly.
+        selected.sort_by_cached_key(|request| {
+            deposit_request_rank(&request.outpoint, &chain_tip.block_hash)
+        });
+        selected.truncate(MAX_DEPOSIT_VALIDATIONS_PER_BLOCK);
+
+        tracing::debug!(
+            fetched,
+            selected = selected.len(),
+            "selected deposit requests"
+        );
+        self.load_requests(&selected).await
     }
 
     /// Validate the given deposit requests and store the ones that pass
@@ -602,17 +650,100 @@ impl<C: Context, B> BlockObserver<C, B> {
         Ok(())
     }
 
+    /// Write the key set of the signer set in the sbtc-registry to the
+    /// database.
+    ///
+    /// # Notes
+    ///
+    /// The block observer only records transactions that touch a
+    /// scriptPubKey that it already knows about. Without this, a signer
+    /// that joins the signer set, or whose bootstrap signer set differs
+    /// from the registry, may have no record of a signers' UTXO locked by
+    /// the registry signer set until a sweep spends it. This means that we
+    /// need to write this key set before processing new bitcoin blocks.
+    async fn write_registry_signer_key_set(&self) -> Result<(), Error> {
+        let Some(info) = get_signer_set_info(&self.context).await? else {
+            return Ok(());
+        };
+
+        let public_keys = info.signer_set.iter().map(Into::into);
+        let key_set = sbtc::SignerKeySet::derive(public_keys, info.signatures_required)?;
+        let key_set_id = key_set.id();
+
+        tracing::debug!(%key_set_id, "writing the registry signer key set");
+
+        self.context
+            .get_storage_mut()
+            .write_signer_key_set(&SignerKeySet::from(key_set))
+            .await
+    }
+
+    /// Update the cached exclusive upper bound for final withdrawal-request
+    /// burn-view heights.
+    ///
+    /// If there is no Stacks chain tip or the query fails, this logs the
+    /// error and clears the height. This makes withdrawals ineligible while
+    /// allowing the remaining signer state to be updated. The minimum
+    /// withdrawal height is derived from the Bitcoin tip that the current
+    /// signer state update is processing.
+    async fn set_withdrawal_finality_height(&self, chain_tip: &BitcoinBlockRef) {
+        let state = self.context.state();
+        state.set_withdrawal_finality_height(None);
+
+        let Some(stacks_chain_tip) = state.stacks_chain_tip() else {
+            tracing::error!(
+                error = %Error::NoStacksChainTip,
+                "could not update the withdrawal finality height; disabling withdrawals"
+            );
+            return;
+        };
+
+        let minimum_withdrawal_height = chain_tip
+            .block_height
+            .saturating_sub(WITHDRAWAL_BLOCKS_EXPIRY);
+        let result = self
+            .context
+            .get_storage()
+            .get_withdrawal_finality_height(
+                &stacks_chain_tip.block_hash,
+                WITHDRAWAL_FINALITY_MIN_BITCOIN_BLOCKS,
+                minimum_withdrawal_height,
+            )
+            .await;
+
+        let withdrawal_finality_height = match result {
+            Ok(height) => height,
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "could not update the withdrawal finality height; disabling withdrawals"
+                );
+                return;
+            }
+        };
+
+        tracing::info!(
+            ?withdrawal_finality_height,
+            "using this withdrawal finality height"
+        );
+        state.set_withdrawal_finality_height(withdrawal_finality_height);
+    }
+
     /// Update the `SignerState` object with data that is unlikely to
     /// change until the arrival of the next bitcoin block.
     ///
     /// # Notes
     ///
     /// The function updates the following:
+    /// * The withdrawal finality height, clearing it if the query fails.
     /// * sBTC limits from Emily, or zero limits if they can't be computed.
     /// * The current signer set.
     /// * The current aggregate key.
     /// * The current bitcoin chain tip.
     async fn update_signer_state(&self, chain_tip: BitcoinBlockRef) -> Result<(), Error> {
+        tracing::info!("updating the signer state with the withdrawal finality height");
+        self.set_withdrawal_finality_height(&chain_tip).await;
+
         tracing::info!("loading sbtc limits from Emily");
         if let Err(error) = self.update_sbtc_limits(chain_tip.block_hash).await {
             tracing::error!(%error, "could not update sBTC limits, using zero limits for this block");
@@ -880,7 +1011,6 @@ mod tests {
     use bitcoin::TxOut;
     use bitcoin::Witness;
     use bitcoin::absolute;
-    use bitcoin::hashes::Hash as _;
     use bitcoin::taproot::LeafVersion;
     use bitcoin::transaction;
     use fake::Dummy as _;
@@ -897,12 +1027,131 @@ mod tests {
     use crate::keys::PublicKey;
     use crate::storage;
     use crate::storage::model::BitcoinBlockHash;
+    use crate::storage::model::BitcoinBlockHeight;
     use crate::storage::model::DkgSharesStatus;
     use crate::testing::block_observer::TestHarness;
     use crate::testing::context::*;
     use crate::testing::get_rng;
 
     use super::*;
+
+    /// Check that a missing Stacks chain tip clears the previous withdrawal
+    /// finality height.
+    #[tokio::test]
+    async fn finality_update_without_stacks_tip_clears_previous_height() {
+        let ctx = TestContext::default_mocked();
+        let previous_height = BitcoinBlockHeight::from(42u64);
+        ctx.state()
+            .set_withdrawal_finality_height(Some(previous_height));
+        assert_eq!(
+            ctx.state().withdrawal_finality_height(),
+            Some(previous_height)
+        );
+
+        let block_observer = BlockObserver {
+            context: ctx.clone(),
+            bitcoin_block_source: (),
+        };
+
+        let bitcoin_chain_tip: BitcoinBlockRef = model::BitcoinBlock::new_genesis().into();
+        block_observer
+            .set_withdrawal_finality_height(&bitcoin_chain_tip)
+            .await;
+
+        assert!(ctx.state().withdrawal_finality_height().is_none());
+    }
+
+    /// Check that a successful finality query replaces the cached height.
+    #[tokio::test]
+    async fn finality_update_stores_query_result() {
+        let storage = storage::memory::Store::new_shared();
+        let bitcoin_0 = model::BitcoinBlock::new_genesis();
+        storage.write_bitcoin_block(&bitcoin_0).await.unwrap();
+
+        let mut bitcoin_parent = bitcoin_0;
+        for _ in 1..=25 {
+            let block = bitcoin_parent.new_child();
+            storage.write_bitcoin_block(&block).await.unwrap();
+            bitcoin_parent = block;
+        }
+        let bitcoin_25 = bitcoin_parent;
+        let bitcoin_26 = bitcoin_25.new_child();
+        storage.write_bitcoin_block(&bitcoin_26).await.unwrap();
+
+        bitcoin_parent = bitcoin_26.clone();
+        for _ in 27..=30 {
+            let block = bitcoin_parent.new_child();
+            storage.write_bitcoin_block(&block).await.unwrap();
+            bitcoin_parent = block;
+        }
+        storage
+            .set_canonical_bitcoin_blockchain(&bitcoin_parent.block_hash)
+            .await
+            .unwrap();
+
+        let parent_tenure = model::StacksBlock::new_genesis().anchored_to(&bitcoin_25);
+        let checkpoint_start = parent_tenure.new_child().anchored_to(&bitcoin_26);
+        let checkpoint_second = checkpoint_start.new_child();
+        let checkpoint_third = checkpoint_second.new_child();
+        for block in [
+            &parent_tenure,
+            &checkpoint_start,
+            &checkpoint_second,
+            &checkpoint_third,
+        ] {
+            storage.write_stacks_block(block).await.unwrap();
+        }
+
+        let ctx = TestContext::builder()
+            .with_storage(storage)
+            .with_mocked_clients()
+            .build();
+        ctx.state()
+            .set_stacks_chain_tip(checkpoint_third.clone().into());
+        let block_observer = BlockObserver {
+            context: ctx.clone(),
+            bitcoin_block_source: (),
+        };
+
+        let bitcoin_chain_tip: BitcoinBlockRef = bitcoin_parent.into();
+        block_observer
+            .set_withdrawal_finality_height(&bitcoin_chain_tip)
+            .await;
+
+        assert_eq!(
+            ctx.state().withdrawal_finality_height(),
+            Some(bitcoin_25.block_height)
+        );
+    }
+
+    /// Check that a storage error clears the previous finality height.
+    #[tokio::test]
+    async fn finality_update_storage_error_clears_previous_height() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@localhost/postgres")
+            .unwrap();
+        pool.close().await;
+        let storage = storage::postgres::PgStore::from(pool);
+        let ctx = TestContext::builder()
+            .with_storage(storage)
+            .with_mocked_clients()
+            .build();
+        let stacks_chain_tip: StacksBlockRef = fake::Faker.fake();
+        ctx.state().set_stacks_chain_tip(stacks_chain_tip);
+        ctx.state()
+            .set_withdrawal_finality_height(Some(BitcoinBlockHeight::from(42u64)));
+        let block_observer = BlockObserver {
+            context: ctx.clone(),
+            bitcoin_block_source: (),
+        };
+
+        let bitcoin_chain_tip: BitcoinBlockRef = fake::Faker.fake();
+        block_observer
+            .set_withdrawal_finality_height(&bitcoin_chain_tip)
+            .await;
+
+        assert!(ctx.state().withdrawal_finality_height().is_none());
+    }
 
     #[test]
     fn recovers_v2_key_set_only_from_a_known_signer_input() {
@@ -1280,7 +1529,11 @@ mod tests {
             assert_eq!(db.deposit_requests.len(), 0);
         }
 
-        block_observer.load_latest_deposit_requests().await.unwrap();
+        let chain_tip: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut rng);
+        block_observer
+            .load_latest_deposit_requests(&chain_tip)
+            .await
+            .unwrap();
         // Only the transactions from tx_setup0 and tx_setup3 were valid.
         // Note that, since we are not using a real block hash stored in
         // the database. Our DbRead function won't actually find it. And in
@@ -1368,7 +1621,11 @@ mod tests {
             bitcoin_block_source: (),
         };
 
-        block_observer.load_latest_deposit_requests().await.unwrap();
+        let chain_tip: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut rng);
+        block_observer
+            .load_latest_deposit_requests(&chain_tip)
+            .await
+            .unwrap();
 
         let storage = storage.lock().await;
         assert_eq!(storage.deposit_requests.len(), 1);
@@ -1380,6 +1637,221 @@ mod tests {
                 .bitcoin_transactions_to_blocks
                 .contains_key(&db_outpoint.0)
         );
+    }
+
+    /// Emily requests past the per-block cap wait for a later block, and
+    /// requests already stored don't take a slot.
+    #[tokio::test]
+    async fn deposit_validations_are_capped_per_block() {
+        let mut rng = get_rng();
+        let mut test_harness = TestHarness::generate(&mut rng, 20, 0..5);
+        let deposit_block = test_harness.bitcoin_blocks()[5].block_hash;
+
+        // Without the stored-request filter, the second call ranks the
+        // same 100 requests first again.
+        let amounts = [500_000; MAX_DEPOSIT_VALIDATIONS_PER_BLOCK * 3 / 2];
+        let setup = sbtc::testing::deposits::tx_setup(150, 32_000, &amounts);
+        let txid = setup.tx.compute_txid();
+        let requests: Vec<CreateDepositRequest> = (0..)
+            .zip(setup.deposits.iter().zip(&setup.reclaims))
+            .map(|(vout, (deposit, reclaim))| CreateDepositRequest {
+                outpoint: OutPoint { txid, vout },
+                deposit_script: deposit.deposit_script(),
+                reclaim_script: reclaim.reclaim_script(),
+                recipient: None,
+                max_fee: None,
+            })
+            .collect();
+
+        let response = GetTxResponse {
+            tx: setup.tx.clone(),
+            block_hash: Some(deposit_block),
+            confirmations: None,
+            block_time: None,
+        };
+        test_harness.add_deposit(txid, response);
+        test_harness.add_pending_deposits(&requests);
+
+        let storage = storage::memory::Store::new_shared();
+        let block_observer = observer_on_harness_chain(&test_harness, &storage).await;
+        let chain_tip = test_harness.bitcoin_blocks().last().unwrap();
+        let chain_tip = BitcoinBlockRef {
+            block_hash: chain_tip.block_hash.into(),
+            block_height: chain_tip.height,
+        };
+
+        block_observer
+            .load_latest_deposit_requests(&chain_tip)
+            .await
+            .unwrap();
+        let stored = stored_outpoints(&storage).await;
+        assert_eq!(stored.len(), MAX_DEPOSIT_VALIDATIONS_PER_BLOCK);
+
+        block_observer
+            .load_latest_deposit_requests(&chain_tip)
+            .await
+            .unwrap();
+        let all: BTreeSet<_> = requests.iter().map(|request| request.outpoint).collect();
+        assert_eq!(stored_outpoints(&storage).await, all);
+    }
+
+    /// A deposit listed behind more never-confirming requests than one
+    /// block validates is still validated within a few blocks.
+    #[tokio::test]
+    async fn deposits_behind_unconfirmed_requests_get_validated() {
+        let mut rng = get_rng();
+        let mut test_harness = TestHarness::generate(&mut rng, 20, 0..5);
+        let deposit_block = test_harness.bitcoin_blocks()[5].block_hash;
+
+        let setup = sbtc::testing::deposits::tx_setup(150, 32_000, &[500_000]);
+        let deposit = CreateDepositRequest {
+            outpoint: OutPoint::new(setup.tx.compute_txid(), 0),
+            deposit_script: setup.deposits[0].deposit_script(),
+            reclaim_script: setup.reclaims[0].reclaim_script(),
+            recipient: None,
+            max_fee: None,
+        };
+        let response = GetTxResponse {
+            tx: setup.tx.clone(),
+            block_hash: Some(deposit_block),
+            confirmations: None,
+            block_time: None,
+        };
+        test_harness.add_deposit(deposit.outpoint.txid, response);
+
+        // bitcoin-core knows none of these transactions.
+        let mut requests: Vec<_> = std::iter::repeat_with(|| {
+            let txid: BitcoinTxId = fake::Faker.fake_with_rng(&mut rng);
+            CreateDepositRequest {
+                outpoint: OutPoint::new(txid.into(), 0),
+                ..deposit.clone()
+            }
+        })
+        .take(2 * MAX_DEPOSIT_VALIDATIONS_PER_BLOCK)
+        .collect();
+        requests.push(deposit.clone());
+        test_harness.add_pending_deposits(&requests);
+
+        let storage = storage::memory::Store::new_shared();
+        let block_observer = observer_on_harness_chain(&test_harness, &storage).await;
+
+        // Each new chain tip ranks the deposit among the first 100 of
+        // 201 with probability 100/201, so 40 blocks miss it with
+        // probability below 1e-11.
+        let mut blocks = 0;
+        while !stored_outpoints(&storage).await.contains(&deposit.outpoint) {
+            assert!(
+                blocks < 40,
+                "the deposit was not validated in {blocks} blocks"
+            );
+            let chain_tip: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut rng);
+            block_observer
+                .load_latest_deposit_requests(&chain_tip)
+                .await
+                .unwrap();
+            blocks += 1;
+        }
+    }
+
+    /// Signers at the same chain tip validate the same Emily requests,
+    /// wherever those requests appear in Emily's list, and a different
+    /// chain tip gives a different selection.
+    #[tokio::test]
+    async fn deposit_selection_depends_only_on_the_chain_tip() {
+        let mut rng = get_rng();
+        let mut test_harness = TestHarness::generate(&mut rng, 20, 0..5);
+        let deposit_block = test_harness.bitcoin_blocks()[5].block_hash;
+
+        let amounts = [500_000; MAX_DEPOSIT_VALIDATIONS_PER_BLOCK * 3 / 2];
+        let setup = sbtc::testing::deposits::tx_setup(150, 32_000, &amounts);
+        let txid = setup.tx.compute_txid();
+        let requests: Vec<CreateDepositRequest> = (0..)
+            .zip(setup.deposits.iter().zip(&setup.reclaims))
+            .map(|(vout, (deposit, reclaim))| CreateDepositRequest {
+                outpoint: OutPoint { txid, vout },
+                deposit_script: deposit.deposit_script(),
+                reclaim_script: reclaim.reclaim_script(),
+                recipient: None,
+                max_fee: None,
+            })
+            .collect();
+
+        let response = GetTxResponse {
+            tx: setup.tx.clone(),
+            block_hash: Some(deposit_block),
+            confirmations: None,
+            block_time: None,
+        };
+        test_harness.add_deposit(txid, response);
+
+        // Emily lists newest first, so requests added between two
+        // signers' calls shift where every other request appears. Reading
+        // the list reversed checks that the rank ignores list position.
+        let mut reversed_harness = test_harness.clone();
+        test_harness.add_pending_deposits(&requests);
+        let reversed: Vec<_> = requests.iter().rev().cloned().collect();
+        reversed_harness.add_pending_deposits(&reversed);
+
+        let tip_a: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut rng);
+        let tip_b: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut rng);
+
+        let runs = [
+            (&test_harness, tip_a),
+            (&reversed_harness, tip_a),
+            (&test_harness, tip_b),
+        ];
+        let mut selections = Vec::new();
+        for (harness, chain_tip) in runs {
+            let storage = storage::memory::Store::new_shared();
+            let block_observer = observer_on_harness_chain(harness, &storage).await;
+            block_observer
+                .load_latest_deposit_requests(&chain_tip)
+                .await
+                .unwrap();
+            selections.push(stored_outpoints(&storage).await);
+        }
+
+        assert_eq!(selections[0].len(), MAX_DEPOSIT_VALIDATIONS_PER_BLOCK);
+        assert_eq!(selections[0], selections[1]);
+        assert_ne!(selections[0], selections[2]);
+    }
+
+    /// An observer over the bitcoin chain of `test_harness`, which it
+    /// stores and marks canonical.
+    async fn observer_on_harness_chain(
+        test_harness: &TestHarness,
+        storage: &storage::memory::SharedStore,
+    ) -> BlockObserver<
+        TestContext<storage::memory::SharedStore, TestHarness, TestHarness, TestHarness>,
+        (),
+    > {
+        let min_height = test_harness.min_block_height();
+        let ctx = TestContext::builder()
+            .with_storage(storage.clone())
+            .with_stacks_client(test_harness.clone())
+            .with_emily_client(test_harness.clone())
+            .with_bitcoin_client(test_harness.clone())
+            .modify_settings(|settings| settings.signer.sbtc_bitcoin_start_height = min_height)
+            .build();
+        let block_observer = BlockObserver {
+            context: ctx,
+            bitcoin_block_source: (),
+        };
+        let chain_tip = test_harness.bitcoin_blocks().last().unwrap().block_hash;
+        block_observer
+            .process_bitcoin_chain_tip(chain_tip)
+            .await
+            .unwrap();
+        block_observer
+    }
+
+    async fn stored_outpoints(storage: &storage::memory::SharedStore) -> BTreeSet<OutPoint> {
+        let store = storage.lock().await;
+        let outpoints = store
+            .deposit_requests
+            .values()
+            .map(model::DepositRequest::outpoint);
+        outpoints.collect()
     }
 
     /// Test that `BlockObserver::extract_sbtc_transactions` takes the

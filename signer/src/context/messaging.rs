@@ -45,6 +45,8 @@ pub enum SignerEvent {
     TxSigner(TxSignerEvent),
     /// Transaction coordinator events
     TxCoordinator(TxCoordinatorEvent),
+    /// Rotation readiness events
+    RotationReadiness(RotationReadinessEvent),
 }
 
 /// Events that can be triggered from the P2P network.
@@ -104,6 +106,14 @@ pub enum TxCoordinatorEvent {
     TenureCompleted(BitcoinBlockRef),
 }
 
+/// Events that can be triggered from the rotation readiness event loop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RotationReadinessEvent {
+    /// Event which occurs when the rotation readiness event loop has
+    /// subscribed to the signalling channel.
+    EventLoopStarted,
+}
+
 impl From<SignerCommand> for SignerSignal {
     fn from(command: SignerCommand) -> Self {
         SignerSignal::Command(command)
@@ -119,6 +129,12 @@ impl From<RequestDeciderEvent> for SignerSignal {
 impl From<TxCoordinatorEvent> for SignerSignal {
     fn from(event: TxCoordinatorEvent) -> Self {
         SignerSignal::Event(SignerEvent::TxCoordinator(event))
+    }
+}
+
+impl From<RotationReadinessEvent> for SignerSignal {
+    fn from(event: RotationReadinessEvent) -> Self {
+        SignerSignal::Event(SignerEvent::RotationReadiness(event))
     }
 }
 

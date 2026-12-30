@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use sha2::{Digest as _, Sha256};
+
 use crate::{
-    DEPOSIT_LOCKTIME_BLOCK_BUFFER,
+    DEPOSIT_LOCKTIME_BLOCK_BUFFER, WITHDRAWAL_FINALITY_MIN_STACKS_BLOCKS,
     bitcoin::{
         utxo::{SignerUtxo, SignerUtxoKeySet},
         validation::{DepositRequestReport, WithdrawalRequestReport},
@@ -89,10 +91,10 @@ impl DbRead for SharedStore {
         chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
         signer_public_key: &PublicKey,
+        limit: u16,
     ) -> Result<Vec<model::DepositRequest>, Error> {
         let store = self.lock().await;
 
-        let deposits_requests = store.get_deposit_requests(chain_tip, context_window);
         let voted: HashSet<(model::BitcoinTxId, u32)> = store
             .signer_to_deposit_request
             .get(signer_public_key)
@@ -101,24 +103,33 @@ impl DbRead for SharedStore {
             .into_iter()
             .collect();
 
-        let result = deposits_requests
+        let mut pending: Vec<_> = store
+            .get_deposit_requests(chain_tip, context_window)
             .into_iter()
-            .filter(|x| !voted.contains(&(x.txid, x.output_index)))
+            .filter(|req| !voted.contains(&(req.txid, req.output_index)))
+            .filter(|req| store.signer_key_sets.contains_key(&req.key_set_id))
             .collect();
+        // Mirrors the postgres `sha256(txid || int4send(output_index) || chain_tip)`.
+        pending.sort_by_cached_key(|req| {
+            Sha256::new()
+                .chain_update(req.txid.into_bytes())
+                .chain_update(req.output_index.to_be_bytes())
+                .chain_update(chain_tip.as_ref())
+                .finalize()
+        });
+        pending.truncate(usize::from(limit));
 
-        Ok(result)
+        Ok(pending)
     }
 
     async fn get_pending_accepted_deposit_requests(
         &self,
         chain_tip: &model::BitcoinBlockRef,
         context_window: u16,
-        threshold: u16,
-    ) -> Result<Vec<model::DepositRequest>, Error> {
+        signer_set: &[PublicKey],
+    ) -> Result<Vec<model::DepositRequestWithKeySet>, Error> {
         let store = self.lock().await;
         let deposit_requests = store.get_deposit_requests(&chain_tip.block_hash, context_window);
-
-        let threshold = threshold as usize;
 
         // Add one to the acceptable unlock height because the chain tip is at height one less
         // than the height of the next block, which is the block for which we are assessing
@@ -155,18 +166,23 @@ impl DbRead for SharedStore {
                     .next()
                     .unwrap_or(false)
             })
-            .filter(|deposit_request| {
-                store
-                    .deposit_request_to_signers
-                    .get(&(deposit_request.txid, deposit_request.output_index))
-                    .map(|signers| {
-                        signers
-                            .iter()
-                            .filter(|signer| signer.can_accept && signer.can_sign)
-                            .count()
-                            >= threshold
-                    })
-                    .unwrap_or_default()
+            .filter_map(|deposit_request| {
+                // Like the postgres implementation, we skip deposits
+                // locked by a key set that we do not know about.
+                let (_, key_set) = store.signer_key_sets.get(&deposit_request.key_set_id)?;
+                let outpoint = (deposit_request.txid, deposit_request.output_index);
+                let signers = store.deposit_request_to_signers.get(&outpoint)?;
+                let num_accepted = signers
+                    .iter()
+                    .filter(|signer| signer.can_accept && signer.can_sign)
+                    .filter(|signer| signer_set.contains(&signer.signer_pub_key))
+                    .count();
+
+                let has_enough_votes = num_accepted >= usize::from(key_set.signatures_required);
+                has_enough_votes.then(|| model::DepositRequestWithKeySet {
+                    request: deposit_request,
+                    key_set: key_set.clone(),
+                })
             })
             .collect())
     }
@@ -225,6 +241,26 @@ impl DbRead for SharedStore {
         Ok(store.deposit_requests.contains_key(&(*txid, output_index)))
     }
 
+    async fn get_confirmed_deposit_outpoints(
+        &self,
+        context_window: u16,
+    ) -> Result<HashSet<bitcoin::OutPoint>, Error> {
+        let store = self.lock().await;
+        // The canonical blocks are the ancestors of the highest one.
+        let Some(tip) = store
+            .canonical_bitcoin_blocks
+            .values()
+            .max_by_key(|block| block.block_height)
+        else {
+            return Ok(HashSet::new());
+        };
+        Ok(store
+            .get_deposit_requests(&tip.block_hash, context_window)
+            .iter()
+            .map(model::DepositRequest::outpoint)
+            .collect())
+    }
+
     async fn get_withdrawal_signers(
         &self,
         request_id: u64,
@@ -277,6 +313,73 @@ impl DbRead for SharedStore {
         _threshold: u16,
     ) -> Result<Vec<model::WithdrawalRequest>, Error> {
         unimplemented!();
+    }
+
+    async fn get_withdrawal_finality_height(
+        &self,
+        stacks_chain_tip: &model::StacksBlockHash,
+        min_confirmations: u64,
+        minimum_withdrawal_height: BitcoinBlockHeight,
+    ) -> Result<Option<BitcoinBlockHeight>, Error> {
+        let store = self.lock().await;
+        let mut canonical_bitcoin_heights = store
+            .canonical_bitcoin_blocks
+            .values()
+            .map(|block| block.block_height)
+            .collect::<Vec<_>>();
+        canonical_bitcoin_heights.sort_unstable_by(|left, right| right.cmp(left));
+
+        let Ok(confirmation_index) = usize::try_from(min_confirmations) else {
+            return Ok(None);
+        };
+        let Some(confirmed_bitcoin_height) =
+            canonical_bitcoin_heights.get(confirmation_index).copied()
+        else {
+            return Ok(None);
+        };
+        let Some(mut stacks_block) = store.stacks_blocks.get(stacks_chain_tip) else {
+            return Ok(None);
+        };
+
+        let mut checkpoint_tenure_height = None;
+        let mut tenure_block_count = 1i64;
+        loop {
+            let Some(bitcoin_anchor) = store
+                .canonical_bitcoin_blocks
+                .get(&stacks_block.bitcoin_anchor)
+            else {
+                return Ok(None);
+            };
+            if bitcoin_anchor.block_height < minimum_withdrawal_height {
+                return Ok(None);
+            }
+
+            let has_enough_stacks_blocks =
+                tenure_block_count >= WITHDRAWAL_FINALITY_MIN_STACKS_BLOCKS;
+            let has_enough_bitcoin_blocks = bitcoin_anchor.block_height <= confirmed_bitcoin_height;
+            if checkpoint_tenure_height.is_none()
+                && has_enough_stacks_blocks
+                && has_enough_bitcoin_blocks
+            {
+                checkpoint_tenure_height = Some(bitcoin_anchor.block_height);
+            }
+
+            let is_exclusive_bound =
+                checkpoint_tenure_height.is_some_and(|height| bitcoin_anchor.block_height < height);
+            if is_exclusive_bound {
+                return Ok(Some(bitcoin_anchor.block_height));
+            }
+
+            let Some(parent) = store.stacks_blocks.get(&stacks_block.parent_hash) else {
+                return Ok(None);
+            };
+            tenure_block_count = if parent.bitcoin_anchor == stacks_block.bitcoin_anchor {
+                tenure_block_count.saturating_add(1)
+            } else {
+                1
+            };
+            stacks_block = parent;
+        }
     }
 
     async fn get_pending_rejected_withdrawal_requests(
@@ -402,6 +505,31 @@ impl DbRead for SharedStore {
         Ok(event)
     }
 
+    async fn get_all_key_rotation_events(&self) -> Result<Vec<model::KeyRotationEvent>, Error> {
+        let store = self.lock().await;
+        let mut events: Vec<_> = store
+            .rotate_keys_transactions
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        events.sort_by_key(|event| (event.txid, event.block_hash));
+        Ok(events)
+    }
+
+    async fn get_key_rotation_by_address(
+        &self,
+        address: &model::StacksPrincipal,
+    ) -> Result<Option<model::KeyRotationEvent>, Error> {
+        let store = self.lock().await;
+        Ok(store
+            .rotate_keys_transactions
+            .values()
+            .flatten()
+            .find(|event| &event.address == address)
+            .cloned())
+    }
+
     async fn key_rotation_exists(
         &self,
         _stacks_chain_tip: &model::StacksBlockHash,
@@ -429,6 +557,15 @@ impl DbRead for SharedStore {
             .collect::<BTreeSet<_>>();
 
         Ok(script_pubkeys.into_iter().collect())
+    }
+
+    async fn get_signer_key_set(
+        &self,
+        key_set_id: &model::KeySetId,
+    ) -> Result<Option<model::SignerKeySet>, Error> {
+        let store = self.lock().await;
+        let key_set = store.signer_key_sets.get(key_set_id);
+        Ok(key_set.map(|(_, key_set)| key_set.clone()))
     }
 
     async fn get_signer_utxo(
@@ -833,9 +970,10 @@ impl DbRead for InMemoryTransaction {
         chain_tip: &model::BitcoinBlockHash,
         context_window: u16,
         signer_public_key: &PublicKey,
+        limit: u16,
     ) -> Result<Vec<model::DepositRequest>, Error> {
         self.store
-            .get_pending_deposit_requests(chain_tip, context_window, signer_public_key)
+            .get_pending_deposit_requests(chain_tip, context_window, signer_public_key, limit)
             .await
     }
 
@@ -843,10 +981,10 @@ impl DbRead for InMemoryTransaction {
         &self,
         chain_tip: &model::BitcoinBlockRef,
         context_window: u16,
-        signatures_required: u16,
-    ) -> Result<Vec<model::DepositRequest>, Error> {
+        signer_set: &[PublicKey],
+    ) -> Result<Vec<model::DepositRequestWithKeySet>, Error> {
         self.store
-            .get_pending_accepted_deposit_requests(chain_tip, context_window, signatures_required)
+            .get_pending_accepted_deposit_requests(chain_tip, context_window, signer_set)
             .await
     }
 
@@ -856,6 +994,15 @@ impl DbRead for InMemoryTransaction {
         output_index: u32,
     ) -> Result<bool, Error> {
         self.store.deposit_request_exists(txid, output_index).await
+    }
+
+    async fn get_confirmed_deposit_outpoints(
+        &self,
+        context_window: u16,
+    ) -> Result<HashSet<bitcoin::OutPoint>, Error> {
+        self.store
+            .get_confirmed_deposit_outpoints(context_window)
+            .await
     }
 
     async fn get_deposit_request_report(
@@ -955,6 +1102,21 @@ impl DbRead for InMemoryTransaction {
             .await
     }
 
+    async fn get_withdrawal_finality_height(
+        &self,
+        stacks_chain_tip: &model::StacksBlockHash,
+        min_confirmations: u64,
+        minimum_withdrawal_height: BitcoinBlockHeight,
+    ) -> Result<Option<BitcoinBlockHeight>, Error> {
+        self.store
+            .get_withdrawal_finality_height(
+                stacks_chain_tip,
+                min_confirmations,
+                minimum_withdrawal_height,
+            )
+            .await
+    }
+
     async fn get_pending_rejected_withdrawal_requests(
         &self,
         bitcoin_chain_tip: &model::BitcoinBlockRef,
@@ -1047,6 +1209,17 @@ impl DbRead for InMemoryTransaction {
         self.store.get_last_key_rotation(chain_tip).await
     }
 
+    async fn get_all_key_rotation_events(&self) -> Result<Vec<model::KeyRotationEvent>, Error> {
+        self.store.get_all_key_rotation_events().await
+    }
+
+    async fn get_key_rotation_by_address(
+        &self,
+        address: &model::StacksPrincipal,
+    ) -> Result<Option<model::KeyRotationEvent>, Error> {
+        self.store.get_key_rotation_by_address(address).await
+    }
+
     async fn key_rotation_exists(
         &self,
         stacks_chain_tip: &model::StacksBlockHash,
@@ -1066,6 +1239,13 @@ impl DbRead for InMemoryTransaction {
 
     async fn get_signers_script_pubkeys(&self) -> Result<Vec<model::Bytes>, Error> {
         self.store.get_signers_script_pubkeys().await
+    }
+
+    async fn get_signer_key_set(
+        &self,
+        key_set_id: &model::KeySetId,
+    ) -> Result<Option<model::SignerKeySet>, Error> {
+        self.store.get_signer_key_set(key_set_id).await
     }
 
     async fn get_signer_utxo(

@@ -32,6 +32,7 @@ use signer::bitcoin::rpc::BitcoinBlockInfo;
 use signer::bitcoin::rpc::BitcoinTxInfo;
 use signer::bitcoin::rpc::GetTxResponse;
 use signer::block_observer;
+use signer::config::DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS;
 use signer::context::Context;
 use signer::context::RequestDeciderEvent;
 use signer::emily_client::EmilyClient;
@@ -396,7 +397,7 @@ async fn deposit_flow() {
     assert!(
         context
             .get_storage()
-            .get_pending_deposit_requests(&chain_tip, context_window, &signer_public_key)
+            .get_pending_deposit_requests(&chain_tip, context_window, &signer_public_key, u16::MAX)
             .await
             .unwrap()
             .is_empty()
@@ -427,7 +428,12 @@ async fn deposit_flow() {
     assert!(
         !context
             .get_storage()
-            .get_pending_deposit_requests(&deposit_block, context_window, &signer_public_key)
+            .get_pending_deposit_requests(
+                &deposit_block,
+                context_window,
+                &signer_public_key,
+                u16::MAX
+            )
             .await
             .unwrap()
             .is_empty()
@@ -574,13 +580,16 @@ async fn get_deposit_request_works() {
     clean_emily_setup(emily_tables).await;
 }
 
-#[test_case(3, Duration::from_secs(10), Some(2), 3; "handles paging")]
-#[test_case(3, Duration::from_secs(0), Some(2), 2; "handles timeout")]
+#[test_case(3, Duration::from_secs(10), Some(2), 10, 3; "handles paging")]
+#[test_case(3, Duration::from_secs(0), Some(2), 10, 2; "handles timeout")]
+#[test_case(5, Duration::from_secs(10), Some(2), 4, 4; "stops at the cap on a page boundary")]
+#[test_case(5, Duration::from_secs(10), Some(2), 3, 3; "stops at the cap within a page")]
 #[tokio::test]
 async fn test_get_deposits_with_status_request_paging(
     num_deposits: usize,
     timeout: Duration,
     page_size: Option<u16>,
+    max_deposits: usize,
     expected_result: usize,
 ) {
     let max_fee: u64 = 15000;
@@ -588,7 +597,12 @@ async fn test_get_deposits_with_status_request_paging(
     let lock_time = 150;
 
     let (emily_client, emily_tables) = new_emily_setup().await;
-    let emily_client = EmilyClient::new(emily_client.config().clone(), timeout, page_size);
+    let emily_client = EmilyClient::new(
+        emily_client.config().clone(),
+        timeout,
+        page_size,
+        max_deposits,
+    );
 
     let futures = (0..num_deposits).map(|_| {
         let setup = sbtc::testing::deposits::tx_setup(lock_time, max_fee, &[amount_sats]);
@@ -719,6 +733,7 @@ mod serial {
             Duration::from_secs(1),
             Duration::from_secs(1),
             None,
+            DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS,
         )
         .unwrap();
         let limits = client.get_limits().await;
@@ -729,6 +744,7 @@ mod serial {
             Duration::from_nanos(1),
             Duration::from_secs(1),
             None,
+            DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS,
         )
         .unwrap();
         let limits = client.get_limits().await;

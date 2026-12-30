@@ -93,9 +93,13 @@ where
         // messages into a local VecDequeue and process them in their own time.
         let (signal_tx, _) = tokio::sync::broadcast::channel(SIGNER_CHANNEL_CAPACITY);
         let (term_tx, _) = tokio::sync::watch::channel(false);
-        let state = SignerState::default();
+        let mut state = SignerState::default();
         if let Some(height) = config.signer.sbtc_bitcoin_start_height {
             state.set_sbtc_bitcoin_start_height(height);
+        }
+        // The binary requires a v2 key set; only tests can omit it.
+        if let Ok(key_set) = config.signer.v2_signer_key_set() {
+            state.set_configured_key_set_id(key_set.id());
         }
 
         Self {
