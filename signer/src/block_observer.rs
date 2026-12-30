@@ -65,10 +65,8 @@ use crate::MAX_DEPOSIT_VALIDATIONS_PER_BLOCK;
 use crate::WITHDRAWAL_BLOCKS_EXPIRY;
 use crate::WITHDRAWAL_FINALITY_MIN_BITCOIN_BLOCKS;
 
-/// Per-block budget for retrying Emily `GET /limits`.
-const LIMITS_RETRY_BUDGET: Duration = Duration::from_secs(120);
-/// Max backoff between `GET /limits` attempts.
-const LIMITS_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+const LIMITS_RETRY_BUDGET: Duration = Duration::from_secs(5);
+const LIMITS_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Block observer
 #[derive(Debug)]
@@ -555,34 +553,26 @@ impl<C: Context, B> BlockObserver<C, B> {
         Ok(())
     }
 
-    /// Fetch Emily limits, backing off until [`LIMITS_RETRY_BUDGET`] or shutdown.
-    async fn get_limits_with_retry(&self) -> Result<SbtcLimits, Error> {
+    async fn get_emily_limits(&self) -> Result<SbtcLimits, Error> {
         let emily = self.context.get_emily_client();
-        let mut term = self.context.get_termination_handle();
-        let deadline = tokio::time::Instant::now() + LIMITS_RETRY_BUDGET;
-        let mut delay = Duration::from_secs(1);
+        let start = tokio::time::Instant::now();
         loop {
+            // no timeout here, cancelling the call would skip the endpoint failover
             let error = match emily.get_limits().await {
                 Ok(limits) => return Ok(limits),
                 Err(error) => error,
             };
-            let now = tokio::time::Instant::now();
-            if term.shutdown_signalled() || now >= deadline {
+            if start.elapsed().saturating_add(LIMITS_RETRY_DELAY) >= LIMITS_RETRY_BUDGET {
                 return Err(error);
             }
-            let wait = delay.min(deadline - now);
-            tracing::warn!(%error, ?wait, "could not fetch sBTC limits from Emily, retrying");
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = term.wait_for_shutdown() => return Err(error),
-            }
-            delay = (delay * 2).min(LIMITS_RETRY_MAX_DELAY);
+            tracing::warn!(%error, "could not fetch sBTC limits from Emily, retrying");
+            tokio::time::sleep(LIMITS_RETRY_DELAY).await;
         }
     }
 
     /// Update the sBTC peg limits from Emily
     async fn update_sbtc_limits(&self, chain_tip: BitcoinBlockHash) -> Result<(), Error> {
-        let limits = self.get_limits_with_retry().await?;
+        let limits = self.get_emily_limits().await?;
         let sbtc_deployed = self.context.state().sbtc_contracts_deployed();
 
         let max_mintable = if limits.total_cap_exists() && sbtc_deployed {
@@ -747,7 +737,7 @@ impl<C: Context, B> BlockObserver<C, B> {
         tracing::info!("loading sbtc limits from Emily");
         if let Err(error) = self.update_sbtc_limits(chain_tip.block_hash).await {
             tracing::error!(%error, "could not update sBTC limits, using zero limits for this block");
-            // Not the last limits: they may predate a throttle set during the outage.
+            // the last known limits may miss a throttle set during the outage
             self.context
                 .state()
                 .update_current_limits(SbtcLimits::zero());
@@ -1281,7 +1271,7 @@ mod tests {
         handle.abort();
     }
 
-    /// Stays open like the real poller; a closed stream makes `run` spin.
+    /// stays open like the real poller, a closed stream makes `run` spin
     struct OpenBlockSource(TestHarness);
 
     impl BitcoinBlockHashStreamProvider for OpenBlockSource {
@@ -1296,18 +1286,17 @@ mod tests {
         }
     }
 
-    /// A failing `GET /limits` is retried for the whole budget; if it never
-    /// succeeds the block runs with zero limits.
-    #[test_case(usize::MAX, |limits| *limits == SbtcLimits::zero(), LIMITS_RETRY_BUDGET ; "emily-down")]
-    #[test_case(2, |limits| limits.per_deposit_cap() == Amount::from_sat(2_000), Duration::ZERO ; "emily-recovers")]
+    // paused so the retries take no real time
+    #[test_case(usize::MAX, |limits| *limits == SbtcLimits::zero(), 5 ; "emily-down")]
+    #[test_case(2, |limits| limits.per_deposit_cap() == Amount::from_sat(2_000), 3 ; "emily-recovers")]
     #[tokio::test(start_paused = true)]
     async fn failed_limits_fetch_does_not_skip_block(
         failures: usize,
         expected_limits: fn(&SbtcLimits) -> bool,
-        min_elapsed: Duration,
+        expected_calls: usize,
     ) {
         let mut rng = get_rng();
-        // Two Stacks blocks per tenure, so the backfill stops at a known parent.
+        // two stacks blocks per tenure, so the backfill stops at a known parent
         let test_harness = TestHarness::generate(&mut rng, 1, 2..3);
         let min_height = test_harness.min_block_height();
         let ctx = TestContext::builder()
@@ -1336,23 +1325,14 @@ mod tests {
         .await;
         ctx.state().update_current_limits(SbtcLimits::unlimited());
 
-        let _signal_rx = ctx.get_signal_receiver();
         let block_observer = BlockObserver {
             context: ctx.clone(),
             bitcoin_block_source: OpenBlockSource(test_harness.clone()),
         };
-        let chain_tip: BitcoinBlockHash = test_harness
-            .bitcoin_blocks()
-            .iter()
-            .max_by_key(|block| block.height)
-            .unwrap()
-            .block_hash
-            .into();
+        let chain_tip: BitcoinBlockHash = test_harness.bitcoin_blocks()[0].block_hash.into();
 
-        let start = tokio::time::Instant::now();
         let handle = tokio::spawn(block_observer.run());
-        // Free on a paused clock.
-        ctx.wait_for_signal(Duration::from_secs(1800), |signal| {
+        ctx.wait_for_signal(Duration::from_secs(60), |signal| {
             matches!(
                 signal,
                 SignerSignal::Event(SignerEvent::BitcoinBlockObserved(block_ref))
@@ -1370,12 +1350,7 @@ mod tests {
         );
         let limits = state.get_current_limits();
         assert!(expected_limits(&limits), "unexpected limits: {limits}");
-        assert!(calls.load(Ordering::SeqCst) >= 3);
-        assert!(
-            start.elapsed() >= min_elapsed,
-            "gave up after {:?}",
-            start.elapsed()
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
     }
 
     /// Test that `BlockObserver::load_latest_deposit_requests` takes
