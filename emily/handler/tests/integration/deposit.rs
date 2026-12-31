@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use bitcoin::ScriptBuf;
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::opcodes::all as opcodes;
+use emily_handler::api::models::common::MAX_UPDATE_FIELD_BYTES;
+use emily_handler::common::error::ValidationError;
 use sbtc::deposits::DepositScriptInputs;
 use stacks_common::codec::StacksMessageCodec as _;
 use stacks_common::types::chainstate::StacksAddress;
@@ -2012,6 +2014,128 @@ async fn only_completed_deposit_can_have_fulfillment(status: DepositStatus, is_s
         assert_eq!(deposit.bitcoin_txid, bitcoin_txid);
         assert_eq!(deposit.status, status);
         assert_eq!(deposit.fulfillment, fulfillment);
+    }
+
+    clean_test_setup(tables).await;
+}
+
+#[tokio::test]
+async fn oversized_deposit_updates_are_rejected() {
+    let (configuration, tables) = new_test_setup().await;
+
+    let transaction =
+        DepositTxnData::new(DEPOSIT_LOCK_TIME, DEPOSIT_MAX_FEE, &[DEPOSIT_AMOUNT_SATS]);
+    let bitcoin_txid = transaction.bitcoin_txid.clone();
+    let create_request = CreateDepositRequestBody {
+        bitcoin_txid: bitcoin_txid.clone(),
+        bitcoin_tx_output_index: 0,
+        reclaim_script: transaction.reclaim_scripts[0].clone(),
+        deposit_script: transaction.deposit_scripts[0].clone(),
+        transaction_hex: transaction.transaction_hex,
+        recipient: None,
+        max_fee: None,
+    };
+    let created = apis::deposit_api::create_deposit(&configuration, create_request)
+        .await
+        .unwrap();
+
+    // two bytes per char, so the limit must count bytes.
+    let at_limit = "é".repeat(MAX_UPDATE_FIELD_BYTES / 2);
+    let oversized = format!("{at_limit}x");
+
+    let accepted = DepositUpdate {
+        bitcoin_txid: bitcoin_txid.clone(),
+        bitcoin_tx_output_index: 0,
+        status: DepositStatus::Accepted,
+        status_message: at_limit.clone(),
+        fulfillment: None,
+        replaced_by_tx: None,
+    };
+    let fulfillment = Fulfillment {
+        bitcoin_block_hash: at_limit.clone(),
+        bitcoin_block_height: 23,
+        bitcoin_tx_index: 45,
+        bitcoin_txid: at_limit.clone(),
+        btc_fee: 2314,
+        stacks_txid: at_limit.clone(),
+    };
+    let confirmed = |fulfillment: Fulfillment| DepositUpdate {
+        status: DepositStatus::Confirmed,
+        fulfillment: Some(Some(Box::new(fulfillment))),
+        ..accepted.clone()
+    };
+    let rbf = |replaced_by_tx: &str| DepositUpdate {
+        status: DepositStatus::Rbf,
+        replaced_by_tx: Some(Some(replaced_by_tx.to_string())),
+        ..accepted.clone()
+    };
+
+    let oversized_updates = [
+        (
+            "statusMessage",
+            DepositUpdate {
+                status_message: oversized.clone(),
+                ..accepted.clone()
+            },
+        ),
+        ("replacedByTx", rbf(&oversized)),
+        (
+            "fulfillment.BitcoinTxid",
+            confirmed(Fulfillment {
+                bitcoin_txid: oversized.clone(),
+                ..fulfillment.clone()
+            }),
+        ),
+        (
+            "fulfillment.StacksTxid",
+            confirmed(Fulfillment {
+                stacks_txid: oversized.clone(),
+                ..fulfillment.clone()
+            }),
+        ),
+        (
+            "fulfillment.BitcoinBlockHash",
+            confirmed(Fulfillment {
+                bitcoin_block_hash: oversized.clone(),
+                ..fulfillment.clone()
+            }),
+        ),
+    ];
+    for (field, update) in oversized_updates {
+        let body = UpdateDepositsRequestBody { deposits: vec![update] };
+        let response = apis::deposit_api::update_deposits_sidecar(&configuration, body)
+            .await
+            .unwrap();
+        assert_eq!(response.deposits[0].status, 400, "{field}");
+        assert_eq!(
+            response.deposits[0].error.clone().flatten(),
+            Some(ValidationError::UpdateFieldTooLong(field, oversized.len()).to_string())
+        );
+        let stored = apis::deposit_api::get_deposit(&configuration, &bitcoin_txid, "0")
+            .await
+            .unwrap();
+        assert_eq!(stored, created, "{field}");
+    }
+
+    let body = UpdateDepositsRequestBody {
+        deposits: vec![accepted.clone()],
+    };
+    let response = apis::deposit_api::update_deposits_signer(&configuration, body)
+        .await
+        .unwrap();
+    assert_eq!(response.deposits[0].status, 200);
+
+    for update in [rbf(&at_limit), confirmed(fulfillment.clone())] {
+        let status = update.status;
+        let body = UpdateDepositsRequestBody { deposits: vec![update] };
+        let response = apis::deposit_api::update_deposits_sidecar(&configuration, body)
+            .await
+            .unwrap();
+        assert_eq!(response.deposits[0].status, 200, "{status}");
+        let stored = apis::deposit_api::get_deposit(&configuration, &bitcoin_txid, "0")
+            .await
+            .unwrap();
+        assert_eq!(stored.status, status);
     }
 
     clean_test_setup(tables).await;

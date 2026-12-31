@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use emily_handler::api::models::common::MAX_UPDATE_FIELD_BYTES;
+use emily_handler::common::error::ValidationError;
 use test_case::test_case;
 
 use testing_emily_client::apis;
@@ -1444,6 +1446,104 @@ async fn expected_fulfillment_info_stored_correctly() {
 
     assert_eq!(8, received_expected_height);
     assert_eq!(expected_expected_txid, received_expected_txid);
+
+    clean_test_setup(tables).await;
+}
+
+#[tokio::test]
+async fn oversized_withdrawal_updates_are_rejected() {
+    let (configuration, tables) = new_test_setup().await;
+    let request_id = 1;
+
+    let chainstate = new_test_chainstate(1, 1, 0);
+    set_chainstate(&configuration, chainstate.clone())
+        .await
+        .unwrap();
+    let create_request = CreateWithdrawalRequestBody {
+        amount: 10000,
+        parameters: Box::new(WithdrawalParameters { max_fee: 100 }),
+        recipient: RECIPIENT.into(),
+        sender: SENDER.into(),
+        request_id,
+        stacks_block_hash: chainstate.stacks_block_hash,
+        stacks_block_height: chainstate.stacks_block_height,
+        txid: "test_txid".to_string(),
+    };
+    let created = apis::withdrawal_api::create_withdrawal(&configuration, create_request)
+        .await
+        .unwrap();
+
+    // two bytes per char, so the limit must count bytes.
+    let at_limit = "é".repeat(MAX_UPDATE_FIELD_BYTES / 2);
+    let oversized = format!("{at_limit}x");
+
+    let accepted = |status_message: &str, bitcoin_txid: &str| WithdrawalUpdate {
+        request_id,
+        status: WithdrawalStatus::Accepted,
+        status_message: status_message.to_string(),
+        fulfillment: None,
+        expected_fulfillment_info: Some(Some(Box::new(ExpectedFulfillmentInfo {
+            bitcoin_block_height: None,
+            bitcoin_txid: Some(Some(bitcoin_txid.to_string())),
+        }))),
+    };
+    let confirmed = |bitcoin_txid: &str| WithdrawalUpdate {
+        request_id,
+        status: WithdrawalStatus::Confirmed,
+        status_message: at_limit.clone(),
+        fulfillment: Some(Some(Box::new(Fulfillment {
+            bitcoin_block_hash: at_limit.clone(),
+            bitcoin_block_height: 23,
+            bitcoin_tx_index: 45,
+            bitcoin_txid: bitcoin_txid.to_string(),
+            btc_fee: 2314,
+            stacks_txid: at_limit.clone(),
+        }))),
+        expected_fulfillment_info: None,
+    };
+
+    for (field, update) in [
+        ("statusMessage", accepted(&oversized, &at_limit)),
+        (
+            "expectedFulfillmentInfo.bitcoinTxid",
+            accepted(&at_limit, &oversized),
+        ),
+        ("fulfillment.BitcoinTxid", confirmed(&oversized)),
+    ] {
+        let body = UpdateWithdrawalsRequestBody { withdrawals: vec![update] };
+        let response = apis::withdrawal_api::update_withdrawals_sidecar(&configuration, body)
+            .await
+            .unwrap();
+        assert_eq!(response.withdrawals[0].status, 400, "{field}");
+        assert_eq!(
+            response.withdrawals[0].error.clone().flatten(),
+            Some(ValidationError::UpdateFieldTooLong(field, oversized.len()).to_string())
+        );
+        let stored = apis::withdrawal_api::get_withdrawal(&configuration, request_id)
+            .await
+            .unwrap();
+        assert_eq!(stored, created, "{field}");
+    }
+
+    let body = UpdateWithdrawalsRequestBody {
+        withdrawals: vec![accepted(&at_limit, &at_limit)],
+    };
+    let response = apis::withdrawal_api::update_withdrawals_signer(&configuration, body)
+        .await
+        .unwrap();
+    assert_eq!(response.withdrawals[0].status, 200);
+
+    let body = UpdateWithdrawalsRequestBody {
+        withdrawals: vec![confirmed(&at_limit)],
+    };
+    let response = apis::withdrawal_api::update_withdrawals_sidecar(&configuration, body)
+        .await
+        .unwrap();
+    assert_eq!(response.withdrawals[0].status, 200);
+    let stored = apis::withdrawal_api::get_withdrawal(&configuration, request_id)
+        .await
+        .unwrap();
+    assert_eq!(stored.status, WithdrawalStatus::Confirmed);
 
     clean_test_setup(tables).await;
 }

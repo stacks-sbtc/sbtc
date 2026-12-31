@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::api::models::chainstate::Chainstate;
-use crate::api::models::common::{Fulfillment, WithdrawalStatus};
+use crate::api::models::common::{Fulfillment, WithdrawalStatus, validate_update_field};
 use crate::api::models::withdrawal::{ExpectedFulfillmentInfo, WithdrawalParameters};
 use crate::common::error::{self, ValidationError};
 use crate::database::entries::WithdrawalStatusEntry;
@@ -74,10 +74,20 @@ impl WithdrawalUpdate {
     /// # Errors
     ///
     /// - `ValidationError::WithdrawalMissingFulfillment`: If the withdrawal update is missing a fulfillment.
+    /// - `ValidationError::UpdateFieldTooLong`: If a string is over the size limit.
     pub fn try_into_validated_withdrawal_update(
         self,
         chainstate: Chainstate,
     ) -> Result<ValidatedWithdrawalUpdate, error::ValidationError> {
+        validate_update_field("statusMessage", &self.status_message)?;
+        if let Some(fulfillment) = &self.fulfillment {
+            fulfillment.validate_size()?;
+        }
+        if let Some(ExpectedFulfillmentInfo { bitcoin_txid: Some(txid), .. }) =
+            &self.expected_fulfillment_info
+        {
+            validate_update_field("expectedFulfillmentInfo.bitcoinTxid", txid)?;
+        }
         // Only confirmed withdrawals can have a fulfillment.
         if self.status != WithdrawalStatus::Confirmed && self.fulfillment.is_some() {
             return Err(ValidationError::WithdrawalFulfillmentNotConfirmed(
@@ -162,6 +172,14 @@ impl UpdateWithdrawalsRequestBody {
                         "failed to update withdrawal: fulfillment data is only allowed for confirmed withdrawals."
                     );
                     withdrawals.push((index, Err(error.clone())));
+                }
+                Err(error @ ValidationError::UpdateFieldTooLong(..)) => {
+                    tracing::warn!(
+                        request_id = update.request_id,
+                        %error,
+                        "failed to update withdrawal: a field is over the size limit."
+                    );
+                    withdrawals.push((index, Err(error)));
                 }
                 Err(error) => {
                     tracing::error!(
