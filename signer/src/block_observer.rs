@@ -65,9 +65,6 @@ use crate::MAX_DEPOSIT_VALIDATIONS_PER_BLOCK;
 use crate::WITHDRAWAL_BLOCKS_EXPIRY;
 use crate::WITHDRAWAL_FINALITY_MIN_BITCOIN_BLOCKS;
 
-const LIMITS_RETRY_BUDGET: Duration = Duration::from_secs(5);
-const LIMITS_RETRY_DELAY: Duration = Duration::from_secs(1);
-
 /// Block observer
 #[derive(Debug)]
 pub struct BlockObserver<Context, BlockSource> {
@@ -553,26 +550,9 @@ impl<C: Context, B> BlockObserver<C, B> {
         Ok(())
     }
 
-    async fn get_emily_limits(&self) -> Result<SbtcLimits, Error> {
-        let emily = self.context.get_emily_client();
-        let start = tokio::time::Instant::now();
-        loop {
-            // no timeout here, cancelling the call would skip the endpoint failover
-            let error = match emily.get_limits().await {
-                Ok(limits) => return Ok(limits),
-                Err(error) => error,
-            };
-            if start.elapsed().saturating_add(LIMITS_RETRY_DELAY) >= LIMITS_RETRY_BUDGET {
-                return Err(error);
-            }
-            tracing::warn!(%error, "could not fetch sBTC limits from Emily, retrying");
-            tokio::time::sleep(LIMITS_RETRY_DELAY).await;
-        }
-    }
-
     /// Update the sBTC peg limits from Emily
     async fn update_sbtc_limits(&self, chain_tip: BitcoinBlockHash) -> Result<(), Error> {
-        let limits = self.get_emily_limits().await?;
+        let limits = self.context.get_emily_client().get_limits().await?;
         let sbtc_deployed = self.context.state().sbtc_contracts_deployed();
 
         let max_mintable = if limits.total_cap_exists() && sbtc_deployed {
@@ -1007,10 +987,6 @@ mod tests {
     use fake::Fake as _;
     use model::BitcoinTxId;
     use model::ScriptPubKey;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-    use test_case::test_case;
 
     use crate::bitcoin::rpc::GetTxResponse;
     use crate::context::SignerSignal;
@@ -1271,30 +1247,8 @@ mod tests {
         handle.abort();
     }
 
-    /// stays open like the real poller, a closed stream makes `run` spin
-    struct OpenBlockSource(TestHarness);
-
-    impl BitcoinBlockHashStreamProvider for OpenBlockSource {
-        type Error = Error;
-        fn get_block_hash_stream(
-            &self,
-        ) -> impl futures::Stream<Item = Result<BlockHash, Error>> + Send + Sync + Unpin + 'static
-        {
-            self.0
-                .spawn_block_hash_stream()
-                .chain(futures::stream::pending())
-        }
-    }
-
-    // paused so the retries take no real time
-    #[test_case(usize::MAX, |limits| *limits == SbtcLimits::zero(), 5 ; "emily-down")]
-    #[test_case(2, |limits| limits.per_deposit_cap() == Amount::from_sat(2_000), 3 ; "emily-recovers")]
-    #[tokio::test(start_paused = true)]
-    async fn failed_limits_fetch_does_not_skip_block(
-        failures: usize,
-        expected_limits: fn(&SbtcLimits) -> bool,
-        expected_calls: usize,
-    ) {
+    #[tokio::test]
+    async fn failed_limits_fetch_does_not_skip_block() {
         let mut rng = get_rng();
         // two stacks blocks per tenure, so the backfill stops at a known parent
         let test_harness = TestHarness::generate(&mut rng, 1, 2..3);
@@ -1307,27 +1261,20 @@ mod tests {
             .modify_settings(|settings| settings.signer.sbtc_bitcoin_start_height = min_height)
             .build();
 
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = calls.clone();
         ctx.with_emily_client(|client| {
             client
                 .expect_get_deposits()
                 .returning(|| Box::pin(std::future::ready(Ok(vec![]))));
-            client.expect_get_limits().returning(move || {
-                let limits = if counter.fetch_add(1, Ordering::SeqCst) < failures {
-                    Err(Error::NoChainTip)
-                } else {
-                    Ok(SbtcLimits::new_per_deposit(1_000, 2_000))
-                };
-                Box::pin(std::future::ready(limits))
-            });
+            client
+                .expect_get_limits()
+                .returning(|| Box::pin(std::future::ready(Err(Error::NoChainTip))));
         })
         .await;
         ctx.state().update_current_limits(SbtcLimits::unlimited());
 
         let block_observer = BlockObserver {
             context: ctx.clone(),
-            bitcoin_block_source: OpenBlockSource(test_harness.clone()),
+            bitcoin_block_source: test_harness.clone(),
         };
         let chain_tip: BitcoinBlockHash = test_harness.bitcoin_blocks()[0].block_hash.into();
 
@@ -1348,9 +1295,7 @@ mod tests {
             state.bitcoin_chain_tip().map(|tip| tip.block_hash),
             Some(chain_tip)
         );
-        let limits = state.get_current_limits();
-        assert!(expected_limits(&limits), "unexpected limits: {limits}");
-        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        assert_eq!(state.get_current_limits(), SbtcLimits::zero());
     }
 
     /// Test that `BlockObserver::load_latest_deposit_requests` takes

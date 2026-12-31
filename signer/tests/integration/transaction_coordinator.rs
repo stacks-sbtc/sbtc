@@ -4787,12 +4787,12 @@ async fn test_conservative_initial_sbtc_limits() {
     //   failing in getting the limits
     // =========================================================================
     let signers_key = setup.signers.signer_keys().iter().cloned().collect();
-    let chain_tip = loop {
+    loop {
         let chain_tip: BitcoinBlockHash = faucet.generate_blocks(1).pop().unwrap().into();
         if given_key_is_coordinator(signers[0].2.public_key().into(), &chain_tip, &signers_key) {
-            break chain_tip;
+            break;
         }
-    };
+    }
     // Giving enough time to process the transaction
     Sleep::for_secs(3).await;
 
@@ -4808,17 +4808,6 @@ async fn test_conservative_initial_sbtc_limits() {
     // Re-enable limits fetching
     // =========================================================================
     enable_emily_limits.store(true, Ordering::SeqCst);
-
-    // signers may still be retrying an earlier block
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while !signers.iter().all(|(ctx, _, _, _)| {
-            ctx.state().bitcoin_chain_tip().map(|tip| tip.block_hash) == Some(chain_tip)
-        }) {
-            Sleep::for_millis(100).await;
-        }
-    })
-    .await
-    .expect("signers did not process the chain tip");
 
     faucet.generate_block();
     Sleep::for_secs(3).await;
