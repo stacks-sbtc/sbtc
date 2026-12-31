@@ -14,7 +14,7 @@ use sbtc::deposits::{CreateDepositRequest, DepositInfo};
 use stacks_common::codec::StacksMessageCodec as _;
 
 use crate::api::models::chainstate::Chainstate;
-use crate::api::models::common::{DepositStatus, Fulfillment};
+use crate::api::models::common::{DepositStatus, Fulfillment, validate_update_field};
 use crate::common::error::{self, Error, ValidationError};
 use crate::database::entries::DepositStatusEntry;
 use crate::database::entries::deposit::{
@@ -165,10 +165,18 @@ impl DepositUpdate {
     /// # Errors
     ///
     /// - `ValidationError::DepositMissingFulfillment`: If the deposit update is missing a fulfillment.
+    /// - `ValidationError::UpdateFieldTooLong`: If a string is over the size limit.
     pub fn try_into_validated_deposit_update(
         self,
         chainstate: Chainstate,
     ) -> Result<ValidatedDepositUpdate, error::ValidationError> {
+        validate_update_field("statusMessage", &self.status_message)?;
+        if let Some(replaced_by_tx) = &self.replaced_by_tx {
+            validate_update_field("replacedByTx", replaced_by_tx)?;
+        }
+        if let Some(fulfillment) = &self.fulfillment {
+            fulfillment.validate_size()?;
+        }
         // Make key.
         let key = DepositEntryKey {
             bitcoin_tx_output_index: self.bitcoin_tx_output_index,
@@ -277,6 +285,15 @@ impl UpdateDepositsRequestBody {
                         "failed to update deposit: fulfillment data is only allowed for confirmed deposits.",
                     );
                     deposits.push((index, Err(error.clone())));
+                }
+                Err(error @ ValidationError::UpdateFieldTooLong(..)) => {
+                    tracing::warn!(
+                        bitcoin_txid = update.bitcoin_txid,
+                        bitcoin_tx_output_index = update.bitcoin_tx_output_index,
+                        %error,
+                        "failed to update deposit: a field is over the size limit."
+                    );
+                    deposits.push((index, Err(error)));
                 }
                 Err(error) => {
                     tracing::error!(

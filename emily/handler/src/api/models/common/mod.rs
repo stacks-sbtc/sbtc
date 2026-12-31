@@ -4,8 +4,20 @@ use serde::{Deserialize, Serialize};
 use strum::EnumIter;
 use utoipa::{ToResponse, ToSchema};
 
+use crate::common::error::ValidationError;
+
 /// Common request structures.
 pub mod requests;
+
+/// max bytes per string in a status update, dynamodb rejects items over 400 KB.
+pub const MAX_UPDATE_FIELD_BYTES: usize = 512;
+
+pub fn validate_update_field(name: &'static str, value: &str) -> Result<(), ValidationError> {
+    if value.len() > MAX_UPDATE_FIELD_BYTES {
+        return Err(ValidationError::UpdateFieldTooLong(name, value.len()));
+    }
+    Ok(())
+}
 
 // Common Types ----------------------------------------------------------------
 
@@ -123,4 +135,12 @@ pub struct Fulfillment {
     pub bitcoin_block_height: u64,
     /// Satoshis consumed to fulfill the sBTC operation.
     pub btc_fee: u64,
+}
+
+impl Fulfillment {
+    pub fn validate_size(&self) -> Result<(), ValidationError> {
+        validate_update_field("fulfillment.BitcoinTxid", &self.bitcoin_txid)?;
+        validate_update_field("fulfillment.StacksTxid", &self.stacks_txid)?;
+        validate_update_field("fulfillment.BitcoinBlockHash", &self.bitcoin_block_hash)
+    }
 }

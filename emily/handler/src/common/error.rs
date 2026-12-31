@@ -21,7 +21,7 @@ use warp::{reject::Reject, reply::Reply};
 use crate::{
     api::models::{
         chainstate::Chainstate,
-        common::{DepositStatus, WithdrawalStatus},
+        common::{DepositStatus, MAX_UPDATE_FIELD_BYTES, WithdrawalStatus},
     },
     database::entries::{
         chainstate::ChainstateEntry, deposit::DepositEntryKey, withdrawal::WithdrawalEntryKey,
@@ -84,6 +84,10 @@ pub enum ValidationError {
         "deposit with fulfillment data must be confirmed, but got status {0:?} for txid: {1}, vout: {2}"
     )]
     DepositFulfillmentNotConfirmed(DepositStatus, String, u32),
+
+    /// a string in a status update is over [`MAX_UPDATE_FIELD_BYTES`].
+    #[error("{0} is {1} bytes, the maximum is {MAX_UPDATE_FIELD_BYTES}")]
+    UpdateFieldTooLong(&'static str, usize),
 }
 
 /// Errors from the internal API logic.
