@@ -706,7 +706,7 @@ impl<C: Context, B> BlockObserver<C, B> {
     ///
     /// The function updates the following:
     /// * The withdrawal finality height, clearing it if the query fails.
-    /// * sBTC limits from Emily.
+    /// * sBTC limits from Emily, or zero limits if they can't be computed.
     /// * The current signer set.
     /// * The current aggregate key.
     /// * The current bitcoin chain tip.
@@ -715,7 +715,13 @@ impl<C: Context, B> BlockObserver<C, B> {
         self.set_withdrawal_finality_height(&chain_tip).await;
 
         tracing::info!("loading sbtc limits from Emily");
-        self.update_sbtc_limits(chain_tip.block_hash).await?;
+        if let Err(error) = self.update_sbtc_limits(chain_tip.block_hash).await {
+            tracing::error!(%error, "could not update sBTC limits, using zero limits for this block");
+            // the last known limits may miss a throttle set during the outage
+            self.context
+                .state()
+                .update_current_limits(SbtcLimits::zero());
+        }
 
         tracing::info!("updating the signer state with the current signer set");
         self.set_signer_set_info().await?;
@@ -1239,6 +1245,57 @@ mod tests {
         }
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_limits_fetch_does_not_skip_block() {
+        let mut rng = get_rng();
+        // two stacks blocks per tenure, so the backfill stops at a known parent
+        let test_harness = TestHarness::generate(&mut rng, 1, 2..3);
+        let min_height = test_harness.min_block_height();
+        let ctx = TestContext::builder()
+            .with_storage(storage::memory::Store::new_shared())
+            .with_stacks_client(test_harness.clone())
+            .with_mocked_emily_client()
+            .with_bitcoin_client(test_harness.clone())
+            .modify_settings(|settings| settings.signer.sbtc_bitcoin_start_height = min_height)
+            .build();
+
+        ctx.with_emily_client(|client| {
+            client
+                .expect_get_deposits()
+                .returning(|| Box::pin(std::future::ready(Ok(vec![]))));
+            client
+                .expect_get_limits()
+                .returning(|| Box::pin(std::future::ready(Err(Error::NoChainTip))));
+        })
+        .await;
+        ctx.state().update_current_limits(SbtcLimits::unlimited());
+
+        let block_observer = BlockObserver {
+            context: ctx.clone(),
+            bitcoin_block_source: test_harness.clone(),
+        };
+        let chain_tip: BitcoinBlockHash = test_harness.bitcoin_blocks()[0].block_hash.into();
+
+        let handle = tokio::spawn(block_observer.run());
+        ctx.wait_for_signal(Duration::from_secs(60), |signal| {
+            matches!(
+                signal,
+                SignerSignal::Event(SignerEvent::BitcoinBlockObserved(block_ref))
+                    if block_ref.block_hash == chain_tip
+            )
+        })
+        .await
+        .expect("block observer did not signal the chain tip");
+        handle.abort();
+
+        let state = ctx.state();
+        assert_eq!(
+            state.bitcoin_chain_tip().map(|tip| tip.block_hash),
+            Some(chain_tip)
+        );
+        assert_eq!(state.get_current_limits(), SbtcLimits::zero());
     }
 
     /// Test that `BlockObserver::load_latest_deposit_requests` takes

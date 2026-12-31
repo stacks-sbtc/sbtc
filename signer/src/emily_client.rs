@@ -38,6 +38,11 @@ use crate::error::Error;
 use crate::storage::model::BitcoinTxId;
 use crate::util::ApiFallbackClient;
 
+/// how long to keep retrying a failed limits fetch
+const LIMITS_RETRY_BUDGET: Duration = Duration::from_secs(5);
+/// wait between two attempts to fetch the limits
+const LIMITS_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 /// Emily client error variants.
 #[derive(Debug, thiserror::Error)]
 pub enum EmilyClientError {
@@ -536,8 +541,19 @@ impl EmilyInteract for ApiFallbackClient<EmilyClient> {
             .await
     }
 
+    /// get the limits, retrying every [`LIMITS_RETRY_DELAY`] until
+    /// [`LIMITS_RETRY_BUDGET`] runs out
     async fn get_limits(&self) -> Result<SbtcLimits, Error> {
-        self.exec(|client, _| client.get_limits()).await
+        let start = tokio::time::Instant::now();
+        loop {
+            // no timeout here, cancelling the call would skip the endpoint failover
+            let result = self.exec(|client, _| client.get_limits()).await;
+            let next_attempt = start.elapsed().saturating_add(LIMITS_RETRY_DELAY);
+            if result.is_ok() || next_attempt >= LIMITS_RETRY_BUDGET {
+                return result;
+            }
+            tokio::time::sleep(LIMITS_RETRY_DELAY).await;
+        }
     }
 }
 
@@ -566,6 +582,8 @@ impl TryFrom<&EmilyClientConfig> for ApiFallbackClient<EmilyClient> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use test_case::test_case;
 
     use crate::config::DEFAULT_EMILY_MAX_DEPOSITS_PER_STATUS;
 
@@ -644,5 +662,41 @@ mod tests {
 
         assert_eq!(request.recipient, Some(recipient));
         assert_eq!(request.max_fee, None);
+    }
+
+    // paused so the retries take no real time
+    #[test_case(4, 1 ; "emily-recovers")]
+    #[test_case(10, 0 ; "emily-down")]
+    #[tokio::test(start_paused = true)]
+    async fn get_limits_retries_within_the_budget(failures: usize, successes: usize) {
+        let mut server = mockito::Server::new_async().await;
+        // with one endpoint each attempt sends two requests
+        let failure = server
+            .mock("GET", "/limits")
+            .with_status(500)
+            .expect(failures)
+            .create();
+        let success = server
+            .mock("GET", "/limits")
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"accountCaps": {}, "perDepositCap": 2000}"#)
+            .expect(successes)
+            .create();
+
+        let mut config = EmilyApiConfig::new();
+        config.base_path = server.url();
+        // the timer of an idle connection would move the paused clock
+        config.client = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        let client = EmilyClient::new(config, Duration::from_secs(1), None, 1);
+        let client = ApiFallbackClient::new(vec![client]).unwrap();
+
+        let cap = client.get_limits().await.map(|x| x.per_deposit_cap()).ok();
+
+        assert_eq!(cap, (successes > 0).then(|| Amount::from_sat(2_000)));
+        failure.assert();
+        success.assert();
     }
 }

@@ -4464,15 +4464,14 @@ fn create_test_setup(
 /// Test that we use conservative initial limits so that we don't process
 /// requests until we can fetch limits from Emily.
 ///
-/// Since the block observer doesn't signal the request decider (and tx coordinator)
-/// if it fails to get the limits, the scenario required to check this issue is:
+/// Since a signer that fails to get the limits can't propose a sweep, the
+/// scenario required to check this issue is:
 ///  - The signers fetch a deposit from Emily, and it is validated and inserted
 ///    into the db
 ///  - Emily goes offline for some of the signers (at least one can still reach it)
 ///  - Those same signers are restarted, thus reloading the default sBTC limits
-///  - The signer that didn't restart act as coordinator (since it can reach Emily
-///    the block observer does signal the tx coordinator); as coordinator, it tries
-///    to sweep the deposit above.
+///  - The signer that didn't restart act as coordinator (since it can reach
+///    Emily); as coordinator, it tries to sweep the deposit above.
 ///  - The other signers cannot act as coordinator, but they can respond as tx
 ///    signers, and they do so using the default limits.
 /// If the default limits are permissive (ie, default all `None`), they will
@@ -4587,9 +4586,8 @@ async fn test_conservative_initial_sbtc_limits() {
 
             let enable_emily_limits = enable_emily_limits.clone();
             client.expect_get_limits().times(1..).returning(move || {
-                // Since we don't signal the coordinator if we fail to fetch the limits
-                // we need the coordinator to be able to fetch them.
-                // But we want the other signers to fail fetching limits.
+                // the coordinator needs limits to propose a sweep, but we want
+                // the other signers to fail fetching them
                 let limits = if i == 0 || enable_emily_limits.load(Ordering::SeqCst) {
                     Ok(SbtcLimits::unlimited())
                 } else {
@@ -4785,9 +4783,8 @@ async fn test_conservative_initial_sbtc_limits() {
     // =========================================================================
     // Wait for the first signer to be the coordinator
     // -------------------------------------------------------------------------
-    // - Two of three signers will not be able to coordinate, because of failing
-    //   in getting deposits (so no signal is sent to request decider and tx
-    //   coordinator)
+    // - Two of three signers will not be able to propose a sweep, because of
+    //   failing in getting the limits
     // =========================================================================
     let signers_key = setup.signers.signer_keys().iter().cloned().collect();
     loop {
